@@ -53,6 +53,13 @@ INDEX_NAME_RE = r"^logs-[A-Za-z0-9_-]+(-\d{4}\.\d{2}\.\d{2})?$"
 # 不在代码里写死 UI 选项。
 RETENTION_DAYS = (1, 2, 3, 4, 5, 7, 14, 30, 60, 90, 180)
 ISM_POLICY_ID = "ruilog-detail-retention"
+# 检索/存储引擎：opensearch（自带 ISM、PPL 插件）| elasticsearch（云 ES 7）
+# 云 ES 没有 ISM 与 PPL 插件，对应能力要换成 ILM + 应用侧 DSL 转译。
+SEARCH_ENGINE = os.getenv("SEARCH_ENGINE", "opensearch").strip().lower()
+
+
+def engine() -> str:
+    return "elasticsearch" if SEARCH_ENGINE == "elasticsearch" else "opensearch"
 
 _os_client = None
 
@@ -441,9 +448,30 @@ def _ism_policy_body(detail_days: int) -> Dict[str, Any]:
     }}
 
 
+def _ilm_policy_body(detail_days: int) -> Dict[str, Any]:
+    """Elasticsearch 版保留策略：ILM 三阶段，语义与 ISM 对齐。"""
+    warm_at = min(2, max(1, detail_days // 2))
+    return {"policy": {"phases": {
+        "hot": {"min_age": "0ms", "actions": {"set_priority": {"priority": 100}}},
+        "warm": {"min_age": f"{warm_at}d",
+                 "actions": {"forcemerge": {"max_num_segments": 1}}},
+        "delete": {"min_age": f"{detail_days}d", "actions": {"delete": {}}},
+    }}}
+
+
 def apply_detail_retention(detail_days: int) -> Dict[str, Any]:
-    """把明细保留期写进 ISM 策略，最长半小时自动生效。失败如实抛错。"""
+    """把明细保留期写进策略，最长半小时自动生效。失败如实抛错。
+
+    OpenSearch → ISM 策略（/_plugins/_ism）；Elasticsearch → ILM 策略（/_ilm）。
+    注意 ES 的 ILM 只对设置了 index.lifecycle.name 的索引生效，
+    云 ES 上由索引模板或控制台策略绑定完成，这里不越权改模板。
+    """
     c = os_client()
+    if engine() == "elasticsearch":
+        c.transport.perform_request(
+            "PUT", f"/_ilm/policy/{ISM_POLICY_ID}", body=_ilm_policy_body(detail_days))
+        return {"policy": ISM_POLICY_ID, "engine": "elasticsearch",
+                "deleteAfterDays": detail_days, "mechanism": "ILM"}
     path = f"/_plugins/_ism/policies/{ISM_POLICY_ID}"
     params: Dict[str, Any] = {}
     try:

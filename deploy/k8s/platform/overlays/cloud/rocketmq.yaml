@@ -1,0 +1,122 @@
+# 云上测试环境内置 RocketMQ（NameServer + Broker）
+#
+# 用途：让 cloud overlay 不依赖集群外 RocketMQ 也能跑通
+#   ingest → RocketMQ → 内置消费端 → Elasticsearch/ClickHouse
+#
+# 生产环境更推荐使用云厂商托管 RocketMQ（同 VPC、控制台建 Topic、走内网）；
+# 本清单用于验收/私有云/离线环境，单 Broker、异步刷盘，不承诺多副本高可用。
+#
+# Topic：ruilog-logs-raw（RocketMQ 不允许 '.'，代码会把 ruilog.logs.raw 自动归一化）
+# 消费组：ruilog-ingest
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: rocketmq-broker-conf
+data:
+  broker.conf: |
+    brokerClusterName = DefaultCluster
+    brokerName = broker-a
+    brokerId = 0
+    deleteWhen = 04
+    fileReservedTime = 48
+    brokerRole = ASYNC_MASTER
+    flushDiskType = ASYNC_FLUSH
+    namesrvAddr = rocketmq-namesrv:9876
+    autoCreateTopicEnable = true
+    autoCreateSubscriptionGroup = true
+    listenPort = 10911
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: rocketmq-namesrv
+spec:
+  selector: { app: rocketmq-namesrv }
+  ports: [{ name: namesrv, port: 9876, targetPort: 9876 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rocketmq-namesrv
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: rocketmq-namesrv } }
+  template:
+    metadata: { labels: { app: rocketmq-namesrv } }
+    spec:
+      containers:
+        - name: namesrv
+          image: apache/rocketmq:5.3.1
+          command: ["sh", "mqnamesrv"]
+          env:
+            - { name: JAVA_OPT_EXT, value: "-Xms256m -Xmx256m -Xmn128m" }
+          ports: [{ containerPort: 9876 }]
+          readinessProbe:
+            tcpSocket: { port: 9876 }
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          resources:
+            requests: { cpu: 100m, memory: 256Mi }
+            limits: { cpu: 500m, memory: 512Mi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: rocketmq-broker
+spec:
+  clusterIP: None
+  selector: { app: rocketmq-broker }
+  ports:
+    - { name: fast, port: 10909, targetPort: 10909 }
+    - { name: main, port: 10911, targetPort: 10911 }
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: rocketmq-broker
+spec:
+  serviceName: rocketmq-broker
+  replicas: 1
+  selector: { matchLabels: { app: rocketmq-broker } }
+  template:
+    metadata: { labels: { app: rocketmq-broker } }
+    spec:
+      containers:
+        - name: broker
+          image: apache/rocketmq:5.3.1
+          command: ["sh", "-c"]
+          args:
+            - |
+              set -e
+              # K8s Pod IP 会变化，必须把当前 Pod IP 写进 brokerIP1，
+              # 否则客户端会拿到容器内不可达的地址。
+              cp /etc/rocketmq/broker.conf /home/rocketmq/conf/broker.conf
+              echo "brokerIP1=${POD_IP}" >> /home/rocketmq/conf/broker.conf
+              exec sh mqbroker -c /home/rocketmq/conf/broker.conf
+          env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef: { fieldPath: status.podIP }
+            - { name: NAMESRV_ADDR, value: "rocketmq-namesrv:9876" }
+            - { name: JAVA_OPT_EXT, value: "-Xms512m -Xmx512m -Xmn256m" }
+          ports:
+            - { containerPort: 10909 }
+            - { containerPort: 10911 }
+          readinessProbe:
+            tcpSocket: { port: 10911 }
+            initialDelaySeconds: 20
+            periodSeconds: 10
+          volumeMounts:
+            - { name: broker-conf, mountPath: /etc/rocketmq, readOnly: true }
+            - { name: broker-data, mountPath: /home/rocketmq/store }
+          resources:
+            requests: { cpu: 250m, memory: 768Mi }
+            limits: { cpu: "1", memory: 1536Mi }
+      volumes:
+        - name: broker-conf
+          configMap: { name: rocketmq-broker-conf }
+  volumeClaimTemplates:
+    - metadata: { name: broker-data }
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources: { requests: { storage: 50Gi } }

@@ -64,6 +64,32 @@ def test_injected_tenant_alone_is_not_trusted(empty_ledgers):
     assert main.derive_tenant(rec, collector)[0] == ""
 
 
+# ---------------- 台账优先级（namespace vs hosts 同时命中） ----------------
+def test_namespace_mapping_wins_over_host_ledger(empty_ledgers, monkeypatch):
+    """同一台机器既在 hosts 台账、Pod 又跑在已映射 namespace 里：namespace 优先。"""
+    monkeypatch.setattr(main, "namespace_tenant_map", lambda: {"prod-pms": "tenant-ns"})
+    monkeypatch.setattr(main, "host_tenant_map", lambda: {"node-17": "tenant-host"})
+    rec = {"host": "node-17", "src_file": "/var/log/containers/api-1_prod-pms_api.log"}
+    assert main.derive_tenant(rec, None) == ("tenant-ns", "ok")
+
+
+def test_host_ledger_fills_in_when_namespace_is_unmapped(empty_ledgers, monkeypatch):
+    """namespace 没配映射时不能被丢掉：回落到 hosts 台账，而不是直接拒收。"""
+    monkeypatch.setattr(main, "namespace_tenant_map", lambda: {})
+    monkeypatch.setattr(main, "host_tenant_map", lambda: {"node-17": "tenant-host"})
+    rec = {"host": "node-17", "src_file": "/var/log/containers/api-1_new-ns_api.log"}
+    assert main.derive_tenant(rec, None) == ("tenant-host", "ok")
+
+
+def test_host_fallback_still_subject_to_whitelist(empty_ledgers, monkeypatch):
+    monkeypatch.setattr(main, "namespace_tenant_map", lambda: {})
+    monkeypatch.setattr(main, "host_tenant_map", lambda: {"node-17": "tenant-b"})
+    rec = {"host": "node-17"}
+    collector = {"code": "c1", "tenant_allow": ["tenant-a"]}
+    assert main.derive_tenant(rec, collector) == ("", "out_of_scope")
+    assert empty_ledgers[-1][0] == "out_of_scope"
+
+
 # ---------------- 时间归一 ----------------
 def test_to_iso_utc_epoch_and_iso_forms(monkeypatch):
     assert main.to_iso_utc(1763680800) == "2025-11-20T23:20:00.000Z"

@@ -10,9 +10,11 @@ docs/module-platform-admin.md）。
 登录时选定的租户即前端 `app.tenant`，检索链路无需再做映射。
 """
 import os
+import threading
+import time
 import traceback
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import psycopg2
 import psycopg2.extras
@@ -21,14 +23,19 @@ import psycopg2.extras
 # 避免"表没建成功、服务看起来正常、接口全 500"这种静默失败。
 INIT_DB_ERROR: Optional[str] = None
 
-PG_DSN = os.getenv(
-    "SYSTEM_PG_DSN",
-    f"dbname={os.getenv('POSTGRES_DB', 'logdb')} "
-    f"user={os.getenv('POSTGRES_USER', 'loguser')} "
-    f"password={os.getenv('POSTGRES_PASSWORD', 'logpass')} "
-    f"host={os.getenv('POSTGRES_HOST', 'postgres')} "
-    f"port={os.getenv('POSTGRES_PORT', '5432')}",
-)
+# 启动期重试间隔（秒）：Pod 刚起来时 CoreDNS / 网络可能还没就绪，
+# 一次 DNS 失败就把错误记死会让 /health 永久 degraded（D10）。
+_INIT_RETRY_DELAYS: Tuple[float, ...] = (1.0, 2.0, 4.0)
+
+# 运行期自愈：启动失败后可被 /health 触发重试，最小间隔 60s（单飞）。
+_REINIT_MIN_INTERVAL = 60.0
+_reinit_lock = threading.Lock()
+_reinit_at = 0.0
+
+from .dbconf import build_dsn  # PolarDB 优先，POSTGRES_* 仅兼容
+from . import dbcompat  # 双方言访问层
+
+PG_DSN = build_dsn("system-service", override="SYSTEM_PG_DSN")
 CST = timezone(timedelta(hours=8))
 
 # 权限资源与动作：前端菜单过滤、角色权限矩阵共用同一份定义
@@ -148,23 +155,19 @@ _pg_conn = None
 
 
 def pg_conn():
-    """惰性连接 + autocommit（与 ai-service 等其余微服务保持同一惯例）。"""
+    """惰性连接；连接串优先 PG，MySQL 方言由 dbcompat 选择 MYSQL_DSN。"""
     global _pg_conn
     if _pg_conn is None or getattr(_pg_conn, "closed", 1):
-        _pg_conn = psycopg2.connect(PG_DSN, connect_timeout=5)
-        _pg_conn.autocommit = True
+        _pg_conn = dbcompat.connect(PG_DSN)
     return _pg_conn
 
 
 def pg_exec(sql: str, params: tuple = ()) -> None:
-    with pg_conn().cursor() as cur:
-        cur.execute(sql, params)
+    dbcompat.execute(sql, params, conn=pg_conn())
 
 
 def pg_query(sql: str, params: tuple = ()) -> List[Dict[str, Any]]:
-    with pg_conn().cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-        cur.execute(sql, params)
-        return [dict(r) for r in cur.fetchall()]
+    return dbcompat.query(sql, params, conn=pg_conn())
 
 
 def pg_scalar(sql: str, params: tuple = ()):
@@ -185,8 +188,13 @@ def to_cst_str(v) -> Optional[str]:
     return v.astimezone(CST).strftime("%Y-%m-%d %H:%M:%S")
 
 
-def init_db() -> None:
-    """建表 + 种子数据；失败不阻塞服务启动（与其他微服务一致）。"""
+def _init_db_once() -> bool:
+    """执行一次建表 + 种子数据；全部语句幂等，可安全重跑。
+
+    成功返回 True 并清空 INIT_DB_ERROR；失败返回 False 并把原因记进
+    INIT_DB_ERROR（服务照常启动，/health 会带出来）。
+    """
+    global INIT_DB_ERROR
     try:
         pg_exec(
             """
@@ -430,13 +438,53 @@ def init_db() -> None:
                 (t["code"],),
             )
         print("[system-service] init_db done", flush=True)
+        INIT_DB_ERROR = None
+        return True
     except Exception as e:  # noqa: BLE001
         # 建表/种子失败不阻塞启动（其他微服务可以先起来），但不能静默：
         # 把原因记进 INIT_DB_ERROR，/health 会带出来，日志里也留完整堆栈。
-        global INIT_DB_ERROR
         INIT_DB_ERROR = f"{type(e).__name__}: {e}"
         print(f"[system-service] init_db FAILED: {INIT_DB_ERROR}", flush=True)
         traceback.print_exc()
+        return False
+
+
+def init_db(retry_delays: Tuple[float, ...] = _INIT_RETRY_DELAYS) -> bool:
+    """带退避重试的初始化入口：首次失败后再试 len(retry_delays) 次。
+
+    retry_delays=() 表示只跑一次（运行期自愈用，避免在请求路径上长时间阻塞）。
+    """
+    if _init_db_once():
+        return True
+    for delay in retry_delays:
+        print(f"[system-service] init_db 将在 {delay}s 后重试", flush=True)
+        time.sleep(delay)
+        if _init_db_once():
+            return True
+    return False
+
+
+def ensure_db_ready(min_interval: float = _REINIT_MIN_INTERVAL) -> bool:
+    """启动期初始化失败后的自愈入口，供 /health 调用。
+
+    仍标记为失败时，按 min_interval 限频在后台线程重跑一次 init_db（单飞），
+    不在请求线程里阻塞探活。返回「当前是否已没有初始化错误」。
+    """
+    global _reinit_at
+    if not INIT_DB_ERROR:
+        return True
+    now = time.monotonic()
+    if now - _reinit_at >= min_interval and _reinit_lock.acquire(blocking=False):
+        _reinit_at = now
+
+        def _run() -> None:
+            try:
+                init_db(retry_delays=())
+            finally:
+                _reinit_lock.release()
+
+        threading.Thread(target=_run, name="db-reinit", daemon=True).start()
+    return not INIT_DB_ERROR
 
 
 def pg_json(v: Any) -> str:

@@ -42,10 +42,12 @@ spec:
           ports: [{ containerPort: 80 }]
           volumeMounts:
             - { name: nginx-conf-dir, mountPath: /etc/nginx/conf.d }
-          readinessProbe: { httpGet: { path: /index.html, port: 80 }, initialDelaySeconds: 3, periodSeconds: 10 }
+          readinessProbe: { httpGet: { path: /health, port: 80 }, initialDelaySeconds: 3, periodSeconds: 10 }
           resources:
+            # 128Mi 在 Docker Desktop 上会被 nginx 的页缓存算进 cgroup，反复 OOMKilled；
+            # 云上同样给 256Mi，nginx 实际常驻只有十几 Mi，limit 只是上限。
             requests: { cpu: 20m, memory: 32Mi }
-            limits: { cpu: 300m, memory: 128Mi }
+            limits: { cpu: 300m, memory: 256Mi }
       volumes:
         - name: nginx-template
           configMap: { name: web-nginx-conf }

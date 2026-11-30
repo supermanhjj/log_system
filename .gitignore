@@ -51,9 +51,14 @@ docs/screenshots/
 
 # ---- 离线交付包与重打工作目录（镜像/压缩包体积过大，不入库）----
 deploy/k8s/offline-bundle/
+deploy/k8s/ruilog-offline-bundle-*.tar.gz
 deploy/k8s/.rebundle_work/
 deploy/k8s/.manual_work/
+deploy/k8s/platform/rendered/
 .tmp_ruilog_manual/
+.tmp_deploy_review/
+.tmp_product_manual/
+frontend.zip
 .buildx/
 
 # ---- Java / Flink 构建产物（源码入库，jar 由 maven 构建）----

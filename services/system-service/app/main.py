@@ -117,6 +117,8 @@ def tenant_code_exists(code: str) -> bool:
 def health():
     # init_db 失败时服务仍会起来（方便其他服务先启动），但不能让健康检查假装没事：
     # 把原因带出来，探活日志一眼能分清是"表没建成功"还是"服务真挂了"。
+    # 自愈：启动期一次瞬时失败（DNS/网络未就绪）会被标记记死，这里按 60s 限频后台重试。
+    db_mod.ensure_db_ready()
     if db_mod.INIT_DB_ERROR:
         return {"status": "degraded", "service": "system-service", "dbInit": db_mod.INIT_DB_ERROR}
     return {"status": "ok", "service": "system-service", "dbInit": "ok"}

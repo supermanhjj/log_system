@@ -44,7 +44,9 @@ from pydantic import BaseModel, Field
 from .authz import current_identity, is_admin, resolve_ingest_tenant, resolve_tenant
 from . import api_pipelines
 from . import index_manager
-from . import kafka_writer
+from . import ch_writer
+from . import mq_consumer
+from . import mq_writer as kafka_writer  # 双协议入口：MQ_TYPE=kafka|rocketmq，接口与旧 kafka_writer 一致
 from . import log_schema
 from . import pipeline
 from . import pipeline_store
@@ -59,14 +61,10 @@ OPENSEARCH_SCHEME = os.getenv("OPENSEARCH_SCHEME", "http")
 OPENSEARCH_USER = os.getenv("OPENSEARCH_USER", "")
 OPENSEARCH_PASSWORD = os.getenv("OPENSEARCH_PASSWORD", "")
 OPENSEARCH_VERIFY_CERTS = os.getenv("OPENSEARCH_VERIFY_CERTS", "false").lower() == "true"
-PG_DSN = os.getenv(
-    "INGEST_PG_DSN",
-    f"dbname={os.getenv('POSTGRES_DB', 'logdb')} "
-    f"user={os.getenv('POSTGRES_USER', 'loguser')} "
-    f"password={os.getenv('POSTGRES_PASSWORD', 'logpass')} "
-    f"host={os.getenv('POSTGRES_HOST', 'postgres')} "
-    f"port={os.getenv('POSTGRES_PORT', '5432')}",
-)
+from .dbconf import build_dsn  # PolarDB 优先，POSTGRES_* 仅兼容
+from . import dbcompat  # 双方言访问层
+
+PG_DSN = build_dsn("ingest-service", override="INGEST_PG_DSN")
 KAFKA_BROKER = os.getenv("KAFKA_BROKER", "kafka:9092")
 AGENT_SERVICE = os.getenv("AGENT_SERVICE_URL", "http://agent-service:8000")
 
@@ -166,20 +164,16 @@ _pg_conn = None
 def pg_conn():
     global _pg_conn
     if _pg_conn is None or getattr(_pg_conn, "closed", 1):
-        _pg_conn = psycopg2.connect(PG_DSN, connect_timeout=5)
-        _pg_conn.autocommit = True
+        _pg_conn = dbcompat.connect(PG_DSN)
     return _pg_conn
 
 
 def pg_exec(sql: str, params: tuple = ()) -> None:
-    with pg_conn().cursor() as cur:
-        cur.execute(sql, params)
+    dbcompat.execute(sql, params, conn=pg_conn())
 
 
 def pg_query(sql: str, params: tuple = ()) -> List[Dict[str, Any]]:
-    with pg_conn().cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-        cur.execute(sql, params)
-        return [dict(r) for r in cur.fetchall()]
+    return dbcompat.query(sql, params, conn=pg_conn())
 
 
 DEFAULT_SETTINGS: Dict[str, Any] = {
@@ -351,7 +345,7 @@ def save_settings(value: Dict[str, Any]) -> Dict[str, Any]:
         INSERT INTO ingest_settings (key, value, updated_at) VALUES ('global', %s, now())
         ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value, updated_at=now()
         """,
-        (psycopg2.extras.Json(merged),),
+        (dbcompat.json_param(merged),),
     )
     _cache.clear()
     return merged
@@ -514,9 +508,20 @@ def discover(idx: str, roles: Dict[str, Any], days: int,
         if f:
             sub[key] = {"terms": {"field": f, "size": 20}}
 
+    # 口径：数据源台账只认「采集端上报」的日志。
+    # 采集器（fluent-bit）会给每条记录打 cluster_id（deploy 的 Record cluster_id ${CLUSTER_ID}），
+    # 而绕过采集器手工 POST /ingest 的联调/演示数据没有该字段——这类数据会污染数据源列表
+    # （出现 k8s-pod、mq-demo 之类「自动发现」且健康度 0% 的假来源），因此按 cluster_id 是否存在过滤。
+    # 老索引没有 cluster_id 字段时自动放弃该过滤，避免把整页清空。
+    must: List[Dict[str, Any]] = [rng(frm)]
+    require_collector = os.getenv("DISCOVERY_REQUIRE_COLLECTOR", "1").strip().lower() \
+        not in ("0", "false", "no", "off")
+    collector_filtered = bool(require_collector and "cluster_id" in fields)
+    if collector_filtered:
+        must.append({"exists": {"field": "cluster_id"}})
     body = {
         "size": 0,
-        "query": {"bool": {"must": [rng(frm)]}},
+        "query": {"bool": {"must": must}},
         "aggs": {"sources": {"terms": {"field": sf, "size": 500}, "aggs": sub}},
     }
     try:
@@ -546,6 +551,7 @@ def discover(idx: str, roles: Dict[str, Any], days: int,
         }
     meta = {
         "index": idx,
+        "collectorOnly": collector_filtered,
         "sourceField": sf,
         "timeField": tf,
         "from": frm,
@@ -739,8 +745,8 @@ def _upsert_sql(p: SourceIn) -> Tuple[str, Dict[str, Any]]:
         "display_name": p.display_name, "ingest_type": p.ingest_type,
         "endpoint": p.endpoint, "region": p.region, "encoding": p.encoding,
         "parser_rule": p.parser_rule, "sample_rate": p.sample_rate,
-        "target_index": p.target_index, "field_map": psycopg2.extras.Json(p.field_map),
-        "tags": psycopg2.extras.Json(p.tags), "extra": psycopg2.extras.Json(p.extra),
+        "target_index": p.target_index, "field_map": dbcompat.json_param(p.field_map),
+        "tags": dbcompat.json_param(p.tags), "extra": dbcompat.json_param(p.extra),
         "status_override": p.status_override,
         "silence_warn_min": p.silence_warn_min, "silence_offline_min": p.silence_offline_min,
         "owner": p.owner, "note": p.note,
@@ -778,7 +784,9 @@ def health():
         "status": "ok",
         "service": "ingest-service",
         "storageMode": kafka_writer.mode(),
+        "pipeline": pipeline.health(),
         "kafkaWriter": kafka_writer.health(),
+        "mqConsumer": mq_consumer.health(),
     }
 
 
@@ -961,7 +969,7 @@ def ingest(
         raise HTTPException(status_code=400, detail="records 中没有有效的日志对象")
     pipeline.process(docs, tenant)
 
-    written = {"opensearch": False, "kafka": False}
+    written = {"opensearch": False, "kafka": False, "clickhouse": False}
     errors = []
     # kafka 模式下不落 OS，但响应里仍需给出稳定的写入目标名（写别名），
     # 否则返回体会因 idx 未定义直接 500——切换模式时最容易踩的坑。
@@ -983,6 +991,14 @@ def ingest(
             written["kafka"] = True
         except Exception as e:  # noqa: BLE001
             errors.append(f"kafka: {e}")
+    # 聚合引擎是 CH 时同步写一份：ES 负责检索，CH 负责聚合。
+    # 但「仅 MQ」形态下 CH 由消费端统一回写，网关再直写会重复计两次。
+    if ch_writer.enabled() and kafka_writer.mode() != "kafka":
+        try:
+            ch_writer.publish(docs, tenant)
+            written["clickhouse"] = True
+        except Exception as e:  # noqa: BLE001
+            errors.append(f"clickhouse: {e}")
     if errors and not any(written.values()):
         raise HTTPException(status_code=502, detail="; ".join(errors))
 
@@ -993,7 +1009,7 @@ def ingest(
         "index": idx,
         "written": written,
         "storageMode": kafka_writer.mode(),
-        "message": ("已写入 " + idx) if written["opensearch"] else "已写入 Kafka（由 Flink 落 OS/CH）",
+        "message": ("已写入 " + idx) if written["opensearch"] else "已写入 MQ（由内置消费端/Flink 落 OS/CH）",
     }
 
 
@@ -1028,6 +1044,7 @@ def _alias_refresh_loop() -> None:
 def _startup():
     init_db()
     ensure_tenant_targets()
+    mq_consumer.start()
     threading.Thread(target=_alias_refresh_loop, daemon=True).start()
 
 
@@ -1776,6 +1793,7 @@ def ingest_collector(
     accepted = 0
     kafka_ok = 0
     os_ok = 0
+    ch_ok = 0
     errors = []
     # 逐个租户写：OS 走该租户的写别名，Kafka 按租户 key 分区。
     for tenant, docs in buckets.items():
@@ -1796,9 +1814,14 @@ def ingest_collector(
                     kafka_ok += kafka_writer.publish(part, kafka_tenant)
                 except Exception as e:  # noqa: BLE001
                     errors.append(f"kafka[{kafka_tenant}]: {e}")
+            if ch_writer.enabled():
+                try:
+                    ch_ok += ch_writer.publish(part, kafka_tenant)
+                except Exception as e:  # noqa: BLE001
+                    errors.append(f"clickhouse[{kafka_tenant}]: {e}")
             accepted += len(part)
 
-    if errors and os_ok == 0 and kafka_ok == 0:
+    if errors and os_ok == 0 and kafka_ok == 0 and ch_ok == 0:
         raise HTTPException(status_code=502, detail="; ".join(errors[:5]))
 
     if unassigned:
@@ -1808,11 +1831,11 @@ def ingest_collector(
             flush=True,
         )
     return {
-        "ok": os_ok > 0 or kafka_ok > 0,
+        "ok": os_ok > 0 or kafka_ok > 0 or ch_ok > 0,
         "accepted": accepted,
         "rejected": rejected + unassigned,
         "tenantMismatches": mismatches,
-        "written": {"opensearch": os_ok, "kafka": kafka_ok},
+        "written": {"opensearch": os_ok, "kafka": kafka_ok, "clickhouse": ch_ok},
         "storageMode": kafka_writer.mode(),
         "byTenant": {k: len(v) for k, v in buckets.items()},
         "unassigned": unassigned,

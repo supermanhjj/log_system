@@ -39,14 +39,10 @@ OPENSEARCH_SCHEME = os.getenv("OPENSEARCH_SCHEME", "http")
 OPENSEARCH_USER = os.getenv("OPENSEARCH_USER", "")
 OPENSEARCH_PASSWORD = os.getenv("OPENSEARCH_PASSWORD", "")
 OPENSEARCH_VERIFY_CERTS = os.getenv("OPENSEARCH_VERIFY_CERTS", "false").lower() == "true"
-PG_DSN = os.getenv(
-    "ALARM_PG_DSN",
-    f"dbname={os.getenv('POSTGRES_DB', 'logdb')} "
-    f"user={os.getenv('POSTGRES_USER', 'loguser')} "
-    f"password={os.getenv('POSTGRES_PASSWORD', 'logpass')} "
-    f"host={os.getenv('POSTGRES_HOST', 'postgres')} "
-    f"port={os.getenv('POSTGRES_PORT', '5432')}",
-)
+from .dbconf import build_dsn  # PolarDB 优先，POSTGRES_* 仅兼容
+from . import dbcompat  # 双方言访问层
+
+PG_DSN = build_dsn("alarm-service", override="ALARM_PG_DSN")
 
 
 def _opensearch_kwargs():
@@ -138,22 +134,16 @@ _pg_conn = None
 def pg_conn():
     global _pg_conn
     if _pg_conn is None or getattr(_pg_conn, "closed", 1):
-        _pg_conn = psycopg2.connect(PG_DSN, connect_timeout=5)
-        _pg_conn.autocommit = True
+        _pg_conn = dbcompat.connect(PG_DSN)
     return _pg_conn
 
 
 def pg_exec(sql: str, params: tuple = ()):
-    conn = pg_conn()
-    with conn.cursor() as cur:
-        cur.execute(sql, params)
+    dbcompat.execute(sql, params, conn=pg_conn())
 
 
 def pg_query(sql: str, params: tuple = ()):
-    conn = pg_conn()
-    with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-        cur.execute(sql, params)
-        return cur.fetchall()
+    return dbcompat.query(sql, params, conn=pg_conn())
 
 
 def init_db() -> None:
@@ -223,21 +213,22 @@ def init_db() -> None:
         # 并去重、清空空值，避免老规则继续展示已下线的渠道。
         # LIKE 用参数化：pg_exec 以空 tuple 调 execute 时，SQL 里的裸 % 会被
         # psycopg2 当成占位符，抛 "tuple index out of range"。
-        pg_exec(
-            """
-            UPDATE alarm_rules
-            SET notify = COALESCE((
-                SELECT array_to_string(ARRAY(
-                    SELECT DISTINCT x
-                    FROM unnest(string_to_array(replace(notify, 'wecom', 'sms'), ',')) AS x
-                    WHERE x <> ''
-                    ORDER BY x
-                ), ',')
-            ), '')
-            WHERE notify LIKE %s
-            """,
-            ("%wecom%",),
-        )
+        if not dbcompat.is_mysql():
+            pg_exec(
+                """
+                UPDATE alarm_rules
+                SET notify = COALESCE((
+                    SELECT array_to_string(ARRAY(
+                        SELECT DISTINCT x
+                        FROM unnest(string_to_array(replace(notify, 'wecom', 'sms'), ',')) AS x
+                        WHERE x <> ''
+                        ORDER BY x
+                    ), ',')
+                ), '')
+                WHERE notify LIKE %s
+                """,
+                ("%wecom%",),
+            )
         pg_exec(
             """
             CREATE TABLE IF NOT EXISTS alarm_event_states (
@@ -1590,6 +1581,14 @@ def close_events(req: CloseReq, tenant: Optional[str] = Query(None),
 def close_one(event_id: str, req: Dict[str, Any] = {}, tenant: Optional[str] = Query(None),
               identity: Dict[str, Any] = Depends(current_identity)):
     tenant = resolve_tenant(identity, tenant)
+    # 与批量关闭保持同一语义：已恢复的事件重复关闭直接跳过，
+    # 否则会把首个处理人与关闭时间（updated_at）覆盖掉，关闭后的新命中判定也跟着漂移。
+    st = pg_query(
+        "SELECT status FROM alarm_event_states WHERE tenant=%s AND event_id=%s",
+        (tenant, event_id),
+    )
+    if st and st[0]["status"] == "已恢复":
+        return {"ok": True, "eventId": event_id, "status": "已恢复", "skipped": True}
     set_event_state(tenant, event_id, "已恢复", req.get("handler"), req.get("reason"))
     return {"ok": True, "eventId": event_id, "status": "已恢复"}
 

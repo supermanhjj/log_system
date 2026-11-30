@@ -1,4 +1,4 @@
-"""解析规则与采集器凭证的持久化层（PostgreSQL）。
+"""解析规则与采集器凭证的持久化层（PostgreSQL/GaussDB + PolarDB MySQL 5.7）。
 
 独立于 main.py 的 pg 工具，避免循环导入；沿用同一套 PG_DSN / 环境变量约定。
 CRUD 频率很低（改规则才写），每次短连接即可；执行侧的 30 秒缓存才是热路径。
@@ -10,17 +10,10 @@ import json
 import os
 from typing import Any, Dict, List, Optional
 
-import psycopg2
-import psycopg2.extras
+from . import dbcompat  # 双方言访问层
+from .dbconf import build_dsn  # PolarDB 优先，POSTGRES_* 仅兼容
 
-PG_DSN = os.getenv(
-    "INGEST_PG_DSN",
-    f"dbname={os.getenv('POSTGRES_DB', 'logdb')} "
-    f"user={os.getenv('POSTGRES_USER', 'loguser')} "
-    f"password={os.getenv('POSTGRES_PASSWORD', 'logpass')} "
-    f"host={os.getenv('POSTGRES_HOST', 'postgres')} "
-    f"port={os.getenv('POSTGRES_PORT', '5432')}",
-)
+PG_DSN = build_dsn("ingest-service", override="INGEST_PG_DSN")
 
 
 def pg_query(sql: str, params: tuple = ()) -> List[Dict[str, Any]]:
@@ -31,25 +24,11 @@ def pg_query(sql: str, params: tuple = ()) -> List[Dict[str, Any]]:
     表现是接口返回 200、库里查不到，后续按 code 建规则就报「解析器不存在」。
     SELECT 多一次 commit 没有副作用，统一提交最稳。
     """
-    conn = psycopg2.connect(PG_DSN)
-    try:
-        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-            cur.execute(sql, params)
-            rows = [dict(r) for r in cur.fetchall()]
-        conn.commit()
-        return rows
-    finally:
-        conn.close()
+    return dbcompat.query(sql, params, pg_dsn=PG_DSN)
 
 
 def pg_exec(sql: str, params: tuple = ()) -> None:
-    conn = psycopg2.connect(PG_DSN)
-    try:
-        with conn.cursor() as cur:
-            cur.execute(sql, params)
-        conn.commit()
-    finally:
-        conn.close()
+    dbcompat.execute(sql, params, pg_dsn=PG_DSN)
 
 
 def init_tables() -> None:
@@ -137,18 +116,19 @@ def list_pipelines(enabled_only: bool = False) -> List[Dict[str, Any]]:
 def upsert_pipeline(code: str, name: str, priority: int, match: Dict[str, Any],
                     parser_code: str, mapping: Dict[str, Any],
                     tenant_code: str = "", enabled: bool = True) -> Dict[str, Any]:
+    # MySQL 5.7 无 CTE：把 parser 子查询放进 FROM，语义不变。
     rows = pg_query("""
-        WITH parser AS (SELECT id FROM log_parsers WHERE code=%s)
         INSERT INTO log_pipelines
             (code, name, priority, match, parser_id, mapping, tenant_code, enabled, updated_at)
-        SELECT %s, %s, %s, %s::jsonb, parser.id, %s::jsonb, %s, %s, now() FROM parser
+        SELECT %s, %s, %s, %s::jsonb, p.id, %s::jsonb, %s, %s, now()
+          FROM (SELECT id FROM log_parsers WHERE code=%s) p
         ON CONFLICT (code) DO UPDATE SET
             name=EXCLUDED.name, priority=EXCLUDED.priority, match=EXCLUDED.match,
             parser_id=EXCLUDED.parser_id, mapping=EXCLUDED.mapping,
             tenant_code=EXCLUDED.tenant_code, enabled=EXCLUDED.enabled, updated_at=now()
         RETURNING id, code, name, priority, match, parser_id, mapping, tenant_code, enabled
-    """, (parser_code, code, name, priority, _json(match), _json(mapping),
-          tenant_code, enabled))
+    """, (code, name, priority, _json(match), _json(mapping),
+          tenant_code, enabled, parser_code))
     if not rows:
         raise ValueError(f"解析器不存在：{parser_code}")
     return rows[0]
@@ -320,6 +300,8 @@ def seed_defaults() -> None:
 
     # ---- 定点迁移：早期 java-logback 种子把 @timestamp 映射到正文时间 ----
     # 只改「mapping 仍等于旧种子」的行：现场自己调过的规则（mapping 已变）不动。
+    if dbcompat.is_mysql():
+        return  # MySQL 新库没有历史 @timestamp 映射，跳过 PG JSON 运算符迁移
     pg_exec("""
         UPDATE log_pipelines
            SET mapping = %s::jsonb

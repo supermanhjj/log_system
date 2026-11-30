@@ -51,14 +51,15 @@ OPENSEARCH_PASSWORD = os.getenv("OPENSEARCH_PASSWORD", "")
 OPENSEARCH_VERIFY_CERTS = os.getenv("OPENSEARCH_VERIFY_CERTS", "false").lower() == "true"
 REDIS_HOST = os.getenv("REDIS_HOST", "redis")
 REDIS_PORT = int(os.getenv("REDIS_PORT", "6379"))
-PG_DSN = os.getenv(
-    "AGENT_PG_DSN",
-    f"dbname={os.getenv('POSTGRES_DB', 'logdb')} "
-    f"user={os.getenv('POSTGRES_USER', 'loguser')} "
-    f"password={os.getenv('POSTGRES_PASSWORD', 'logpass')} "
-    f"host={os.getenv('POSTGRES_HOST', 'postgres')} "
-    f"port={os.getenv('POSTGRES_PORT', '5432')}",
-)
+# 云 Redis（阿里云 Tair/Redis、华为云 DCS）默认开访问密码；
+# 本地自建不开密码时留空，行为与原来一致。
+REDIS_PASSWORD = os.getenv("REDIS_PASSWORD", "")
+REDIS_DB = int(os.getenv("REDIS_DB", "0") or 0)
+REDIS_SSL = os.getenv("REDIS_SSL", "false").lower() == "true"
+from .dbconf import build_dsn  # PolarDB 优先，POSTGRES_* 仅兼容
+from . import dbcompat  # 双方言访问层
+
+PG_DSN = build_dsn("agent-service", override="AGENT_PG_DSN")
 FLUENTBIT_VERSION_HINT = os.getenv("FLUENTBIT_IMAGE_VERSION", "5.2.0")
 # 接入包生成时要把目标主机写进 hosts 台账（ingest-service 持有该表）。
 # 走集群内 service DNS；部署到集群外时用环境变量覆盖。
@@ -76,8 +77,14 @@ def _opensearch_kwargs():
 
 
 os_client = OpenSearch(**_opensearch_kwargs())
-rds = redis.Redis(host=REDIS_HOST, port=REDIS_PORT, decode_responses=True,
-                  socket_connect_timeout=2, socket_timeout=2)
+_redis_kw = dict(host=REDIS_HOST, port=REDIS_PORT, db=REDIS_DB, decode_responses=True,
+                 socket_connect_timeout=2, socket_timeout=2)
+if REDIS_PASSWORD:
+    _redis_kw["password"] = REDIS_PASSWORD
+if REDIS_SSL:
+    _redis_kw["ssl"] = True
+    _redis_kw["ssl_cert_reqs"] = None
+rds = redis.Redis(**_redis_kw)
 
 CST = timezone(timedelta(hours=8))
 DEFAULT_TENANT = "i6000"            # 心跳未自报租户时的历史默认值（现有采集端均未传）
@@ -122,20 +129,16 @@ _pg_conn = None
 def pg_conn():
     global _pg_conn
     if _pg_conn is None or getattr(_pg_conn, "closed", 1):
-        _pg_conn = psycopg2.connect(PG_DSN, connect_timeout=5)
-        _pg_conn.autocommit = True
+        _pg_conn = dbcompat.connect(PG_DSN)
     return _pg_conn
 
 
 def pg_exec(sql: str, params: tuple = ()) -> None:
-    with pg_conn().cursor() as cur:
-        cur.execute(sql, params)
+    dbcompat.execute(sql, params, conn=pg_conn())
 
 
 def pg_query(sql: str, params: tuple = ()) -> List[Dict[str, Any]]:
-    with pg_conn().cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-        cur.execute(sql, params)
-        return [dict(r) for r in cur.fetchall()]
+    return dbcompat.query(sql, params, conn=pg_conn())
 
 
 def init_db() -> None:
@@ -596,7 +599,7 @@ def build_agents(tenant: str) -> Dict[str, Any]:
         else:
             rows = pg_query("SELECT * FROM agents WHERE tenant_id=%s ORDER BY hostname", (tenant,))
     except Exception as e:  # noqa: BLE001
-        raise HTTPException(status_code=503, detail=f"PostgreSQL 不可用：{e}")
+        raise HTTPException(status_code=503, detail=f"关系库不可用：{e}")
     items: List[Dict[str, Any]] = []
     for r in rows:
         a = row_to_agent(r)
@@ -895,10 +898,10 @@ def update_agent(
         WHERE tenant_id=%s AND hostname=%s
         """,
         (payload.ip, payload.version, payload.region, payload.os, payload.status_override,
-         payload.heartbeat_timeout_sec, psycopg2.extras.Json(payload.host_values),
-         psycopg2.extras.Json(payload.source_keys), psycopg2.extras.Json(payload.field_map),
-         psycopg2.extras.Json(payload.config), psycopg2.extras.Json(payload.tags),
-         psycopg2.extras.Json(payload.extra), payload.note, effective, hostname),
+         payload.heartbeat_timeout_sec, dbcompat.json_param(payload.host_values),
+         dbcompat.json_param(payload.source_keys), dbcompat.json_param(payload.field_map),
+         dbcompat.json_param(payload.config), dbcompat.json_param(payload.tags),
+         dbcompat.json_param(payload.extra), payload.note, effective, hostname),
     )
     _rate_cache.clear()
     return {"ok": True, "hostname": hostname}
@@ -923,7 +926,7 @@ def send_command(
         INSERT INTO agent_commands (tenant_id, hostname, type, payload, detail)
         VALUES (%s, %s, %s, %s, %s) RETURNING id
         """,
-        (effective, hostname, req.type, psycopg2.extras.Json(req.payload), req.note),
+        (effective, hostname, req.type, dbcompat.json_param(req.payload), req.note),
     )
     return {"ok": True, "commandId": row[0]["id"], "status": "pending",
             "note": "指令已进入队列，将在该 Agent 下一次心跳的响应中下发；确认状态以 Agent 回传 ack 为准"}
@@ -1008,7 +1011,7 @@ def list_upgrade_tasks(
                 (effective, limit),
             )
     except Exception as e:  # noqa: BLE001
-        raise HTTPException(status_code=503, detail=f"PostgreSQL 不可用：{e}")
+        raise HTTPException(status_code=503, detail=f"关系库不可用：{e}")
     tasks = [task_progress(r) for r in rows]
     running = next((t for t in tasks if t["status"] == "running"), None)
     return {"items": tasks, "active": running, "total": len(tasks)}
@@ -1046,7 +1049,7 @@ def create_upgrade_task(
             INSERT INTO agent_commands (tenant_id, hostname, type, payload, task_id, detail)
             VALUES (%s, %s, 'upgrade', %s, %s, %s)
             """,
-            (effective, a["hostname"], psycopg2.extras.Json({
+            (effective, a["hostname"], dbcompat.json_param({
                 "version": req.target_version, "strategy": "rolling",
                 "resume": True, "currentVersion": a["version"],
             }), tid, req.note),

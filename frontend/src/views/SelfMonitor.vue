@@ -36,13 +36,19 @@ const realTenants = computed(() => app.tenants.filter((t) => t.value !== 'all'))
 const attentionItems = computed(() =>
   (health.value?.items || []).filter((it) => it.status === 'warn' || it.status === 'fail'),
 )
+const isMutedHealth = (it) => it.status === 'unknown' || it.status === 'skip'
 const healthGroups = computed(() => {
   if (!health.value) return []
   const groups = {}
   health.value.items.forEach((it) => {
     ;(groups[it.group] = groups[it.group] || []).push(it)
   })
-  return Object.entries(groups).map(([name, items]) => ({ name, items }))
+  // 置灰的可选/未启用组件统一排到每组末尾，保证正常组件先露头。
+  // 只对 unknown/skip 分组；warn/fail 仍按接口顺序留在前面供关注。
+  return Object.entries(groups).map(([name, items]) => ({
+    name,
+    items: [...items].sort((a, b) => Number(isMutedHealth(a)) - Number(isMutedHealth(b))),
+  }))
 })
 const statusMeta = {
   ok: { text: '正常', color: '#1f9d55', bg: '#e8f7ee', type: 'success' },
@@ -204,20 +210,19 @@ onBeforeUnmount(() => {
   topoRO = null
 })
 
-const topoLayer = {
-  collector: 0,
-  gateway: 1,
-  control: 1,
-  buffer: 2,
-  compute: 3,
-  storage: 4,
-  tenant: 5,
-  index: 6,
-  query: 7,
-  platform: 7,
-  web: 8,
-}
-const topoLayerTitle = ['采集器', '接入/管控', '缓冲', '计算', '存储', '租户', '索引', '查询/平台', 'Web 展示']
+// 层不是固定模板：只渲染后端当前实际返回的节点所在的层，
+// 直写形态没有缓冲/计算节点时，拓扑不再出现空白「计算」列。
+const topoLayerGroups = [
+  { key: 'collector', title: '采集器', layers: ['collector'] },
+  { key: 'access', title: '接入/管控', layers: ['gateway', 'control'] },
+  { key: 'buffer', title: '缓冲', layers: ['buffer'] },
+  { key: 'compute', title: '计算', layers: ['compute'] },
+  { key: 'storage', title: '存储', layers: ['storage'] },
+  { key: 'tenant', title: '租户', layers: ['tenant'] },
+  { key: 'index', title: '索引', layers: ['index'] },
+  { key: 'query', title: '查询/平台', layers: ['query', 'platform'] },
+  { key: 'web', title: 'Web 展示', layers: ['web'] },
+]
 const topoColor = { ok: '#1f9d55', warn: '#d69e2e', fail: '#c53030', unknown: '#a0aec0' }
 
 const topoLayout = computed(() => {
@@ -226,18 +231,35 @@ const topoLayout = computed(() => {
   const H = topoBox.value.H
   const left = 110
   const right = W - 110
-  const layers = {}
-  topology.value.nodes.forEach((n) => {
-    const idx = topoLayer[n.layer] ?? 9
-    ;(layers[idx] = layers[idx] || []).push(n)
-  })
+  const hasEdge = (id) => (topology.value.edges || []).some((e) => e.source === id || e.target === id)
+  const groups = topoLayerGroups
+    .map((g) => ({ ...g, items: topology.value.nodes.filter((n) => g.layers.includes(n.layer)) }))
+    .filter((g) => g.items.length)
+  const span = Math.max(1, groups.length - 1)
   const nodes = []
-  Object.entries(layers).forEach(([idxText, items]) => {
-    const idx = Number(idxText)
-    const x = left + idx * ((right - left) / 8)
-    items.sort((a, b) => a.label.localeCompare(b.label, 'zh-CN'))
-    items.forEach((n, i) => {
-      const y = items.length === 1 ? H / 2 : 62 + (i * (H - 96)) / (items.length - 1)
+  groups.forEach((g, idx) => {
+    const x = groups.length === 1 ? W / 2 : left + idx * ((right - left) / span)
+    g.items.sort((a, b) => a.label.localeCompare(b.label, 'zh-CN'))
+    // 灰色可选节点（未部署/待机）统一放在该列最上方，像 ClickHouse 一样
+    // 与其它灰色节点平行展示；正在使用的节点不占用这条上部带。
+    const isOptional = (n) => n.status === 'unknown' && n.meta?.active === false && !hasEdge(n.id)
+    const optional = g.items.filter(isOptional)
+    const active = g.items.filter((n) => !optional.includes(n))
+    g.items.forEach((n) => {
+      let y
+      if (optional.includes(n)) {
+        y = 62 + optional.indexOf(n) * 40
+      } else if (g.key === 'compute' && optional.length && active.length === 1) {
+        // 计算列有“内置计算 + 可选 Flink”时，活动计算放在中部，
+        // 避开 Agent→Redis 的底部横向连线。
+        y = H * 0.62
+      } else if (optional.length && active.length) {
+        const i = active.indexOf(n)
+        y = active.length === 1 ? H * 0.62 : 140 + (i * (H - 210)) / (active.length - 1)
+      } else {
+        const i = active.indexOf(n)
+        y = active.length === 1 ? H / 2 : 62 + (i * (H - 96)) / (active.length - 1)
+      }
       const r = n.layer === 'web' ? 24 : (n.layer === 'storage' ? 20 : (n.layer === 'collector' ? 14 : 17))
       nodes.push({
         ...n, x, y, r,
@@ -256,22 +278,30 @@ const topoLayout = computed(() => {
     const dx = to.x - from.x
     const dy = to.y - from.y
     const len = Math.hypot(dx, dy) || 1
+    // 反向边（如 redis→agent）与正向边端点相同，会完全重叠成一条线；
+    // 沿法线方向平移 6px，让「写入」「回读」两条依赖都能看见箭头。
+    const back = to.x < from.x
+    const ox = back ? (-dy / len) * 6 : 0
+    const oy = back ? (dx / len) * 6 : 0
     return {
       ...e,
       key: `${e.source}->${e.target}`,
       forward: to.x >= from.x,
       flowDelay: `${((Math.min(from.x, to.x) / W) * 1.8).toFixed(2)}s`,
-      x1: from.x + (dx / len) * from.r,
-      y1: from.y + (dy / len) * from.r,
-      x2: to.x - (dx / len) * (to.r + 3),
-      y2: to.y - (dy / len) * (to.r + 3),
+      x1: from.x + (dx / len) * from.r + ox,
+      y1: from.y + (dy / len) * from.r + oy,
+      x2: to.x - (dx / len) * (to.r + 3) + ox,
+      y2: to.y - (dy / len) * (to.r + 3) + oy,
       color: topoColor[e.status] || topoColor.unknown,
       title: `${from.label} → ${to.label} · ${e.label || ''}${e.metric ? ' · ' + e.metric : ''}`,
     }
   }).filter(Boolean)
   return {
     W, H, nodes, edges,
-    guides: topoLayerTitle.map((title, idx) => ({ title, x: left + idx * ((right - left) / 8) })),
+    guides: groups.map((g, idx) => ({
+      title: g.title,
+      x: groups.length === 1 ? W / 2 : left + idx * ((right - left) / span),
+    })),
   }
 })
 
@@ -427,7 +457,7 @@ const selectedNeighborCount = computed(() => Math.max(0, relatedNodeIds.value.si
       </div>
       <el-empty v-else description="拓扑数据加载中" :image-size="60" />
       <div class="chart-foot">
-        <span>链路：采集器 → 接入/管控 → 缓冲 → 计算 → 存储 → 租户/索引 → 查询/平台 → Web</span>
+        <span>链路：按当前实际部署自动生成（{{ topoLayout?.guides?.map((g) => g.title).join(' → ') || '—' }}）</span>
         <span>{{ tenantLabel }}</span>
       </div>
     </el-card>

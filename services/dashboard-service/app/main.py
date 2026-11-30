@@ -45,7 +45,10 @@ OPENSEARCH_SCHEME = os.getenv("OPENSEARCH_SCHEME", "http")
 OPENSEARCH_USER = os.getenv("OPENSEARCH_USER", "")
 OPENSEARCH_PASSWORD = os.getenv("OPENSEARCH_PASSWORD", "")
 OPENSEARCH_VERIFY_CERTS = os.getenv("OPENSEARCH_VERIFY_CERTS", "false").lower() == "true"
-# OpenSearch query insights 写入的检索记录索引（滚动按天建，通配覆盖全部历史）。
+# 检索耗时数据源：
+# 1) SEARCH_METRICS_INDEX —— 检索网关每次检索后自己落的样本（云上 ES/CSS 唯一可用来源）
+# 2) QUERY_INSIGHTS_INDEX —— OpenSearch query insights 插件索引（自建集群可选，作兼容兜底）
+SEARCH_METRICS_INDEX = os.getenv("SEARCH_METRICS_INDEX", "ruilog-metrics-search-*")
 QUERY_INSIGHTS_INDEX = os.getenv("QUERY_INSIGHTS_INDEX", "top_queries-*")
 
 
@@ -72,14 +75,10 @@ app.add_middleware(
 )
 
 # PostgreSQL 只读：仅用于读取「系统设置」下发到 system_params 的阈值类参数。
-PG_DSN = os.getenv(
-    "SYSTEM_PG_DSN",
-    f"dbname={os.getenv('POSTGRES_DB', 'logdb')} "
-    f"user={os.getenv('POSTGRES_USER', 'loguser')} "
-    f"password={os.getenv('POSTGRES_PASSWORD', 'logpass')} "
-    f"host={os.getenv('POSTGRES_HOST', 'postgres')} "
-    f"port={os.getenv('POSTGRES_PORT', '5432')}",
-)
+from .dbconf import build_dsn  # PolarDB 优先，POSTGRES_* 仅兼容
+from . import dbcompat  # 双方言访问层
+
+PG_DSN = build_dsn("dashboard-service", override="SYSTEM_PG_DSN")
 _pg_conn = None
 
 
@@ -87,8 +86,7 @@ def pg_conn():
     """惰性连接 + autocommit。库不可达时抛异常，由调用方兜底，不影响 OpenSearch 取数。"""
     global _pg_conn
     if _pg_conn is None or getattr(_pg_conn, "closed", 1):
-        _pg_conn = psycopg2.connect(PG_DSN, connect_timeout=3)
-        _pg_conn.autocommit = True
+        _pg_conn = dbcompat.connect(PG_DSN)
     return _pg_conn
 
 
@@ -301,61 +299,10 @@ def pct_change(cur: float, prev: float) -> float:
 
 
 # ---------------------------------------------------------------------------
-# 检索耗时：取 OpenSearch 查询洞察里已落盘的真实检索记录，按时间桶聚合 P95
+# 检索耗时：检索网关每次检索后落的耗时样本（云上 ES/CSS 无 query insights 插件）
 # ---------------------------------------------------------------------------
-def latency_buckets(idx: str, frm: int, to: int, interval: str, fmt: str) -> Dict[str, Any]:
-    """按固定时间桶统计真实检索 P95。
-
-    与「每次刷新重新对历史窗口发起查询、拿本次 took 当历史耗时」不同，这里的每条样本都是
-    检索当时由 OpenSearch 写入的历史记录，桶一旦过去就不再变化；只有当前桶会随新发生的
-    检索缓慢增长。无记录的时段返回 0 柱并带上 count=0，不用探测值补空。
-
-    租户口径：具体租户只统计命中所选索引与跨租户通配（logs-*）的检索；all 统计全部 logs-*。
-    本查询自身落在 top_queries-* 上，不会被计入统计。
-    """
-    if idx == "logs-*":
-        idx_filter: Dict[str, Any] = {"prefix": {"indices": "logs-"}}
-    else:
-        idx_filter = {"terms": {"indices": sorted({idx, "logs-*"})}}
-    body = {
-        "size": 0,
-        "query": {
-            "bool": {
-                "must": [
-                    idx_filter,
-                    {"range": {"timestamp": {"gte": frm, "lte": to}}},
-                ]
-            }
-        },
-        "aggs": {
-            "over_time": {
-                "date_histogram": {
-                    "field": "timestamp",
-                    "fixed_interval": interval,
-                    "min_doc_count": 0,
-                    "format": fmt,
-                    "time_zone": "+08:00",
-                    "extended_bounds": {"min": frm, "max": to},
-                },
-                "aggs": {
-                    "p95": {
-                        "percentiles": {
-                            "field": "measurements.latency.number",
-                            "percents": [95],
-                        }
-                    }
-                },
-            },
-            "overall_p95": {
-                "percentiles": {"field": "measurements.latency.number", "percents": [95]}
-            },
-        },
-    }
-    try:
-        resp = client.search(index=QUERY_INSIGHTS_INDEX, body=body)
-    except Exception:  # noqa: BLE001  集群未启用 query insights 时不做伪造，返回空柱
-        return {"points": [], "p95": 0.0, "count": 0, "source": "unavailable"}
-
+def _latency_from(index_name: str, body: Dict[str, Any], fmt: str) -> Dict[str, Any]:
+    resp = client.search(index=index_name, body=body)
     aggs = resp.get("aggregations", {})
     points = []
     for b in aggs.get("over_time", {}).get("buckets", []):
@@ -371,12 +318,65 @@ def latency_buckets(idx: str, frm: int, to: int, interval: str, fmt: str) -> Dic
     total = resp.get("hits", {}).get("total", 0)
     if isinstance(total, dict):
         total = total.get("value", 0)
-    return {
-        "points": points,
-        "p95": round(overall or 0.0, 1),
-        "count": int(total or 0),
-        "source": "opensearch-query-insights" if total else "no-records",
-    }
+    return {"points": points, "p95": round(overall or 0.0, 1), "count": int(total or 0)}
+
+
+def latency_buckets(idx: str, frm: int, to: int, interval: str, fmt: str) -> Dict[str, Any]:
+    """按固定时间桶统计真实检索 P95。
+
+    样本来源是检索网关（search-service）在每次检索结束后写入的耗时记录，一条检索一条样本，
+    桶一旦过去就不再变化；只有当前桶会随新检索增长。没有检索的时段返回空柱（count=0），
+    不用探测值补空。
+
+    租户口径：按样本里的 indices（实际查询的索引模式）前缀过滤——具体租户只统计自己的
+    logs-<tenant>，all 统计全部 logs-*。失败的检索（ok=false）不计入耗时分布。
+    """
+    prefix = idx[:-1] if idx.endswith("*") else idx
+    must: List[Dict[str, Any]] = [
+        {"range": {"timestamp": {"gte": frm, "lte": to}}},
+        {"bool": {"must_not": [{"term": {"ok": False}}]}},
+    ]
+    if prefix == "logs-" or prefix.endswith("-"):
+        must.append({"prefix": {"indices": prefix}})
+    else:
+        # 索引名不带通配时，同时接受跨租户巡检（logs-*）产生的样本
+        must.append({"terms": {"indices": sorted({idx, "logs-*"})}})
+
+    def body_for(field: str) -> Dict[str, Any]:
+        return {
+            "size": 0,
+            "query": {"bool": {"must": must}},
+            "aggs": {
+                "over_time": {
+                    "date_histogram": {
+                        "field": "timestamp",
+                        "fixed_interval": interval,
+                        "min_doc_count": 0,
+                        "format": fmt,
+                        "time_zone": "+08:00",
+                        "extended_bounds": {"min": frm, "max": to},
+                    },
+                    "aggs": {"p95": {"percentiles": {"field": field, "percents": [95]}}},
+                },
+                "overall_p95": {"percentiles": {"field": field, "percents": [95]}},
+            },
+        }
+
+    # 1) 检索网关自研指标（云上默认路径）
+    try:
+        out = _latency_from(SEARCH_METRICS_INDEX, body_for("latency_ms"), fmt)
+        out["source"] = "search-gateway-metrics" if out["count"] else "no-records"
+        return out
+    except Exception:  # noqa: BLE001  指标索引尚未创建：继续尝试兼容路径
+        pass
+
+    # 2) 兼容：自建 OpenSearch 集群的 query insights（top_queries-*）
+    try:
+        out = _latency_from(QUERY_INSIGHTS_INDEX, body_for("measurements.latency.number"), fmt)
+        out["source"] = "opensearch-query-insights" if out["count"] else "no-records"
+        return out
+    except Exception:  # noqa: BLE001
+        return {"points": [], "p95": 0.0, "count": 0, "source": "unavailable"}
 
 
 # ---------------------------------------------------------------------------
@@ -832,27 +832,28 @@ def init_dashboard_table() -> None:
     try:
         conn = pg_conn()
         with conn.cursor() as cur:
-            cur.execute(
-                """
-                CREATE TABLE IF NOT EXISTS dashboards (
-                    id SERIAL PRIMARY KEY,
-                    tenant TEXT NOT NULL DEFAULT 'default',
-                    name TEXT NOT NULL,
-                    owner TEXT NOT NULL DEFAULT '系统',
-                    description TEXT NOT NULL DEFAULT '',
-                    status TEXT NOT NULL DEFAULT 'running',
-                    default_range TEXT NOT NULL DEFAULT '近 24 小时',
-                    widgets JSONB NOT NULL DEFAULT '[]'::jsonb,
-                    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-                    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+            if not dbcompat.is_mysql():
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS dashboards (
+                        id SERIAL PRIMARY KEY,
+                        tenant TEXT NOT NULL DEFAULT 'default',
+                        name TEXT NOT NULL,
+                        owner TEXT NOT NULL DEFAULT '系统',
+                        description TEXT NOT NULL DEFAULT '',
+                        status TEXT NOT NULL DEFAULT 'running',
+                        default_range TEXT NOT NULL DEFAULT '近 24 小时',
+                        widgets JSONB NOT NULL DEFAULT '[]'::jsonb,
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+                    )
+                    """
                 )
-                """
-            )
-            # 迁移：租户隔离列。存量看板归 default，避免升级后越权可见。
-            cur.execute("ALTER TABLE dashboards ADD COLUMN IF NOT EXISTS tenant TEXT NOT NULL DEFAULT 'default'")
-            cur.execute("CREATE INDEX IF NOT EXISTS idx_dashboards_tenant ON dashboards (tenant)")
-            # 迁移：早期版本含 folder（所属目录）列，现按需求移除；IF EXISTS 保证幂等。
-            cur.execute("ALTER TABLE dashboards DROP COLUMN IF EXISTS folder")
+                # 迁移：租户隔离列。存量看板归 default，避免升级后越权可见。
+                cur.execute("ALTER TABLE dashboards ADD COLUMN IF NOT EXISTS tenant TEXT NOT NULL DEFAULT 'default'")
+                cur.execute("CREATE INDEX IF NOT EXISTS idx_dashboards_tenant ON dashboards (tenant)")
+                # 迁移：早期版本含 folder（所属目录）列，现按需求移除；IF EXISTS 保证幂等。
+                cur.execute("ALTER TABLE dashboards DROP COLUMN IF EXISTS folder")
             cur.execute("SELECT COUNT(*) FROM dashboards")
             if (cur.fetchone() or [0])[0] == 0:
                 seed = _seed_dashboards()
@@ -860,7 +861,8 @@ def init_dashboard_table() -> None:
                     cur.execute(
                         """INSERT INTO dashboards (tenant, name, owner, description, status, default_range, widgets)
                            VALUES (%s,%s,%s,%s,%s,%s,%s::jsonb)""",
-                        (d.get("tenant") or "all", d["name"], d["owner"], d["description"],
+                        (d.get("tenant") or os.getenv("DEFAULT_TENANT", "i6000"),
+                         d["name"], d["owner"], d["description"],
                          d["status"], d["default_range"], json.dumps(d["widgets"], ensure_ascii=False)),
                     )
     except Exception as e:  # noqa: BLE001
@@ -1019,17 +1021,16 @@ def create_dashboard(
         raise HTTPException(status_code=400, detail="名称不超过 24 字")
     widgets = payload.get("widgets") or []
     try:
-        with pg_conn().cursor(cursor_factory=RealDictCursor) as cur:
-            cur.execute(
-                """INSERT INTO dashboards (tenant, name, owner, description, status, default_range, widgets)
-                   VALUES (%s,%s,%s,%s,%s,%s,%s::jsonb) RETURNING *""",
-                (tenant, name, payload.get("owner") or "系统",
-                 payload.get("description") or "", payload.get("status") or "running",
-                 payload.get("defaultRange") or "近 24 小时",
-                 json.dumps(widgets, ensure_ascii=False)),
-            )
-            row = cur.fetchone()
-        return _row_to_dashboard(row)
+        rows = dbcompat.query(
+            """INSERT INTO dashboards (tenant, name, owner, description, status, default_range, widgets)
+               VALUES (%s,%s,%s,%s,%s,%s,%s::jsonb) RETURNING *""",
+            (tenant, name, payload.get("owner") or "系统",
+             payload.get("description") or "", payload.get("status") or "running",
+             payload.get("defaultRange") or "近 24 小时",
+             json.dumps(widgets, ensure_ascii=False)),
+            conn=pg_conn(),
+        )
+        return _row_to_dashboard(rows[0])
     except HTTPException:
         raise
     except Exception as e:  # noqa: BLE001
@@ -1046,24 +1047,25 @@ def update_dashboard(
     tenant = resolve_tenant(identity, tenant)
     try:
         _load_dashboard(dash_id, tenant)
-        with pg_conn().cursor(cursor_factory=RealDictCursor) as cur:
-            fields, values = [], []
-            mapping = {
-                "name": "name", "owner": "owner",
-                "description": "description", "status": "status", "defaultRange": "default_range",
-            }
-            for k, col in mapping.items():
-                if k in payload:
-                    fields.append(f"{col} = %s")
-                    values.append(payload[k])
-            if "widgets" in payload:
-                fields.append("widgets = %s::jsonb")
-                values.append(json.dumps(payload["widgets"] or [], ensure_ascii=False))
-            fields.append("updated_at = now()")
-            values.append(dash_id)
-            cur.execute(f"UPDATE dashboards SET {', '.join(fields)} WHERE id = %s RETURNING *", values)
-            row = cur.fetchone()
-        return _row_to_dashboard(row)
+        fields, values = [], []
+        mapping = {
+            "name": "name", "owner": "owner",
+            "description": "description", "status": "status", "defaultRange": "default_range",
+        }
+        for k, col in mapping.items():
+            if k in payload:
+                fields.append(f"{col} = %s")
+                values.append(payload[k])
+        if "widgets" in payload:
+            fields.append("widgets = %s::jsonb")
+            values.append(json.dumps(payload["widgets"] or [], ensure_ascii=False))
+        fields.append("updated_at = now()")
+        values.append(dash_id)
+        rows = dbcompat.query(
+            f"UPDATE dashboards SET {', '.join(fields)} WHERE id = %s RETURNING *",
+            values, conn=pg_conn(),
+        )
+        return _row_to_dashboard(rows[0])
     except HTTPException:
         raise
     except Exception as e:  # noqa: BLE001

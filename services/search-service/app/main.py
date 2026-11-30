@@ -14,17 +14,19 @@ logs-<tenant>；tenant=all 走 logs-* 并按需附加 tenant_id 过滤（由鉴�
 import json
 import os
 import re
+import time
 from datetime import datetime, timezone, timedelta
 from typing import Any, Dict, List, Optional
 
 import httpx
 import psycopg2.extras
-from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from opensearchpy import OpenSearch
 
 from .authz import _conn, current_identity, resolve_tenant, tenant_directory
+from . import dbcompat  # 双方言访问层
 
 OPENSEARCH_HOST = os.getenv("OPENSEARCH_HOST", "opensearch")
 OPENSEARCH_PORT = int(os.getenv("OPENSEARCH_PORT", "9200"))
@@ -33,6 +35,14 @@ OPENSEARCH_SCHEME = os.getenv("OPENSEARCH_SCHEME", "http")
 OPENSEARCH_USER = os.getenv("OPENSEARCH_USER", "")
 OPENSEARCH_PASSWORD = os.getenv("OPENSEARCH_PASSWORD", "")
 OPENSEARCH_VERIFY_CERTS = os.getenv("OPENSEARCH_VERIFY_CERTS", "false").lower() == "true"
+
+# 检索引擎类型：opensearch（原生 PPL 插件）| elasticsearch（应用层 PPL→DSL 转译）。
+# 阿里云 ES 7/8 没有 PPL 插件，必须走 elasticsearch 分支；华为云 CSS 用 OpenSearch 引擎可走 opensearch。
+SEARCH_ENGINE = os.getenv("SEARCH_ENGINE", "opensearch").strip().lower()
+if SEARCH_ENGINE not in ("opensearch", "elasticsearch"):
+    raise RuntimeError(f"SEARCH_ENGINE 只能是 opensearch 或 elasticsearch，当前为 {SEARCH_ENGINE!r}")
+SEARCH_URL = os.getenv("SEARCH_URL", "").strip() or \
+    f"{OPENSEARCH_SCHEME}://{OPENSEARCH_HOST}:{OPENSEARCH_PORT}"
 
 
 def _opensearch_kwargs():
@@ -62,12 +72,12 @@ app.add_middleware(
 # saved-views 持久化：复用 authz 的惰性 PG 连接，不再维护第二套连接逻辑
 # ---------------------------------------------------------------------------
 def pg_query(sql: str, params: tuple = ()) -> List[Dict[str, Any]]:
-    with _conn().cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-        cur.execute(sql, params)
-        return [dict(r) for r in cur.fetchall()]
+    return dbcompat.query(sql, params, conn=_conn())
 
 
 def init_db() -> None:
+    if dbcompat.is_mysql():
+        return
     try:
         with _conn().cursor() as cur:
             cur.execute(
@@ -110,6 +120,78 @@ def index_for(tenant: Optional[str]) -> str:
 # 背景：OpenSearch date 字段写入时归一为 UTC 存储；此处仅作用于对外展示层，
 # 不影响存储。容器内已统一 TZ=Asia/Shanghai，但聚合/格式化需显式按东八区处理。
 CST = timezone(timedelta(hours=8))  # Asia/Shanghai，无夏令时
+
+
+# ----------------------------------------------------------------------------
+# 检索耗时指标（运行总览「检索耗时分布」的数据源）
+#
+# 云上 ES/CSS 没有 OpenSearch 的 query-insights 插件（top_queries-* 索引不存在），
+# 因此由检索网关自己在每次检索结束后落一条耗时样本，供 dashboard 聚合 P95。
+# 写入走后台任务，不占用检索响应时间；索引按天滚动，字段固定，不随日志字段变化。
+# ----------------------------------------------------------------------------
+METRICS_PREFIX = os.getenv("SEARCH_METRICS_INDEX_PREFIX", "ruilog-metrics-search").strip()
+METRICS_ENABLED = os.getenv("SEARCH_METRICS_ENABLED", "1").strip().lower() not in ("0", "false", "no", "off")
+_metrics_ready: set = set()
+
+_METRICS_MAPPING = {
+    # 单节点本地 ES 没有第二台节点承载副本；默认 1 副本会让指标索引长期 yellow。
+    # 指标索引只做 P95 统计，零副本即可，云上多节点需要副本时再显式调大。
+    "settings": {"number_of_shards": 1, "number_of_replicas": 0},
+    "mappings": {
+        "properties": {
+            "timestamp": {"type": "date"},
+            "latency_ms": {"type": "double"},
+            "tenant": {"type": "keyword"},
+            "indices": {"type": "keyword"},
+            "engine": {"type": "keyword"},
+            "kind": {"type": "keyword"},
+            "ok": {"type": "boolean"},
+        }
+    }
+}
+
+
+def _search_headers() -> Dict[str, str]:
+    if not (OPENSEARCH_USER and OPENSEARCH_PASSWORD):
+        return {}
+    import base64
+    token = base64.b64encode(f"{OPENSEARCH_USER}:{OPENSEARCH_PASSWORD}".encode()).decode()
+    return {"Authorization": f"Basic {token}"}
+
+
+def _ensure_metrics_index(idx: str) -> None:
+    if idx in _metrics_ready:
+        return
+    r = httpx.put(f"{SEARCH_URL}/{idx}", json=_METRICS_MAPPING, headers=_search_headers(),
+                  timeout=5, verify=OPENSEARCH_VERIFY_CERTS)
+    # 400 = 已存在；其他错误交给写入阶段暴露，但不再重复建索引
+    if r.status_code >= 400 and "already_exists" not in r.text:
+        print(f"[search-service] metrics index create failed: {r.status_code} {r.text[:200]}", flush=True)
+    _metrics_ready.add(idx)
+
+
+def record_search_metric(tenant: str, indices: str, kind: str, latency_ms: float, ok: bool = True) -> None:
+    """落一条检索耗时样本。失败只打日志，绝不影响检索本身。"""
+    if not METRICS_ENABLED or not METRICS_PREFIX:
+        return
+    try:
+        idx = f"{METRICS_PREFIX}-{datetime.now(CST).strftime('%Y.%m.%d')}"
+        _ensure_metrics_index(idx)
+        httpx.post(
+            f"{SEARCH_URL}/{idx}/_doc",
+            json={
+                "timestamp": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+                "latency_ms": round(float(latency_ms), 1),
+                "tenant": tenant,
+                "indices": indices,
+                "engine": SEARCH_ENGINE,
+                "kind": kind,
+                "ok": bool(ok),
+            },
+            headers=_search_headers(), timeout=5, verify=OPENSEARCH_VERIFY_CERTS,
+        )
+    except Exception as e:  # noqa: BLE001
+        print(f"[search-service] metrics write skipped: {e}", flush=True)
 
 
 def to_local(ts):
@@ -264,7 +346,7 @@ def _terms_clause(field: str, value) -> Optional[Dict[str, Any]]:
     return {"term": {field: value}}
 
 
-def build_must(time_range, filters, tenant) -> List[Dict[str, Any]]:
+def build_must(time_range, filters, tenant, keyword_fulltext: bool = False) -> List[Dict[str, Any]]:
     must: List[Dict[str, Any]] = []
     tr = time_range_clause(time_range)
     if tr:
@@ -306,14 +388,22 @@ def build_must(time_range, filters, tenant) -> List[Dict[str, Any]]:
                 rng["lte"] = filters["statusLte"]
             must.append({"range": {"status": rng}})
         if filters.get("keyword"):
+            # 默认只检索“内容 + 定位维度”，不查 log 原始整行：
+            # 整行里有时间戳、线程名（如 [http-nio-8080-exec-N]）、logger 名，
+            # 搜 8080 会把几乎所有 Java 日志都命中。
+            # 若默认字段 0 命中，再由调用方用 keyword_fulltext=True 回退到 log，
+            # 保留异常栈/容器原文检索能力，同时不放大普通关键字。
+            fields = ["message", "source", "host", "traceId"]
+            if keyword_fulltext:
+                fields.append("log")
             must.append(
                 {
                     "multi_match": {
                         "query": filters["keyword"],
-                        # log：K8s 容器日志的正文（CRI 拆帧结果）。不带上它，
-                        # 检索框搜异常栈、搜容器原文永远 0 命中——而这类日志
-                        # 的 message 往往只是首行。
-                        "fields": ["message", "log", "raw", "source", "host", "traceId"],
+                        "fields": fields,
+                        # 默认 OR 会把 ORD-20261120-9534 拆成 ord/20261120/9534
+                        # 任一词命中，必须要求所有词同时出现。
+                        "operator": "and",
                     }
                 }
             )
@@ -452,8 +542,16 @@ def root():
     }
 
 
+def _hit_total(resp: Dict[str, Any]) -> int:
+    total = resp.get("hits", {}).get("total", 0)
+    if isinstance(total, dict):
+        total = total.get("value", 0)
+    return int(total or 0)
+
+
 @app.post("/query")
-def query(req: QueryReq, identity: Dict[str, Any] = Depends(current_identity)):
+def query(req: QueryReq, background: BackgroundTasks,
+          identity: Dict[str, Any] = Depends(current_identity)):
     """文档列表检索：DSL 提供 _id / 分页 / 排序，支撑表格 + 详情抽屉。
 
     租户由登录态强制解析（请求体里的 tenant 只作为管理员巡检意图，越权 403）。
@@ -468,11 +566,20 @@ def query(req: QueryReq, identity: Dict[str, Any] = Depends(current_identity)):
         "sort": [req.sort or {"@timestamp": {"order": "desc"}}],
         "_source": LOG_FIELDS,
     }
+    t0 = time.perf_counter()
     try:
         resp = client.search(index=idx, body=body)
-        total = resp["hits"]["total"]
-        if isinstance(total, dict):
-            total = total.get("value")
+        total = _hit_total(resp)
+        # 默认字段没命中时，再回退到 log 原始整行：异常栈、容器原文往往
+        # 只存在于 log，不在 message。普通关键字（如 8080）已有 message
+        # 命中，不会触发回退，因此不会被线程名放大。
+        if total == 0 and req.filters and req.filters.get("keyword"):
+            must = build_must(req.timeRange, req.filters, tenant, keyword_fulltext=True)
+            body["query"] = {"bool": {"must": must}}
+            resp = client.search(index=idx, body=body)
+            total = _hit_total(resp)
+        background.add_task(record_search_metric, tenant, idx, "query",
+                            (time.perf_counter() - t0) * 1000, True)
         code2name = {str(t.get("code")): str(t.get("name")) for t in tenant_directory()}
         aliases = source_aliases(tenant)
         return {
@@ -485,11 +592,14 @@ def query(req: QueryReq, identity: Dict[str, Any] = Depends(current_identity)):
             "hits": [normalize_hit(h, code2name, aliases) for h in resp["hits"]["hits"]],
         }
     except Exception as e:  # noqa: BLE001
+        background.add_task(record_search_metric, tenant, idx, "query",
+                            (time.perf_counter() - t0) * 1000, False)
         raise HTTPException(status_code=502, detail=f"opensearch error: {e}")
 
 
 @app.post("/pql")
-def pql(req: PqlReq, identity: Dict[str, Any] = Depends(current_identity)):
+def pql(req: PqlReq, background: BackgroundTasks,
+        identity: Dict[str, Any] = Depends(current_identity)):
     """原生 PPL 分析查询，走 /_plugins/_ppl（已验证可用）。
 
     安全约束：
@@ -522,15 +632,24 @@ def pql(req: PqlReq, identity: Dict[str, Any] = Depends(current_identity)):
         head, sep, tail = stmt.partition("|")
         stmt = f"{head.strip()} | {time_filter} | {tail.strip()}" if sep else f"{stmt} | {time_filter}"
 
+    t0 = time.perf_counter()
+    idx = index_for(tenant)
     try:
+        if SEARCH_ENGINE == "elasticsearch":
+            out = _pql_via_es(stmt, idx, tenant, directory)
+            background.add_task(record_search_metric, tenant, idx, "pql",
+                                (time.perf_counter() - t0) * 1000, True)
+            return out
         # opensearch-py 2.x 未暴露公开 perform_request；PPL 走 /_plugins/_ppl 直连。
         resp = httpx.post(
-            f"http://{OPENSEARCH_HOST}:{OPENSEARCH_PORT}/_plugins/_ppl",
+            f"{SEARCH_URL}/_plugins/_ppl",
             json={"query": stmt},
             timeout=30,
         )
         resp.raise_for_status()
         data = resp.json()
+        background.add_task(record_search_metric, tenant, idx, "pql",
+                            (time.perf_counter() - t0) * 1000, True)
         return localize_tenant_columns({
             "schema": data.get("schema"),
             "datarows": data.get("datarows"),
@@ -538,8 +657,54 @@ def pql(req: PqlReq, identity: Dict[str, Any] = Depends(current_identity)):
             "tenant": tenant,
             "index": index_for(tenant),
         }, directory)
+    except HTTPException:
+        # 400（语法/能力不支持）必须原样返回，模型和前端要靠状态码区分「语句写错」与「引擎故障」
+        background.add_task(record_search_metric, tenant, idx, "pql",
+                            (time.perf_counter() - t0) * 1000, False)
+        raise
     except Exception as e:  # noqa: BLE001
+        background.add_task(record_search_metric, tenant, idx, "pql",
+                            (time.perf_counter() - t0) * 1000, False)
         raise HTTPException(status_code=502, detail=f"ppl error: {e}")
+
+
+def _pql_via_es(stmt: str, index: str, tenant: Optional[str],
+                directory: List[Dict[str, str]]) -> Dict[str, Any]:
+    """ES 引擎：PPL → DSL，走 _search。返回形态与 OpenSearch PPL 一致。"""
+    from .ppl_es import PPLSyntaxError, PPLUnsupported, build_es_query, to_ppl_shape
+
+    try:
+        body = build_es_query(stmt)
+    except PPLUnsupported as e:
+        raise HTTPException(
+            status_code=400,
+            detail=f"{e}（当前为 Elasticsearch 引擎，可改用关键词检索或时间分布图）",
+        ) from e
+    except PPLSyntaxError as e:
+        raise HTTPException(status_code=400, detail=f"ppl 语法错误：{e}") from e
+
+    headers = {}
+    if OPENSEARCH_USER and OPENSEARCH_PASSWORD:
+        import base64
+        token = base64.b64encode(
+            f"{OPENSEARCH_USER}:{OPENSEARCH_PASSWORD}".encode()).decode()
+        headers["Authorization"] = f"Basic {token}"
+
+    post_body = {k: v for k, v in body.items() if k != "meta"}
+    resp = httpx.post(f"{SEARCH_URL}/{index}/_search", json=post_body,
+                      headers=headers, timeout=30, verify=OPENSEARCH_VERIFY_CERTS)
+    if resp.status_code >= 400:
+        raise HTTPException(status_code=502,
+                            detail=f"es search error: {resp.status_code} {resp.text[:300]}")
+    data = to_ppl_shape(resp.json(), body)
+    return localize_tenant_columns({
+        "schema": data.get("schema"),
+        "datarows": data.get("datarows"),
+        "total": data.get("total"),
+        "tenant": tenant,
+        "index": index,
+        "engine": "elasticsearch",
+    }, directory)
 
 
 @app.post("/histogram")
@@ -548,6 +713,16 @@ def histogram(req: HistReq, identity: Dict[str, Any] = Depends(current_identity)
     tenant = resolve_tenant(identity, req.tenant)
     idx = index_for(tenant)
     must = build_must(req.timeRange, req.filters, tenant)
+    # 与列表检索保持一致：默认字段 0 命中时，直方图也回退到 log 全文，
+    # 否则会出现“列表能搜到异常栈、直方图为空”的口径不一致。
+    if req.filters and req.filters.get("keyword"):
+        probe = client.search(index=idx, body={
+            "size": 0,
+            "track_total_hits": True,
+            "query": {"bool": {"must": must}},
+        })
+        if _hit_total(probe) == 0:
+            must = build_must(req.timeRange, req.filters, tenant, keyword_fulltext=True)
     interval = req.interval or "1h"
     # 用 extended_bounds 把轴铺满所选时间范围：否则 date_histogram 即使 min_doc_count=0
     # 也只会返回数据实际覆盖的区间，导致"近一月"被压缩成有数据的那几天。
@@ -699,7 +874,7 @@ def save_view(
         SET payload=EXCLUDED.payload, updated_at=now()
         RETURNING *
         """,
-        (effective, owner, name, psycopg2.extras.Json(body)),
+        (effective, owner, name, dbcompat.json_param(body)),
     )
     return public_view(rows[0])
 

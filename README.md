@@ -22,7 +22,7 @@
 | 平台管理 · 日志空间 | `/settings/storage` | 容量概览（含趋势）、存储配置（**平台总容量为配置值**，不再查物理卷）、索引管理（真实体积/文档数/状态/清理，索引由采集自动建）、租户配额（之和受总容量约束）；已用来自 OpenSearch `_cat/indices` 真实取数；**容量四卡口径按角色切换**（平台管理员看平台总容量、租户看本租户配额），三项闭合 |
 | **平台管理 · 租户管理** | `/settings/tenants` | 租户 CRUD（编码不可改、保留字禁用）+ 配额 + 启停 + 删除保护（有用户/有日志/当前登录租户均拒绝）；新建自动建 `logs-<code>` 索引、删除连带 drop |
 
-架构：Vue3 + Element Plus + ECharts → nginx（`/api/*` 反代，运行期 DNS 解析）→ FastAPI 微服务 → OpenSearch / PostgreSQL / Redis。
+架构：Vue3 + Element Plus + ECharts → nginx（`/api/*` 反代，运行期 DNS 解析）→ FastAPI 微服务 → OpenSearch / 关系库（阿里云 PolarDB MySQL 5.7、华为云 GaussDB、本地 PostgreSQL）/ Redis。
 采集侧为**两层平面**：K8s（`i6000` 命名空间里的 `i6000-order` / `i6000-sys` → DaemonSet 采集器，采 CRI 容器日志）与 Docker Compose（平台自身 web/redis/kafka/postgres → Fluent Bit），统一 HTTP `POST /ingest/collector` → 服务端归一 + 解析管线 + 租户裁决 → `logs-<tenant>`；**判不出归属直接拒收并返回原因，不再落 `logs-unknown`**。写入侧经 Kafka + Flink 落 ClickHouse（聚合）/ OpenSearch（明细检索）。当前形态详见 [current-architecture-2026-11-20.md](docs/current-architecture-2026-11-20.md)。
 
 **多租户模型**：租户是「日志从哪来」的部署元数据，由采集端注入来源信息（容器日志用 K8s namespace/label、系统日志用实例 tag→CMDB、App 直报用 Token），服务端 `derive_tenant()` 统一裁决，**不从日志正文探测，不静默归 default**。查询侧所有业务端点按 JWT 声明强制解析租户，前端传值仅作意图。

@@ -32,14 +32,10 @@ from pydantic import BaseModel, ConfigDict
 from . import nl2ppl
 from .authz import current_identity, is_admin, resolve_tenant
 
-PG_DSN = os.getenv(
-    "AI_PG_DSN",
-    f"dbname={os.getenv('POSTGRES_DB', 'logdb')} "
-    f"user={os.getenv('POSTGRES_USER', 'loguser')} "
-    f"password={os.getenv('POSTGRES_PASSWORD', 'logpass')} "
-    f"host={os.getenv('POSTGRES_HOST', 'postgres')} "
-    f"port={os.getenv('POSTGRES_PORT', '5432')}",
-)
+from .dbconf import build_dsn  # PolarDB 优先，POSTGRES_* 仅兼容
+from . import dbcompat  # 双方言访问层
+
+PG_DSN = build_dsn("ai-service", override="AI_PG_DSN")
 INGEST_META_URL = os.getenv("AI_INGEST_META_URL", "http://ingest-service:8000/meta")
 CST = timezone(timedelta(hours=8))
 
@@ -161,20 +157,16 @@ _pg_conn = None
 def pg_conn():
     global _pg_conn
     if _pg_conn is None or getattr(_pg_conn, "closed", 1):
-        _pg_conn = psycopg2.connect(PG_DSN, connect_timeout=5)
-        _pg_conn.autocommit = True
+        _pg_conn = dbcompat.connect(PG_DSN)
     return _pg_conn
 
 
 def pg_exec(sql: str, params: tuple = ()) -> None:
-    with pg_conn().cursor() as cur:
-        cur.execute(sql, params)
+    dbcompat.execute(sql, params, conn=pg_conn())
 
 
 def pg_query(sql: str, params: tuple = ()) -> List[Dict[str, Any]]:
-    with pg_conn().cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-        cur.execute(sql, params)
-        return [dict(r) for r in cur.fetchall()]
+    return dbcompat.query(sql, params, conn=pg_conn())
 
 
 def init_db() -> None:
@@ -509,7 +501,7 @@ def _provider_values(req: ProviderIn, key_value: str) -> tuple:
         req.name.strip(), req.kind, req.provider.strip() or "custom",
         req.base_url.strip(), req.model_name.strip(), key_value,
         max(1, min(int(req.timeout or 30), 300)), req.enabled, req.note.strip(),
-        psycopg2.extras.Json(req.extra or {}),
+        dbcompat.json_param(req.extra or {}),
     )
 
 
@@ -537,9 +529,9 @@ def create_provider(
                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *""",
             (PROVIDER_SCOPE,) + _provider_values(req, req.api_key.strip()),
         )
-    except psycopg2.errors.UniqueViolation:
-        raise HTTPException(status_code=409, detail="同名接入已存在")
     except Exception as e:  # noqa: BLE001
+        if dbcompat.is_unique_violation(e):
+            raise HTTPException(status_code=409, detail="同名接入已存在")
         raise HTTPException(status_code=500, detail=f"保存失败：{e}")
     return public_provider(rows[0])
 
@@ -653,9 +645,11 @@ def test_provider(
     }
     recent = {"ok": ok, "detail": snippet(detail, 200), "elapsedMs": elapsed, "checkedAt": result["checkedAt"]}
     try:
+        merged_extra = dict(rows[0].get("extra") or {})
+        merged_extra["lastProbe"] = recent
         pg_exec(
-            "UPDATE ai_model_providers SET extra = COALESCE(extra,'{}'::jsonb) || %s::jsonb, updated_at=now() WHERE id=%s",
-            (psycopg2.extras.Json({"lastProbe": recent}), pid),
+            "UPDATE ai_model_providers SET extra = %s, updated_at=now() WHERE id=%s",
+            (dbcompat.json_param(merged_extra), pid),
         )
     except Exception as e:  # noqa: BLE001
         print(f"[ai-service] save probe failed: {e}", flush=True)
@@ -719,8 +713,10 @@ def create_grammar(
                VALUES (%s,%s,%s,%s,%s,%s,%s) RETURNING *""",
             (effective, req.category, req.rule_key.strip(), req.rule_value, req.priority, req.enabled, req.note),
         )
-    except psycopg2.errors.UniqueViolation:
-        raise HTTPException(status_code=409, detail="同分类下规则键已存在")
+    except Exception as e:  # noqa: BLE001
+        if dbcompat.is_unique_violation(e):
+            raise HTTPException(status_code=409, detail="同分类下规则键已存在")
+        raise HTTPException(status_code=500, detail=f"保存失败：{e}")
     return dict(rows[0])
 
 
@@ -993,7 +989,7 @@ def update_capability(
         params.append(req.enabled)
     if req.config is not None:
         sets.append("config=%s")
-        params.append(psycopg2.extras.Json(req.config))
+        params.append(dbcompat.json_param(req.config))
     if req.note is not None:
         sets.append("note=%s")
         params.append(req.note)

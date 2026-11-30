@@ -14,6 +14,12 @@ PY=${PYTHON_BIN:-python3}
 SERVICES="ingest ai search auth system dashboard alarm"
 FAIL=0
 
+echo "=== shared-db"
+(
+  cd "$ROOT/services" \
+    && PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. "$PY" -m pytest tests -q -p no:cacheprovider
+) || FAIL=1
+
 for SVC in $SERVICES; do
     echo "=== ${SVC}-service"
     ( cd "$ROOT/services/${SVC}-service" \

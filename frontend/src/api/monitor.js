@@ -19,7 +19,8 @@ export async function getMonitorHealth() {
 }
 
 export async function getMonitorTopology(tenant) {
-  const { data } = await client.get('/topology', { params: toQuery({ tenant }) })
+  // _t 时间戳：强制绕过浏览器/代理缓存，拓扑随后端部署实时变化
+  const { data } = await client.get('/topology', { params: toQuery({ tenant, _t: Date.now() }) })
   return data
 }
 

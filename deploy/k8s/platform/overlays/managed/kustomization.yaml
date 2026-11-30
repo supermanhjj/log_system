@@ -1,0 +1,102 @@
+# 云托管中间件型部署（apps-only）——对应现场批注的整改形态
+#
+# 与 base 的区别：**集群内不再部署任何有状态组件**
+#   - 不部署 postgres / redis / opensearch / clickhouse / kafka
+#   - 不创建任何 PVC，Pod 全部无状态，可水平扩缩、可跨节点漂移
+#   - 数据全部落在集群外的云托管服务：PolarDB/GaussDB、Redis、云 ES/CSS、
+#     云 Kafka(DMS)/RocketMQ、OSS/OBS
+#
+# 本 overlay 默认指向「集群外地址」，本地用 Docker Desktop 时由
+# deploy/local-managed/docker-compose.infra.yml 在 K8s 之外提供同款替身，
+# 地址统一写 host.docker.internal（Pod 内解析到宿主机固定地址）。
+#
+# 云上落地时只需改下面的数据层地址 + images 里的镜像仓库，资源清单不用动。
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: ruilog-managed
+
+resources:
+  - ../../base/apps.yaml
+  - ../../base/web.yaml
+
+images:
+  - name: ruilog-backend
+    newName: ruilog-backend
+    newTag: k8s
+  - name: ruilog-web
+    newName: ruilog-web
+    newTag: k8s
+
+configMapGenerator:
+  - name: ruilog-env
+    literals:
+      - TZ=Asia/Shanghai
+      - NGINX_RESOLVER=
+      # ---- 数据库：本地用 PG 替身；阿里云用 overlays/polardb-mysql（PolarDB MySQL 5.7）----
+      # 本机没有真 PolarDB 实例，用 PG 容器做协议级替身，所以本地 sslmode=disable；
+      # 云上 MySQL 不要改这组，改用 overlays/polardb-mysql 的 MYSQL_* + DB_DIALECT=mysql。
+      # 华为云 GaussDB（PG 兼容）继续用 POLARDB_HOST/DB_FLAVOR=gaussdb。
+      - POLARDB_HOST=host.docker.internal
+      - POLARDB_PORT=5432
+      - POLARDB_USER=loguser
+      - POLARDB_DB=logdb
+      - POLARDB_SSLMODE=disable
+      # ---- 缓存：云 Redis，需兼容 4.0/5.0（现场只给这两个版本）----
+      - REDIS_HOST=host.docker.internal
+      - REDIS_PORT=6379
+      # ---- 日志存储：云 ES（阿里云 ES / 华为云 CSS），不落 K8s 节点盘 ----
+      # SEARCH_ENGINE=elasticsearch 时 PPL 走 app/ppl_es.py 转 ES DSL；
+      # =opensearch 时走原生 /_plugins/_ppl。
+      - SEARCH_ENGINE=elasticsearch
+      - SEARCH_URL=http://host.docker.internal:9200
+      - OPENSEARCH_HOST=host.docker.internal
+      - OPENSEARCH_PORT=9200
+      - OPENSEARCH_URL=http://host.docker.internal:9200
+      - OPENSEARCH_SHARDS=1
+      - OPENSEARCH_REPLICAS=0
+      - OPENSEARCH_SCHEME=http
+      - OPENSEARCH_VERIFY_CERTS=false
+      # ---- MQ：阿里云 RocketMQ / 华为云 Kafka(DMS)，MQ_TYPE 切换 ----
+      - MQ_TYPE=rocketmq
+      - ROCKETMQ_NAMESRV=host.docker.internal:9876
+      - KAFKA_BROKER=host.docker.internal:9092
+      - KAFKA_TOPIC_RAW=ruilog.logs.raw
+      - KAFKA_TOPIC_DLQ=ruilog.logs.dlq
+      - KAFKA_TOPIC_RF=1
+      - KAFKA_MIN_INSYNC_REPLICAS=1
+      # ---- 聚合/写入链路：检索用 ES，聚合用 ClickHouse ----
+      # 与云上一致：ingest 只写 RocketMQ，由内置消费端回写 ES/CH；
+      # 这样 RocketMQ 不是灰色占位，而是真实参与日志链路。
+      - INGEST_STORAGE_MODE=kafka
+      - MQ_CONSUMER_ENABLED=1
+      - MQ_CONSUMER_START=latest
+      - AGG_ENGINE=ch
+      - FLINK_WRITE_OS=false
+      - CLICKHOUSE_HOST=host.docker.internal
+      - CLICKHOUSE_PORT=8123
+      - CLICKHOUSE_HTTP_URL=http://host.docker.internal:8123
+      - CLICKHOUSE_DB=ruilog
+      - CLICKHOUSE_USER=ruilog
+      # 集群内没有 Flink，探活地址留空（supervisor 会跳过）
+      - FLINK_JOBMANAGER=
+      - SUPERVISOR_CHECK_INTERVAL=60
+      - SUPERVISOR_RETRY_INTERVAL=20
+      - PIPELINE_MODE=active
+      - PIPELINE_CACHE_TTL=30
+      - INGEST_MAX_BATCH=1000
+      - INGEST_COLLECTOR_KEYS=dev-collector-key
+      - INGEST_API_KEYS=key-i6000=i6000,key-log-system=log-system
+      - AI_INGEST_META_URL=http://ingest-service:8000/meta
+      - ACCESS_TOKEN_EXPIRE_MINUTES=1440
+      - JWT_ALGORITHM=HS256
+  - name: web-nginx-conf
+    files:
+      - nginx-k8s.conf=../../base/nginx-k8s.conf
+secretGenerator:
+  - name: ruilog-secret
+    literals:
+      - JWT_SECRET=dev-managed-only-not-secret
+      - POLARDB_PASSWORD=logpass
+      - CLICKHOUSE_PASSWORD=ruilogpass
+generatorOptions:
+  disableNameSuffixHash: true

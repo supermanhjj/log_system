@@ -1,0 +1,758 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: agent-service
+  namespace: ruilog-managed
+spec:
+  ports:
+  - port: 8000
+    targetPort: 8000
+  selector:
+    app: agent-service
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ai-service
+  namespace: ruilog-managed
+spec:
+  ports:
+  - port: 8000
+    targetPort: 8000
+  selector:
+    app: ai-service
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: alarm-service
+  namespace: ruilog-managed
+spec:
+  ports:
+  - port: 8000
+    targetPort: 8000
+  selector:
+    app: alarm-service
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: auth-service
+  namespace: ruilog-managed
+spec:
+  ports:
+  - port: 8000
+    targetPort: 8000
+  selector:
+    app: auth-service
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: dashboard-service
+  namespace: ruilog-managed
+spec:
+  ports:
+  - port: 8000
+    targetPort: 8000
+  selector:
+    app: dashboard-service
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ingest-service
+  namespace: ruilog-managed
+spec:
+  ports:
+  - port: 8000
+    targetPort: 8000
+  selector:
+    app: ingest-service
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: search-service
+  namespace: ruilog-managed
+spec:
+  ports:
+  - port: 8000
+    targetPort: 8000
+  selector:
+    app: search-service
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: system-service
+  namespace: ruilog-managed
+spec:
+  ports:
+  - port: 8000
+    targetPort: 8000
+  selector:
+    app: system-service
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+  namespace: ruilog-managed
+spec:
+  ports:
+  - port: 80
+    targetPort: 80
+  selector:
+    app: web
+  type: ClusterIP
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: agent-service
+  namespace: ruilog-managed
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: agent-service
+  template:
+    metadata:
+      labels:
+        app: agent-service
+    spec:
+      containers:
+      - image: <REGISTRY>/ruilog-backend:<TAG>
+        livenessProbe:
+          failureThreshold: 6
+          httpGet:
+            path: /health
+            port: 8000
+          initialDelaySeconds: 60
+          periodSeconds: 20
+          timeoutSeconds: 5
+        name: agent-service
+        ports:
+        - containerPort: 8000
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 8000
+          initialDelaySeconds: 5
+          periodSeconds: 10
+          timeoutSeconds: 5
+        resources:
+          limits:
+            cpu: 500m
+            memory: 384Mi
+          requests:
+            cpu: 50m
+            memory: 96Mi
+        workingDir: /app/services/agent-service
+        env:
+        - name: CONFIG_SOURCE
+          value: nacos
+        - name: SERVICE_NAME
+          value: agent-service
+        - name: NACOS_SERVER_ADDR
+          value: <nacos-server-addr>
+        - name: NACOS_NAMESPACE
+          value: <nacos-namespace>
+        - name: NACOS_GROUP
+          value: <nacos-group>
+        - name: NACOS_DATA_ID
+          value: ruilog-application
+        - name: NACOS_USERNAME
+          value: <nacos-username>
+        - name: NACOS_PASSWORD
+          value: <nacos-password>
+        - name: NACOS_AUTH_ENABLED
+          value: 'true'
+        - name: NACOS_CONFIG_FORMAT
+          value: yaml
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ai-service
+  namespace: ruilog-managed
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: ai-service
+  template:
+    metadata:
+      labels:
+        app: ai-service
+    spec:
+      containers:
+      - image: <REGISTRY>/ruilog-backend:<TAG>
+        livenessProbe:
+          failureThreshold: 6
+          httpGet:
+            path: /health
+            port: 8000
+          initialDelaySeconds: 60
+          periodSeconds: 20
+          timeoutSeconds: 5
+        name: ai-service
+        ports:
+        - containerPort: 8000
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 8000
+          initialDelaySeconds: 5
+          periodSeconds: 10
+          timeoutSeconds: 5
+        resources:
+          limits:
+            cpu: 500m
+            memory: 384Mi
+          requests:
+            cpu: 50m
+            memory: 96Mi
+        workingDir: /app/services/ai-service
+        env:
+        - name: CONFIG_SOURCE
+          value: nacos
+        - name: SERVICE_NAME
+          value: ai-service
+        - name: NACOS_SERVER_ADDR
+          value: <nacos-server-addr>
+        - name: NACOS_NAMESPACE
+          value: <nacos-namespace>
+        - name: NACOS_GROUP
+          value: <nacos-group>
+        - name: NACOS_DATA_ID
+          value: ruilog-application
+        - name: NACOS_USERNAME
+          value: <nacos-username>
+        - name: NACOS_PASSWORD
+          value: <nacos-password>
+        - name: NACOS_AUTH_ENABLED
+          value: 'true'
+        - name: NACOS_CONFIG_FORMAT
+          value: yaml
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: alarm-service
+  namespace: ruilog-managed
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: alarm-service
+  template:
+    metadata:
+      labels:
+        app: alarm-service
+    spec:
+      containers:
+      - image: <REGISTRY>/ruilog-backend:<TAG>
+        livenessProbe:
+          failureThreshold: 6
+          httpGet:
+            path: /health
+            port: 8000
+          initialDelaySeconds: 60
+          periodSeconds: 20
+          timeoutSeconds: 5
+        name: alarm-service
+        ports:
+        - containerPort: 8000
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 8000
+          initialDelaySeconds: 5
+          periodSeconds: 10
+          timeoutSeconds: 5
+        resources:
+          limits:
+            cpu: 500m
+            memory: 384Mi
+          requests:
+            cpu: 50m
+            memory: 96Mi
+        workingDir: /app/services/alarm-service
+        env:
+        - name: CONFIG_SOURCE
+          value: nacos
+        - name: SERVICE_NAME
+          value: alarm-service
+        - name: NACOS_SERVER_ADDR
+          value: <nacos-server-addr>
+        - name: NACOS_NAMESPACE
+          value: <nacos-namespace>
+        - name: NACOS_GROUP
+          value: <nacos-group>
+        - name: NACOS_DATA_ID
+          value: ruilog-application
+        - name: NACOS_USERNAME
+          value: <nacos-username>
+        - name: NACOS_PASSWORD
+          value: <nacos-password>
+        - name: NACOS_AUTH_ENABLED
+          value: 'true'
+        - name: NACOS_CONFIG_FORMAT
+          value: yaml
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: auth-service
+  namespace: ruilog-managed
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: auth-service
+  template:
+    metadata:
+      labels:
+        app: auth-service
+    spec:
+      containers:
+      - image: <REGISTRY>/ruilog-backend:<TAG>
+        livenessProbe:
+          failureThreshold: 6
+          httpGet:
+            path: /health
+            port: 8000
+          initialDelaySeconds: 60
+          periodSeconds: 20
+          timeoutSeconds: 5
+        name: auth-service
+        ports:
+        - containerPort: 8000
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 8000
+          initialDelaySeconds: 5
+          periodSeconds: 10
+          timeoutSeconds: 5
+        resources:
+          limits:
+            cpu: 500m
+            memory: 384Mi
+          requests:
+            cpu: 50m
+            memory: 96Mi
+        workingDir: /app/services/auth-service
+        env:
+        - name: CONFIG_SOURCE
+          value: nacos
+        - name: SERVICE_NAME
+          value: auth-service
+        - name: NACOS_SERVER_ADDR
+          value: <nacos-server-addr>
+        - name: NACOS_NAMESPACE
+          value: <nacos-namespace>
+        - name: NACOS_GROUP
+          value: <nacos-group>
+        - name: NACOS_DATA_ID
+          value: ruilog-application
+        - name: NACOS_USERNAME
+          value: <nacos-username>
+        - name: NACOS_PASSWORD
+          value: <nacos-password>
+        - name: NACOS_AUTH_ENABLED
+          value: 'true'
+        - name: NACOS_CONFIG_FORMAT
+          value: yaml
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dashboard-service
+  namespace: ruilog-managed
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: dashboard-service
+  template:
+    metadata:
+      labels:
+        app: dashboard-service
+    spec:
+      containers:
+      - image: <REGISTRY>/ruilog-backend:<TAG>
+        livenessProbe:
+          failureThreshold: 6
+          httpGet:
+            path: /health
+            port: 8000
+          initialDelaySeconds: 60
+          periodSeconds: 20
+          timeoutSeconds: 5
+        name: dashboard-service
+        ports:
+        - containerPort: 8000
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 8000
+          initialDelaySeconds: 5
+          periodSeconds: 10
+          timeoutSeconds: 5
+        resources:
+          limits:
+            cpu: 500m
+            memory: 384Mi
+          requests:
+            cpu: 50m
+            memory: 96Mi
+        workingDir: /app/services/dashboard-service
+        env:
+        - name: CONFIG_SOURCE
+          value: nacos
+        - name: SERVICE_NAME
+          value: dashboard-service
+        - name: NACOS_SERVER_ADDR
+          value: <nacos-server-addr>
+        - name: NACOS_NAMESPACE
+          value: <nacos-namespace>
+        - name: NACOS_GROUP
+          value: <nacos-group>
+        - name: NACOS_DATA_ID
+          value: ruilog-application
+        - name: NACOS_USERNAME
+          value: <nacos-username>
+        - name: NACOS_PASSWORD
+          value: <nacos-password>
+        - name: NACOS_AUTH_ENABLED
+          value: 'true'
+        - name: NACOS_CONFIG_FORMAT
+          value: yaml
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ingest-service
+  namespace: ruilog-managed
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: ingest-service
+  template:
+    metadata:
+      labels:
+        app: ingest-service
+    spec:
+      containers:
+      - image: <REGISTRY>/ruilog-backend:<TAG>
+        livenessProbe:
+          failureThreshold: 6
+          httpGet:
+            path: /health
+            port: 8000
+          initialDelaySeconds: 60
+          periodSeconds: 20
+          timeoutSeconds: 5
+        name: ingest-service
+        ports:
+        - containerPort: 8000
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 8000
+          initialDelaySeconds: 5
+          periodSeconds: 10
+          timeoutSeconds: 5
+        resources:
+          limits:
+            cpu: '1'
+            memory: 512Mi
+          requests:
+            cpu: 50m
+            memory: 128Mi
+        workingDir: /app/services/ingest-service
+        env:
+        - name: CONFIG_SOURCE
+          value: nacos
+        - name: SERVICE_NAME
+          value: ingest-service
+        - name: NACOS_SERVER_ADDR
+          value: <nacos-server-addr>
+        - name: NACOS_NAMESPACE
+          value: <nacos-namespace>
+        - name: NACOS_GROUP
+          value: <nacos-group>
+        - name: NACOS_DATA_ID
+          value: ruilog-application
+        - name: NACOS_USERNAME
+          value: <nacos-username>
+        - name: NACOS_PASSWORD
+          value: <nacos-password>
+        - name: NACOS_AUTH_ENABLED
+          value: 'true'
+        - name: NACOS_CONFIG_FORMAT
+          value: yaml
+      initContainers:
+      - image: <REGISTRY>/ruilog-backend:<TAG>
+        name: wait-tenant-map
+        env:
+        - name: CONFIG_SOURCE
+          value: nacos
+        - name: SERVICE_NAME
+          value: ingest-service
+        - name: NACOS_SERVER_ADDR
+          value: <nacos-server-addr>
+        - name: NACOS_NAMESPACE
+          value: <nacos-namespace>
+        - name: NACOS_GROUP
+          value: <nacos-group>
+        - name: NACOS_DATA_ID
+          value: ruilog-application
+        - name: NACOS_USERNAME
+          value: <nacos-username>
+        - name: NACOS_PASSWORD
+          value: <nacos-password>
+        - name: NACOS_AUTH_ENABLED
+          value: 'true'
+        - name: NACOS_CONFIG_FORMAT
+          value: yaml
+        args:
+        - python
+        - -c
+        - "import os, time\n# 阿里云 PolarDB MySQL 5.7 与华为云 GaussDB(PG 兼容) 共用同一镜像，\n\
+          # 按 DB_DIALECT 选择驱动；initContainer 与业务服务使用同一套环境变量。\ndialect = (os.getenv(\"\
+          DB_DIALECT\", \"\").strip().lower()\n           or (\"mysql\" if os.getenv(\"\
+          MYSQL_HOST\") else \"postgres\"))\nis_mysql = dialect in (\"mysql\", \"\
+          mariadb\", \"polardb-mysql\", \"polardb_mysql\")\nif is_mysql:\n    import\
+          \ pymysql\n    kwargs = dict(\n        host=os.getenv(\"MYSQL_HOST\"),\n\
+          \        port=int(os.getenv(\"MYSQL_PORT\", \"3306\")),\n        user=os.getenv(\"\
+          MYSQL_USER\"),\n        password=os.getenv(\"MYSQL_PASSWORD\", \"\"),\n\
+          \        database=os.getenv(\"MYSQL_DB\"),\n        connect_timeout=3,\n\
+          \    )\n    sslmode = os.getenv(\"MYSQL_SSLMODE\", \"\").lower()\n    if\
+          \ sslmode in (\"require\", \"required\", \"verify-ca\", \"verify_ca\", \"\
+          verify-full\", \"verify_identity\"):\n        kwargs[\"ssl\"] = {}\nelse:\n\
+          \    import psycopg2\n    prefix = \"GAUSSDB\" if (os.getenv(\"DB_FLAVOR\"\
+          , \"\").lower() == \"gaussdb\" or os.getenv(\"GAUSSDB_HOST\")) else \"POSTGRES\"\
+          \n    default_port = \"8000\" if prefix == \"GAUSSDB\" else \"5432\"\n \
+          \   kwargs = dict(\n        host=os.getenv(prefix + \"_HOST\"),\n      \
+          \  port=os.getenv(prefix + \"_PORT\") or default_port,\n        dbname=os.getenv(prefix\
+          \ + \"_DB\"),\n        user=os.getenv(prefix + \"_USER\"),\n        password=os.getenv(prefix\
+          \ + \"_PASSWORD\", \"\"),\n        connect_timeout=3,\n    )\n    if os.getenv(prefix\
+          \ + \"_HOST\"):\n        kwargs[\"sslmode\"] = os.getenv(prefix + \"_SSLMODE\"\
+          , \"require\")\nfor _ in range(120):\n    try:\n        c = pymysql.connect(**kwargs)\
+          \ if is_mysql else psycopg2.connect(**kwargs)\n        cur = c.cursor();\
+          \ cur.execute(\"SELECT 1 FROM namespace_tenant LIMIT 1\"); cur.fetchall()\n\
+          \        c.close(); print(\"tenant map ready\"); break\n    except Exception:\n\
+          \        time.sleep(3)\nelse:\n    raise SystemExit(\"tenant map timeout\"\
+          )\n"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: search-service
+  namespace: ruilog-managed
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: search-service
+  template:
+    metadata:
+      labels:
+        app: search-service
+    spec:
+      containers:
+      - image: <REGISTRY>/ruilog-backend:<TAG>
+        livenessProbe:
+          failureThreshold: 6
+          httpGet:
+            path: /health
+            port: 8000
+          initialDelaySeconds: 60
+          periodSeconds: 20
+          timeoutSeconds: 5
+        name: search-service
+        ports:
+        - containerPort: 8000
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 8000
+          initialDelaySeconds: 5
+          periodSeconds: 10
+          timeoutSeconds: 5
+        resources:
+          limits:
+            cpu: 500m
+            memory: 384Mi
+          requests:
+            cpu: 50m
+            memory: 96Mi
+        workingDir: /app/services/search-service
+        env:
+        - name: CONFIG_SOURCE
+          value: nacos
+        - name: SERVICE_NAME
+          value: search-service
+        - name: NACOS_SERVER_ADDR
+          value: <nacos-server-addr>
+        - name: NACOS_NAMESPACE
+          value: <nacos-namespace>
+        - name: NACOS_GROUP
+          value: <nacos-group>
+        - name: NACOS_DATA_ID
+          value: ruilog-application
+        - name: NACOS_USERNAME
+          value: <nacos-username>
+        - name: NACOS_PASSWORD
+          value: <nacos-password>
+        - name: NACOS_AUTH_ENABLED
+          value: 'true'
+        - name: NACOS_CONFIG_FORMAT
+          value: yaml
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: system-service
+  namespace: ruilog-managed
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: system-service
+  template:
+    metadata:
+      labels:
+        app: system-service
+    spec:
+      containers:
+      - image: <REGISTRY>/ruilog-backend:<TAG>
+        livenessProbe:
+          failureThreshold: 6
+          httpGet:
+            path: /health
+            port: 8000
+          initialDelaySeconds: 60
+          periodSeconds: 20
+          timeoutSeconds: 5
+        name: system-service
+        ports:
+        - containerPort: 8000
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 8000
+          initialDelaySeconds: 5
+          periodSeconds: 10
+          timeoutSeconds: 5
+        resources:
+          limits:
+            cpu: 500m
+            memory: 512Mi
+          requests:
+            cpu: 50m
+            memory: 128Mi
+        workingDir: /app/services/system-service
+        env:
+        - name: CONFIG_SOURCE
+          value: nacos
+        - name: SERVICE_NAME
+          value: system-service
+        - name: NACOS_SERVER_ADDR
+          value: <nacos-server-addr>
+        - name: NACOS_NAMESPACE
+          value: <nacos-namespace>
+        - name: NACOS_GROUP
+          value: <nacos-group>
+        - name: NACOS_DATA_ID
+          value: ruilog-application
+        - name: NACOS_USERNAME
+          value: <nacos-username>
+        - name: NACOS_PASSWORD
+          value: <nacos-password>
+        - name: NACOS_AUTH_ENABLED
+          value: 'true'
+        - name: NACOS_CONFIG_FORMAT
+          value: yaml
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: ruilog-managed
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+      - image: <REGISTRY>/ruilog-web:<TAG>
+        name: web
+        ports:
+        - containerPort: 80
+        readinessProbe:
+          httpGet:
+            path: /index.html
+            port: 80
+          initialDelaySeconds: 3
+          periodSeconds: 10
+        resources:
+          limits:
+            cpu: 300m
+            memory: 256Mi
+          requests:
+            cpu: 20m
+            memory: 32Mi
+        volumeMounts:
+        - mountPath: /etc/nginx/conf.d
+          name: nginx-conf-dir
+      initContainers:
+      - env:
+        - name: CONFIG_SOURCE
+          value: nacos
+        - name: SERVICE_NAME
+          value: web
+        - name: NACOS_SERVER_ADDR
+          value: <nacos-server-addr>
+        - name: NACOS_NAMESPACE
+          value: <nacos-namespace>
+        - name: NACOS_GROUP
+          value: <nacos-group>
+        - name: NACOS_DATA_ID
+          value: ruilog-application
+        - name: NACOS_USERNAME
+          value: <nacos-username>
+        - name: NACOS_PASSWORD
+          value: <nacos-password>
+        - name: NACOS_AUTH_ENABLED
+          value: 'true'
+        - name: NACOS_CONFIG_FORMAT
+          value: yaml
+        - name: POD_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        image: <REGISTRY>/ruilog-backend:<TAG>
+        name: render-nginx-conf
+        volumeMounts:
+        - mountPath: /etc/nginx/conf.d
+          name: nginx-conf-dir
+        args:
+        - python
+        - /app/services/_nacos_web_render.py
+        securityContext:
+          runAsUser: 0
+          runAsNonRoot: false
+      volumes:
+      - emptyDir: {}
+        name: nginx-conf-dir

@@ -1,0 +1,182 @@
+# 本地“云托管中间件”模拟栈
+#
+# 用途：RuiLog 云托管形态（apps-only）在本地验证时，把数据库、缓存、检索、对象存储、
+# 消息队列全部跑在 K8s 集群**之外**，用本文件在宿主机（Docker Desktop 的 docker 引擎）
+# 起容器，模拟现场的 PolarDB / GaussDB、云 Redis、云 ES / CSS、OSS / OBS、RocketMQ / Kafka。
+#
+# 约束对齐（对应部署手册整改意见）：
+#   - 中间件不进 K8s，不占 K8s 节点盘：本文件的容器都不属于任何 K8s 集群。
+#   - 应用 Pod 通过 host.docker.internal 访问这些端口，等价于现场走 SLB/ELB 或私网地址。
+#   - 镜像按平台声明：ES 7 与 Redis 5 只有 amd64，Apple Silicon 上走 qemu 模拟（仅验证用）。
+#
+# 用法：
+#   docker compose -f deploy/local-managed/docker-compose.infra.yml up -d
+#   docker compose -f deploy/local-managed/docker-compose.infra.yml ps
+#
+# 端口与“云组件”对应关系见 deploy/local-managed/README.md。
+
+name: ruilog-infra
+
+services:
+  # —— 数据库位：模拟 PolarDB-PG / GaussDB（PG 兼容模式）——
+  db:
+    # 阿里云 PolarDB（PostgreSQL 兼容版）的协议级替身：
+    # 只用来验证「应用连集群外数据库」这条链路与 SQL 兼容性，
+    # 不代表 PolarDB 内核；云上替换为 POLARDB_HOST 指向真实实例并开 SSL。
+    image: postgres:16-alpine
+    container_name: ruilog-db
+    environment:
+      POSTGRES_USER: loguser
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-logpass}
+      POSTGRES_DB: logdb
+      TZ: Asia/Shanghai
+    ports:
+      - "5432:5432"
+    volumes:
+      - dbdata:/var/lib/postgresql/data
+      # 初始化脚本：容器首次启动自动执行，对应交付给现场的 ruilog-schema-pgcompat.sql
+      - ../sql/ruilog-schema-pgcompat.sql:/docker-entrypoint-initdb.d/10-schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U loguser -d logdb"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # —— 缓存位：模拟云 Redis 4.0/5.0 ——
+  redis:
+    image: redis:5.0.14-alpine
+    platform: linux/amd64
+    container_name: ruilog-redis
+    command: ["redis-server", "--appendonly", "yes", "--save", ""]
+    ports:
+      - "6379:6379"
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # —— 检索位：模拟阿里云 ES 7（无 PPL 插件，必须走应用层转译）——
+  es:
+    # 走 Elastic 官方仓库：docker.io 在本机网络下不稳定，官方仓库可达。
+    image: docker.elastic.co/elasticsearch/elasticsearch:7.10.2
+    platform: linux/amd64
+    container_name: ruilog-es
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "false"
+      ES_JAVA_OPTS: "-Xms512m -Xmx512m"
+      TZ: Asia/Shanghai
+    ulimits:
+      memlock: { soft: -1, hard: -1 }
+      nofile: { soft: 65536, hard: 65536 }
+    ports:
+      - "9200:9200"
+    volumes:
+      - esdata:/usr/share/elasticsearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:9200/_cluster/health || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 20
+
+  # —— 对象存储位：模拟 OSS / OBS（S3 兼容）——
+  minio:
+    # 需要本机可拉取 minio 镜像（docker.io 不稳定时可换内网镜像源）；
+    # 未拉取时不影响平台启动，OSS 归档能力保持关闭即可。
+    image: minio/minio:RELEASE.2024-01-16T16-07-38Z
+    container_name: ruilog-minio
+    profiles: ["objectstore"]
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${OSS_AK:-ruilog}
+      MINIO_ROOT_PASSWORD: ${OSS_SK:-ruilogpass}
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - miniodata:/data
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:9000/minio/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # —— 聚合存储位：模拟云 ClickHouse / 云数据仓库 ——
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.3
+    container_name: ruilog-clickhouse
+    environment:
+      CLICKHOUSE_DB: ruilog
+      CLICKHOUSE_USER: ruilog
+      CLICKHOUSE_PASSWORD: ${CH_PASSWORD:-ruilogpass}
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+      TZ: Asia/Shanghai
+    ports:
+      - "8123:8123"
+    volumes:
+      - chdata:/var/lib/clickhouse
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8123/ping || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+
+  # —— 消息队列位 A：Kafka（华为云现场常用）——
+  kafka:
+    image: bitnami/kafka:3.7
+    container_name: ruilog-kafka
+    profiles: ["kafka"]
+    environment:
+      KAFKA_CFG_NODE_ID: "1"
+      KAFKA_CFG_PROCESS_ROLES: broker,controller
+      KAFKA_CFG_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_CFG_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_CFG_ADVERTISED_LISTENERS: PLAINTEXT://host.docker.internal:9092
+      KAFKA_CFG_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CFG_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CFG_AUTO_CREATE_TOPICS_ENABLE: "true"
+      ALLOW_PLAINTEXT_LISTENER: "yes"
+      KAFKA_HEAP_OPTS: "-Xmx512m -Xms256m"
+    ports:
+      - "9092:9092"
+    volumes:
+      - kafkadata:/bitnami/kafka
+
+  # —— 消息队列位 B：RocketMQ（阿里云现场常用）——
+  # 说明：namesrv 与 broker 分两个容器；broker 需要把 brokerIP1 设成宿主机可达地址，
+  # 否则客户端拿到容器内网 IP 会连不上。Apple Silicon 若无 arm64 镜像会自动走模拟。
+  rmqnamesrv:
+    image: apache/rocketmq:5.3.1
+    container_name: ruilog-rmqnamesrv
+    profiles: ["rocketmq"]
+    command: sh mqnamesrv
+    environment:
+      JAVA_OPT_EXT: "-Xms256m -Xmx256m -Xmn128m"
+    ports:
+      - "9876:9876"
+
+  rmqbroker:
+    image: apache/rocketmq:5.3.1
+    container_name: ruilog-rmqbroker
+    profiles: ["rocketmq"]
+    depends_on: [rmqnamesrv]
+    command: sh mqbroker -n rmqnamesrv:9876 -c /home/rocketmq/conf/broker.conf
+    environment:
+      JAVA_OPT_EXT: "-Xms512m -Xmx512m -Xmn256m"
+      NAMESRV_ADDR: rmqnamesrv:9876
+    volumes:
+      - ./rocketmq/broker.conf:/home/rocketmq/conf/broker.conf:ro
+    ports:
+      - "10909:10909"
+      - "10911:10911"
+
+volumes:
+  dbdata:
+  redisdata:
+  esdata:
+  miniodata:
+  chdata:
+  kafkadata:

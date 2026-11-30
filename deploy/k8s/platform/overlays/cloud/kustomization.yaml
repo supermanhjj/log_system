@@ -13,6 +13,7 @@ namespace: ruilog-system
 
 resources:
   - ../../base
+  - rocketmq.yaml
 
 images:
   - name: ruilog-backend
@@ -27,6 +28,9 @@ images:
   - name: ruilog-flink-job
     newName: registry.example.com/ruilog-flink-job
     newTag: 0.9.0-test
+  - name: apache/rocketmq
+    newName: registry.example.com/ruilog-rocketmq
+    newTag: 5.3.1
 
 patches:
   # ---------------------------------------------------------------------------
@@ -47,6 +51,33 @@ patches:
       - op: replace
         path: /data/KAFKA_MIN_INSYNC_REPLICAS
         value: "1"
+      # 云上测试环境默认使用集群内 RocketMQ；生产可直接删掉 rocketmq.yaml
+      # 并把 ROCKETMQ_NAMESRV 改成云托管实例的 VPC 接入点。
+      - op: add
+        path: /data/MQ_TYPE
+        value: rocketmq
+      - op: add
+        path: /data/ROCKETMQ_NAMESRV
+        value: rocketmq-namesrv:9876
+      - op: add
+        path: /data/ROCKETMQ_TOPIC
+        value: ruilog-logs-raw
+      - op: add
+        path: /data/MQ_CONSUMER_ENABLED
+        value: "1"
+      - op: add
+        path: /data/MQ_CONSUMER_START
+        value: latest
+      - op: replace
+        path: /data/INGEST_STORAGE_MODE
+        value: kafka
+      # 内置消费端负责 MQ → ES/CH；Flink 暂不接 RocketMQ Source，避免空跑。
+      - op: replace
+        path: /data/FLINK_JOBMANAGER
+        value: ""
+      - op: replace
+        path: /data/FLINK_WRITE_OS
+        value: "false"
 
   # ---------------------------------------------------------------------------
   # 数据层磁盘：按 0.05–0.1 TB/天、明细 30 天估算（口径见部署手册第 2 节）。
@@ -84,6 +115,14 @@ patches:
       - op: replace
         path: /spec/volumeClaimTemplates/0/spec/resources/requests/storage
         value: 1536Gi
+  - target: { kind: StatefulSet, name: rocketmq-broker }
+    patch: |-
+      - op: add
+        path: /spec/volumeClaimTemplates/0/spec/storageClassName
+        value: cloud-ssd
+      - op: replace
+        path: /spec/volumeClaimTemplates/0/spec/resources/requests/storage
+        value: 50Gi
   - target: { kind: PersistentVolumeClaim, name: flink-checkpoints }
     patch: |-
       - op: add
@@ -116,6 +155,20 @@ patches:
             securityContext:
               privileged: true
             command: ["sysctl", "-w", "vm.max_map_count=262144"]
+
+  # ---------------------------------------------------------------------------
+  # 云上入口：保留容器化 nginx 作为静态站 + /api 七层路由，仅把 web Service
+  # 以 NodePort 暴露给云 SLB/ELB。SLB 后端指向「节点 IP:30080」，
+  # 健康检查用 /health；不要在 SLB 上按 /api 拆服务，拆前缀仍由 nginx 负责。
+  # ---------------------------------------------------------------------------
+  - target: { kind: Service, name: web }
+    patch: |-
+      - op: replace
+        path: /spec/type
+        value: NodePort
+      - op: add
+        path: /spec/ports/0/nodePort
+        value: 30080
 
 # ---------------------------------------------------------------------------
 # 云端认证说明（默认关闭，保持测试环境简单）：

@@ -47,6 +47,36 @@ def use_opensearch() -> bool:
     return mode() in ("direct", "dual")
 
 
+def security_conf() -> Dict[str, Any]:
+    """华为云 MQS / DMS Kafka 的认证参数（阿里云 RocketMQ 那份配置不用这些）。
+
+    现场两种常见组合：
+        SASL_PLAINTEXT + PLAIN            —— 内网免 SSL
+        SASL_SSL     + SCRAM-SHA-512      —— 云上默认，必须带 CA
+    KAFKA_SECURITY_PROTOCOL 不填就是 PLAINTEXT，保持本地/自建 Kafka 可直接跑。
+    """
+    proto = os.getenv("KAFKA_SECURITY_PROTOCOL", "PLAINTEXT").strip().upper()
+    conf: Dict[str, Any] = {"security.protocol": proto}
+    if proto in ("SASL_PLAINTEXT", "SASL_SSL"):
+        mech = os.getenv("KAFKA_SASL_MECHANISM", "PLAIN").strip().upper()
+        conf["sasl.mechanism"] = mech
+        user = os.getenv("KAFKA_SASL_USERNAME", "")
+        pwd = os.getenv("KAFKA_SASL_PASSWORD", "")
+        if user:
+            conf["sasl.username"] = user
+        if pwd:
+            conf["sasl.password"] = pwd
+    if proto in ("SSL", "SASL_SSL"):
+        ca = os.getenv("KAFKA_SSL_CA_LOCATION", "").strip()
+        if ca:
+            conf["ssl.ca.location"] = ca
+        # 云上证书里通常不含节点 IP，默认只加密不校验证书链；有正式 CA 时设 https
+        conf["ssl.endpoint.identification.algorithm"] = os.getenv(
+            "KAFKA_SSL_ENDPOINT_IDENTIFICATION_ALGORITHM", ""
+        ).strip()
+    return conf
+
+
 def _new_producer() -> Producer:
     # 幂等 + 全 ISR 确认：商用可靠性的底线配置
     conf = {
@@ -60,6 +90,7 @@ def _new_producer() -> Producer:
         "message.timeout.ms": 15000,
         "client.id": "ruilog-ingest",
     }
+    conf.update(security_conf())
     return Producer(conf)
 
 
@@ -106,6 +137,7 @@ def health() -> Dict[str, Any]:
         "mode": mode(),
         "topic": TOPIC_RAW,
         "broker": KAFKA_BROKER,
+        "securityProtocol": os.getenv("KAFKA_SECURITY_PROTOCOL", "PLAINTEXT"),
         "connected": _producer is not None,
         "lastError": _last_error,
         "delivered": _delivered_total,

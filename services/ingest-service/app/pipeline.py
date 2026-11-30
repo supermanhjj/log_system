@@ -19,6 +19,7 @@
 """
 import fnmatch
 import os
+import threading
 import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
@@ -31,6 +32,23 @@ if MODE not in ("off", "shadow", "active"):
 CACHE_TTL = int(os.getenv("PIPELINE_CACHE_TTL", "30"))
 
 _cache: Dict[str, Any] = {"at": 0.0, "rules": [], "parsers": {}}
+# 进程内累计计数：让自监测「计算层」能看到内置解析管线真实处理量，
+# 而不是只画一个无数据的图标。计数只用于观测，不参与业务判定。
+_stats = {"processed": 0, "matched": 0, "unmatched": 0, "errors": 0}
+_stats_lock = threading.Lock()
+
+
+def health() -> Dict[str, Any]:
+    """内置解析管线的可观测快照，供 ingest /health 和自监测拓扑使用。"""
+    with _stats_lock:
+        counters = dict(_stats)
+    return {
+        "mode": MODE,
+        "enabled": MODE != "off",
+        "rules": len(_cache.get("rules") or []),
+        "cacheAgeSec": round(max(0.0, time.time() - _cache["at"]), 1) if _cache.get("at") else None,
+        **counters,
+    }
 
 
 def invalidate() -> None:
@@ -190,6 +208,8 @@ def process(docs: List[Dict[str, Any]], tenant: str = "",
     use_mode = (mode or MODE).lower()
     if use_mode == "off" or not docs:
         return docs
+    with _stats_lock:
+        _stats["processed"] += len(docs)
     try:
         rules, pmap = _load()
     except Exception as e:  # noqa: BLE001
@@ -205,6 +225,8 @@ def process(docs: List[Dict[str, Any]], tenant: str = "",
         except Exception as e:  # noqa: BLE001
             print(f"[pipeline] 解析异常（保留原记录）: {e}", flush=True)
             doc.setdefault("attrs", {})["__parse_error"] = str(e)[:120]
+            with _stats_lock:
+                _stats["errors"] += 1
             continue
 
         if use_mode == "active" and result["matched"]:
@@ -223,6 +245,8 @@ def process(docs: List[Dict[str, Any]], tenant: str = "",
             }
             doc.setdefault("attrs", {})["__shadow"] = shadow
             doc["parse_status"] = "parsed" if result["matched"] else "unmatched"
+        with _stats_lock:
+            _stats["matched" if result["matched"] else "unmatched"] += 1
         if result["tenantCode"]:
             # 归属建议只记录，真正归属由 E 批次的安全校验决定，
             # 不允许解析规则直接写租户——那是伪造漏洞的入口。

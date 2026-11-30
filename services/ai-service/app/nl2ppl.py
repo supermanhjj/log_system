@@ -11,6 +11,7 @@
 WorkBuddy / CodeBuddy CLI 接入方式已于 2026-11-17 移除，此处只保留 HTTP 模型接入。
 """
 import json
+import os
 import re
 import time
 from datetime import datetime, timedelta, timezone
@@ -127,10 +128,26 @@ def matched_rules(question: str, rules: List[Dict[str, Any]]) -> List[Dict[str, 
     ]
 
 
+# ES 引擎没有 PPL 插件，语句要经 search-service 的转译层执行，
+# 能落地的只有这 6 个命令；eval/case/dedup/top/rename/parse 等一律拒绝。
+ES_COMMANDS = {"source", "where", "fields", "stats", "sort", "head"}
+
+
+def search_engine() -> str:
+    raw = os.getenv("SEARCH_ENGINE", "opensearch").strip().lower()
+    return "elasticsearch" if raw == "elasticsearch" else "opensearch"
+
+
 def allowed_commands(rules: List[Dict[str, Any]]) -> set:
     cmds = {str(r["rule_key"]).strip().lower() for r in rules
             if r.get("category") == "command" and r.get("enabled", True)}
-    return cmds or {"source", "where", "fields", "stats", "sort", "head"}
+    if not cmds:
+        cmds = {"source", "where", "fields", "stats", "sort", "head"}
+    if search_engine() == "elasticsearch":
+        # 规则库可能登记了 eval/case 等 OpenSearch 专有命令，ES 下必须收口，
+        # 否则模型生成的语句会在执行阶段才 400，用户看到的是"检索失败"而不是"语法不支持"。
+        cmds = cmds & ES_COMMANDS or set(ES_COMMANDS)
+    return cmds
 
 
 def allowed_fields(rules: List[Dict[str, Any]], cross_tenant: bool = False) -> set:
@@ -331,6 +348,11 @@ def build_prompt(question: str, rules: List[Dict[str, Any]],
         "禁止在语句中写死任何租户名、租户编码或索引名。",
         tenant_rules,
         f"- 只能使用这些命令：{', '.join(cmds)}。只生成只读查询，禁止任何写操作。",
+        ("- 当前检索引擎是 Elasticsearch 7，没有 PPL 插件：**禁止 eval / case / dedup / top / "
+         "rename / parse / rex**；按时间粒度统计只能写成 "
+         "`stats count() by span(@timestamp, 5m)`（间隔支持 s/m/h/d，且 span 必须单独分组）。"
+         if search_engine() == "elasticsearch" else
+         "- 按时间粒度统计写成 `stats count() by span(@timestamp, 5m)`。"),
         "- 语句末尾必须带 head 加数字（结果上限），没有就补 head 100。",
         "- 时间范围不要写进 PPL：后端会按当前时间确定性换算；只需在 timeRule 字段回报"
         "命中的时间词（如「最近10分钟」「今天」），没有时间词就填空字符串。",

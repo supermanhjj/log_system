@@ -133,14 +133,46 @@ spec:
             - python
             - -c
             - |
-              import os, time, psycopg2
+              import os, time
+              # 云上关系库可能是 PolarDB MySQL 5.7，也可能是 GaussDB/PolarDB PG；
+              # initContainer 与业务服务共用镜像，按 DB_DIALECT/MYSQL_* 选驱动。
+              dialect = (os.getenv("DB_DIALECT", "").strip().lower()
+                         or ("mysql" if os.getenv("MYSQL_HOST") or os.getenv("POLARDB_MYSQL_HOST") else "postgres"))
+              is_mysql = dialect in ("mysql", "mariadb", "polardb-mysql", "polardb_mysql")
+              if is_mysql:
+                  import pymysql
+                  prefix = "POLARDB_MYSQL" if os.getenv("POLARDB_MYSQL_HOST") else "MYSQL"
+                  kwargs = dict(
+                      host=os.getenv(prefix + "_HOST") or os.getenv("MYSQL_HOST"),
+                      port=int(os.getenv(prefix + "_PORT") or os.getenv("MYSQL_PORT", "3306")),
+                      user=os.getenv(prefix + "_USER") or os.getenv("MYSQL_USER"),
+                      password=os.getenv(prefix + "_PASSWORD") or os.getenv("MYSQL_PASSWORD", ""),
+                      database=os.getenv(prefix + "_DB") or os.getenv("MYSQL_DB"),
+                      connect_timeout=3,
+                  )
+                  sslmode = (os.getenv(prefix + "_SSLMODE") or os.getenv("MYSQL_SSLMODE", "")).lower()
+                  if sslmode in ("require", "required", "verify-ca", "verify_ca", "verify-full", "verify_identity"):
+                      kwargs["ssl"] = {}
+              else:
+                  import psycopg2
+                  flavor = "gaussdb" if (os.getenv("DB_FLAVOR", "").lower() == "gaussdb" or os.getenv("GAUSSDB_HOST")) else "polardb"
+                  prefix = "GAUSSDB" if flavor == "gaussdb" else "POLARDB"
+                  default_port = "8000" if flavor == "gaussdb" else "5432"
+                  kwargs = dict(
+                      host=os.getenv(prefix + "_HOST") or os.getenv("POSTGRES_HOST"),
+                      port=os.getenv(prefix + "_PORT") or os.getenv("POSTGRES_PORT", default_port),
+                      dbname=os.getenv(prefix + "_DB") or os.getenv("POSTGRES_DB"),
+                      user=os.getenv(prefix + "_USER") or os.getenv("POSTGRES_USER"),
+                      password=os.getenv(prefix + "_PASSWORD") or os.getenv("POSTGRES_PASSWORD", ""),
+                      connect_timeout=3,
+                  )
+                  if os.getenv(prefix + "_HOST"):
+                      kwargs["sslmode"] = os.getenv(prefix + "_SSLMODE", "require")
               for _ in range(120):
                   try:
-                      c = psycopg2.connect(host=os.getenv("POSTGRES_HOST"), port=os.getenv("POSTGRES_PORT"),
-                                           dbname=os.getenv("POSTGRES_DB"), user=os.getenv("POSTGRES_USER"),
-                                           password=os.getenv("POSTGRES_PASSWORD"), connect_timeout=3)
+                      c = pymysql.connect(**kwargs) if is_mysql else psycopg2.connect(**kwargs)
                       cur = c.cursor(); cur.execute("SELECT 1 FROM namespace_tenant LIMIT 1"); cur.fetchall()
-                      print("tenant map ready"); break
+                      c.close(); print("tenant map ready"); break
                   except Exception:
                       time.sleep(3)
               else:

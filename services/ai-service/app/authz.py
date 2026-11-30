@@ -21,14 +21,10 @@ from jose import JWTError, jwt
 
 JWT_SECRET = os.getenv("JWT_SECRET", "dev-only-not-secret")
 JWT_ALGORITHM = os.getenv("JWT_ALGORITHM", "HS256")
-PG_DSN = os.getenv(
-    "PG_DSN",
-    f"dbname={os.getenv('POSTGRES_DB', 'logdb')} "
-    f"user={os.getenv('POSTGRES_USER', 'loguser')} "
-    f"password={os.getenv('POSTGRES_PASSWORD', 'logpass')} "
-    f"host={os.getenv('POSTGRES_HOST', 'postgres')} "
-    f"port={os.getenv('POSTGRES_PORT', '5432')}",
-)
+from .dbconf import build_dsn  # PolarDB 优先，POSTGRES_* 仅兼容
+from . import dbcompat  # 双方言访问层
+
+PG_DSN = build_dsn("ai-service", override="PG_DSN")
 
 ADMIN_ROLE = "platform_admin"
 ALL_SCOPES = ("all", "*")
@@ -39,15 +35,12 @@ _pg_conn = None
 def _conn():
     global _pg_conn
     if _pg_conn is None or getattr(_pg_conn, "closed", 1):
-        _pg_conn = psycopg2.connect(PG_DSN, connect_timeout=5)
-        _pg_conn.autocommit = True
+        _pg_conn = dbcompat.connect(PG_DSN)
     return _pg_conn
 
 
 def _query(sql: str, params: tuple = ()):
-    with _conn().cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-        cur.execute(sql, params)
-        return [dict(r) for r in cur.fetchall()]
+    return dbcompat.query(sql, params, conn=_conn())
 
 
 def decode_bearer(authorization: Optional[str]) -> Dict[str, Any]:
