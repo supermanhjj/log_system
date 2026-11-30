@@ -91,26 +91,30 @@ def pg_conn():
 
 
 def source_aliases(tenant: Optional[str]) -> Dict[str, str]:
-    """数据源中文别名：source_key → display_name（与「数据接入 → 数据源」同一张表）。
+    """数据源清单与中文别名：source_key → display_name（与「数据接入 → 数据源」同一张表）。
 
     总览里的来源标识取自日志正文（Java logger 名 / syslog program 名），
     用户在数据源页改名后必须按这张表翻译，否则页面仍显示 c.s.i.order.service.OrderService
-    这类原始标识。取不到就原样返回，不影响取数。
+    这类原始标识。返回的 key 同时作为总览的「已配置数据源」白名单，未登记来源不展示。
+    取不到就返回空字典，不影响聚合查询。
     """
     try:
         with pg_conn().cursor(cursor_factory=RealDictCursor) as cur:
             if tenant in ("all", "*", "", None):
                 cur.execute(
-                    "SELECT source_key, display_name FROM data_sources "
-                    "WHERE display_name IS NOT NULL AND display_name <> ''"
+                    "SELECT source_key, display_name FROM data_sources"
+                    " WHERE source_key IS NOT NULL AND source_key <> ''"
                 )
             else:
                 cur.execute(
                     "SELECT source_key, display_name FROM data_sources "
-                    "WHERE tenant IN (%s, 'all') AND display_name IS NOT NULL AND display_name <> ''",
+                    "WHERE tenant IN (%s, 'all') AND source_key IS NOT NULL AND source_key <> ''",
                     (tenant,),
                 )
-            return {r["source_key"]: r["display_name"] for r in cur.fetchall()}
+            return {
+                r["source_key"]: (r["display_name"] or r["source_key"])
+                for r in cur.fetchall()
+            }
     except Exception as e:  # noqa: BLE001
         print(f"[dashboard] source_aliases skipped: {e}", flush=True)
         return {}
@@ -662,11 +666,19 @@ def overview(
     h1_now = now_ms()
     h1_from = h1_now - 3600 * 1000
     d7_from = h1_now - 7 * 86400 * 1000
+    # 聚合优先走 CH；CH 未配置或不可达时 terms_on 会自动回退 OpenSearch。
+    # 数据源清单只认 data_sources（aliases 的 key），不把存储层里出现的任意 source
+    # 当成数据源——否则旧测试数据、缺 source 的历史记录会凭空出现在健康度卡片里。
     recent_src = terms_on(idx, "source", h1_from, h1_now, size=100)
     base_src = terms_on(idx, "source", d7_from, h1_now, size=100)
-    # 空来源不是「一个数据源」：它表示记录缺 source 字段（采集/解析异常的痕迹）。
-    # 若把它当数据源展示，概览里会凭空多出一个「未识别来源」条目，且计数、健康度失真。
-    all_src = [s for s in dict.fromkeys(list(recent_src.keys()) + list(base_src.keys())) if s]
+    if aliases:
+        all_src = list(aliases.keys())
+    else:
+        # 配置表不可达时保留旧行为，保证总览仍能展示实际流量；正常环境不会走这里。
+        all_src = [
+            s for s in dict.fromkeys(list(recent_src.keys()) + list(base_src.keys()))
+            if s
+        ]
     sources = []
     abnormal = 0
     offline = 0

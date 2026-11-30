@@ -125,8 +125,13 @@ def level_histogram(tenant: Optional[str], gte_ms: int, lte_ms: int,
 
 
 def health() -> Dict[str, Any]:
+    # ClickHouse 是可选聚合引擎：AGG_ENGINE=os 时不应该为了健康检查去探测 CH，
+    # 否则未部署 CH 的测试环境会多出一次无意义超时。
+    if not use_ch():
+        return {"engine": "os", "configured": False, "chReachable": None}
     try:
         rows = query("SELECT version() AS v")
-        return {"engine": engine(), "chReachable": True, "version": rows[0]["v"] if rows else None}
+        return {"engine": engine(), "configured": True, "chReachable": True,
+                "version": rows[0]["v"] if rows else None}
     except Exception as e:  # noqa: BLE001
-        return {"engine": engine(), "chReachable": False, "error": str(e)}
+        return {"engine": engine(), "configured": True, "chReachable": False, "error": str(e)}

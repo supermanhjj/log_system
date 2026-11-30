@@ -1,9 +1,10 @@
-# 本机 Docker Desktop + MySQL 栈专用采集器配置（固化运行态，避免再次指向旧 K8s 栈）
+# 本机 Docker Desktop + K8s 应用栈专用采集器配置
 #
-# 用途：K8s 里的 Fluent Bit 采集器把 i6000 容器日志和 Agent 心跳送到本机
-#       compose MySQL 栈（宿主机映射端口 8005 / 8006），而不是同 namespace 的
-#       旧 K8s agent-service / ingest-service。
-# 适用：仅本地 Docker Desktop；云上必须改回集群内 Service DNS 或云厂商网关地址。
+# 用途：K8s 里的 Fluent Bit 采集器把 i6000 容器日志和 Agent 心跳送到
+#       同 namespace 的 K8s ingest-service / agent-service（集群内 Service），
+#       不再依赖宿主机 Compose 的 8005 / 8006 端口。
+# 适用：仅本地 Docker Desktop 的 ruilog-managed 栈；云上必须改成集群内 Service DNS 或云厂商网关地址。
+# 文件名沿用 collector-config-mysql.yaml，避免已有脚本引用失效。
 #
 # 应用：
 #   kubectl apply -f deploy/local-managed/collector-config-mysql.yaml
@@ -111,9 +112,9 @@ data:
     [OUTPUT]
         Name              http
         Match             kube.*
-        # 本机 MySQL 栈：collector 在 K8s，平台在 compose；走宿主机映射端口
-        Host              host.docker.internal
-        Port              8005
+        # K8s 应用栈：collector 与平台在同一 namespace，直接走集群内 Service
+        Host              ingest-service
+        Port              8000
         URI               /ingest/collector
         Format            json
         Header            Content-Type application/json
@@ -133,9 +134,9 @@ data:
     [OUTPUT]
         Name         http
         Match        agent.heartbeat
-        # 本机 MySQL 栈：心跳必须写新 agent-service，而不是旧 K8s 栈
-        Host         host.docker.internal
-        Port         8006
+        # 心跳写 K8s agent-service；不再写宿主机 Compose 的 8006
+        Host         agent-service
+        Port         8000
         URI          /heartbeat
         Format       json
         Header       Content-Type application/json

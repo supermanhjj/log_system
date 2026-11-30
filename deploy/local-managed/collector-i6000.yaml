@@ -1,7 +1,7 @@
 # 本机验证用采集端（Fluent Bit DaemonSet）
 # 目的：把 K8s 里 i6000 两个业务 Pod 的容器日志，经 ingest-service 写入 ES + ClickHouse。
 # 形态与云上一致：collector 只上报网关，归属由服务端按 host 台账判定（desktop-control-plane → i6000）。
-# 配置源：deploy/local-managed/collector-config-mysql.yaml（本机 MySQL 栈 8005/8006）。
+# 配置源：deploy/local-managed/collector-config-mysql.yaml（K8s ingest-service / agent-service，8000）。
 ---
 apiVersion: v1
 kind: Secret
