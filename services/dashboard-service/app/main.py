@@ -1,14 +1,14 @@
 """dashboard-service —— 运行总览取数编排（真实数据分析）。
 
 对应原型 OVW-0101 / 规格 P-OVW-0101。
-本服务不做任何硬编码指标：所有数字均来自对 OpenSearch 日志索引（logs-*）的实时聚合分析，
+本服务不做任何硬编码指标：所有数字均来自对 Elasticsearch 日志索引（logs-*）的实时聚合分析，
 与 search-service 共用同一索引路由与连接参数（租户 → logs-<tenant>；all → logs-*）。
 
 聚合来源：
 - 写入量 / 写入趋势      : count + date_histogram（@timestamp）
 - 告警级别分布 / 活动告警 : terms(level) 枚举全部原始级别（致命/错误/警告/信息/调试…）各自配色统计；活动告警 = WARN 及以上（ERROR/FATAL+WARN）
 - 最近告警              : 告警事件表最近 5 条（alarm-service /events），与告警中心同源
-- 检索耗时 P95 / 分布    : OpenSearch 查询洞察索引（top_queries-*）中真实检索记录的
+- 检索耗时 P95 / 分布    : Elasticsearch 查询洞察索引（top_queries-*）中真实检索记录的
                           measurements.latency.number，按固定时间桶做 P95 聚合；
                           记录一经写入不再变化，故历史柱值不会随刷新波动。
                           前置条件：集群需启用 query insights（top_n_queries）；若索引不存在或无记录，
@@ -32,39 +32,21 @@ import psycopg2
 from psycopg2.extras import RealDictCursor
 from fastapi import Depends, FastAPI, HTTPException, Query, Body, Request
 from fastapi.middleware.cors import CORSMiddleware
-from opensearchpy import OpenSearch
 
+from .es_client import EsClient
 from .authz import current_identity, resolve_tenant
 from . import ch_client
 
-OPENSEARCH_HOST = os.getenv("OPENSEARCH_HOST", "opensearch")
-OPENSEARCH_PORT = int(os.getenv("OPENSEARCH_PORT", "9200"))
 ALARM_SERVICE_URL = os.getenv("ALARM_SERVICE_URL", "http://alarm-service:8000")
-# 认证默认关闭；云上开安全插件时由环境变量打开，不设账号则保持原来的无认证行为。
-OPENSEARCH_SCHEME = os.getenv("OPENSEARCH_SCHEME", "http")
-OPENSEARCH_USER = os.getenv("OPENSEARCH_USER", "")
-OPENSEARCH_PASSWORD = os.getenv("OPENSEARCH_PASSWORD", "")
-OPENSEARCH_VERIFY_CERTS = os.getenv("OPENSEARCH_VERIFY_CERTS", "false").lower() == "true"
 # 检索耗时数据源：
-# 1) SEARCH_METRICS_INDEX —— 检索网关每次检索后自己落的样本（云上 ES/CSS 唯一可用来源）
-# 2) QUERY_INSIGHTS_INDEX —— OpenSearch query insights 插件索引（自建集群可选，作兼容兜底）
+# 1) SEARCH_METRICS_INDEX —— 检索网关每次检索后自己落的样本（ES 7/8 唯一可用来源）
+# 2) QUERY_INSIGHTS_INDEX —— Elasticsearch query insights 插件索引（自建集群可选，作兼容兜底）
 SEARCH_METRICS_INDEX = os.getenv("SEARCH_METRICS_INDEX", "ruilog-metrics-search-*")
 QUERY_INSIGHTS_INDEX = os.getenv("QUERY_INSIGHTS_INDEX", "top_queries-*")
 
 
-def _opensearch_kwargs():
-    kw = {
-        "hosts": [{"host": OPENSEARCH_HOST, "port": OPENSEARCH_PORT}],
-        "use_ssl": OPENSEARCH_SCHEME == "https",
-        "verify_certs": OPENSEARCH_VERIFY_CERTS,
-    }
-    if OPENSEARCH_USER and OPENSEARCH_PASSWORD:
-        kw["http_auth"] = (OPENSEARCH_USER, OPENSEARCH_PASSWORD)
-    return kw
-
-
 # 开发期安全插件关闭，无 auth；惰性建立连接。
-client = OpenSearch(**_opensearch_kwargs())
+client = EsClient.from_env()
 
 app = FastAPI(title="dashboard-service", version="0.4.1")
 app.add_middleware(
@@ -83,7 +65,7 @@ _pg_conn = None
 
 
 def pg_conn():
-    """惰性连接 + autocommit。库不可达时抛异常，由调用方兜底，不影响 OpenSearch 取数。"""
+    """惰性连接 + autocommit。库不可达时抛异常，由调用方兜底，不影响 Elasticsearch 取数。"""
     global _pg_conn
     if _pg_conn is None or getattr(_pg_conn, "closed", 1):
         _pg_conn = dbcompat.connect(PG_DSN)
@@ -130,7 +112,7 @@ def index_for(tenant: Optional[str]) -> str:
 
 
 # 时区：统一以东八区(Asia/Shanghai)展示时间，与本地时间对齐。
-# 背景：OpenSearch date 字段写入时归一为 UTC 存储；此处仅作用于对外展示层，不影响存储。
+# 背景：Elasticsearch date 字段写入时归一为 UTC 存储；此处仅作用于对外展示层，不影响存储。
 CST = timezone(timedelta(hours=8))  # Asia/Shanghai，无夏令时
 
 
@@ -195,7 +177,7 @@ def ms_to_label(ms: int, fmt: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# OpenSearch 取数原语
+# Elasticsearch 取数原语
 # ---------------------------------------------------------------------------
 def _time_must(gte: int, lte: int) -> Dict[str, Any]:
     return {"range": {"@timestamp": {"gte": gte, "lte": lte}}}
@@ -374,7 +356,7 @@ def latency_buckets(idx: str, frm: int, to: int, interval: str, fmt: str) -> Dic
     except Exception:  # noqa: BLE001  指标索引尚未创建：继续尝试兼容路径
         pass
 
-    # 2) 兼容：自建 OpenSearch 集群的 query insights（top_queries-*）
+    # 2) 兼容：自建 Elasticsearch 集群的 query insights（top_queries-*）
     try:
         out = _latency_from(QUERY_INSIGHTS_INDEX, body_for("measurements.latency.number"), fmt)
         out["source"] = "opensearch-query-insights" if out["count"] else "no-records"
@@ -384,7 +366,7 @@ def latency_buckets(idx: str, frm: int, to: int, interval: str, fmt: str) -> Dic
 
 
 # ---------------------------------------------------------------------------
-# 缓存（避免自动刷新/多用户重复打满 OpenSearch）
+# 缓存（避免自动刷新/多用户重复打满 Elasticsearch）
 # ---------------------------------------------------------------------------
 _CACHE: Dict[str, Dict[str, Any]] = {}
 CACHE_TTL_MS = 30 * 1000
@@ -474,7 +456,7 @@ def root():
         "endpoints": [
             "/overview (运行总览指标，真实数据分析)",
             "/dashboards (仪表盘配置 CRUD，PG 持久化)",
-            "/query (配置驱动的图表聚合，OpenSearch 真实取数)",
+            "/query (配置驱动的图表聚合，Elasticsearch 真实取数)",
             "/meta (可配置的图表类型 / 维度 / 指标字典)",
         ],
     }
@@ -666,7 +648,7 @@ def overview(
     h1_now = now_ms()
     h1_from = h1_now - 3600 * 1000
     d7_from = h1_now - 7 * 86400 * 1000
-    # 聚合优先走 CH；CH 未配置或不可达时 terms_on 会自动回退 OpenSearch。
+    # 聚合优先走 CH；CH 未配置或不可达时 terms_on 会自动回退 Elasticsearch。
     # 数据源清单只认 data_sources（aliases 的 key），不把存储层里出现的任意 source
     # 当成数据源——否则旧测试数据、缺 source 的历史记录会凭空出现在健康度卡片里。
     recent_src = terms_on(idx, "source", h1_from, h1_now, size=100)
@@ -780,12 +762,12 @@ def overview(
 # - 配置（名称/负责人/图表布局/每图表的维度与筛选）存 PG 表 dashboards，
 #   一条记录一个看板，widgets 为 JSONB 数组，支持拖拽后的布局持久化。
 # - 图表数据不在保存时固化：每次打开看板由 POST /query 按每个 widget 的维度配置
-#   实时对 OpenSearch(logs-*) 聚合，与运行总览共用同一取数原语与租户路由。
+#   实时对 Elasticsearch(logs-*) 聚合，与运行总览共用同一取数原语与租户路由。
 # - 不新增定时任务、不落指标快照：演示环境数据量小，实时聚合即可；30s 结果缓存复用。
 # ===========================================================================
 
 # 可配置维度字典：前端编辑面板与后端聚合共用，避免两边口径漂移。
-# field 为 OpenSearch 字段名；label 为中文展示名；支持与否取决于日志 mapping。
+# field 为 Elasticsearch 字段名；label 为中文展示名；支持与否取决于日志 mapping。
 DIMENSIONS = {
     "none":     {"label": "总量（单值）", "field": None,       "kind": "scalar"},
     "time":     {"label": "时间趋势",     "field": "@timestamp", "kind": "time"},
@@ -1199,7 +1181,7 @@ def aggregate_widget(w: Dict[str, Any], idx: str, frm: int, to: int, interval: s
 
     # 维度为 none：单值（count / distinct / error_rate）
     if dim == "none":
-        # track_total_hits=True：OpenSearch 默认 hits.total 封顶 10000（relation=gte），
+        # track_total_hits=True：Elasticsearch 默认 hits.total 封顶 10000（relation=gte），
         # 总量类指标卡必须关闭截断，否则近 7 天等大数据量会被低估。error_rate 的分母同源。
         body = {"size": 0, "track_total_hits": True, "query": {"bool": {"must": must}}, "aggs": sub}
         resp = agg_search(idx, body)
@@ -1242,7 +1224,7 @@ def aggregate_widget(w: Dict[str, Any], idx: str, frm: int, to: int, interval: s
     # terms 维度
     field = dmeta["field"]
     terms_node: Dict[str, Any] = {"terms": {"field": field, "size": limit}}
-    # 分类维度必须把"缺字段"的文档显式收敛到一个桶：OpenSearch 的 terms 聚合默认
+    # 分类维度必须把"缺字段"的文档显式收敛到一个桶：Elasticsearch 的 terms 聚合默认
     # 直接丢弃 missing 文档，会让图里各类之和小于总量（看起来"少了几千条"）。
     # 用 missing="" 落桶后，前端把它显示为「未分类（改造前）」，口径与 ClickHouse 一致
     # （CH 里这些历史行 log_class 就是空串）。

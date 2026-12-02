@@ -2,7 +2,7 @@
 //
 // 告警中心全部数据均来自真实后端：
 //  - 告警规则：PostgreSQL 持久化（CRUD + 启用开关）
-//  - 告警事件：由后端对 OpenSearch 日志索引（logs-*）按规则实时判定得出，无前端硬编码
+//  - 告警事件：由后端对 Elasticsearch 日志索引（logs-*）按规则实时判定得出，无前端硬编码
 import axios from 'axios'
 import { attachAuth, currentTenant } from './http'
 

@@ -1,6 +1,6 @@
 // ingest-service（nginx 路由 /api/data/ → ingest-service:8000/）
 //
-// 数据源列表 = OpenSearch 真实日志来源自动发现 + PostgreSQL 登记配置合并，
+// 数据源列表 = Elasticsearch 真实日志来源自动发现 + PostgreSQL 登记配置合并，
 // 全部指标由后端实时聚合；前端不含任何静态样例数据。
 import axios from 'axios'
 import { attachAuth, currentTenant } from './http'

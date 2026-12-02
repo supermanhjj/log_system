@@ -11,8 +11,8 @@
   - 惰性连接：模块导入不触网，首次写入才建 producer（kafka 未就绪也能启动服务）。
 
 写入模式由 INGEST_STORAGE_MODE 控制（见 main.py）：
-  direct —— 旧链路，仅写 OpenSearch（回滚用）
-  dual   —— 过渡：同时写 OpenSearch 与 Kafka（默认，前端查询不受影响）
+  direct —— 旧链路，仅写 Elasticsearch（回滚用）
+  dual   —— 过渡：同时写 Elasticsearch 与 Kafka（默认，前端查询不受影响）
   kafka  —— 主干：仅写 Kafka，由 Flink 统一写 OS+CH（稳定后切换）
 """
 import hashlib
@@ -118,7 +118,7 @@ def _event_id(d: Dict[str, Any], seq: int = 0) -> str:
     为什么要带 seq 和 raw：
         系统日志里大量行内容完全相同（"Reached target Multi-User System." 每秒都有），
         若只按 tenant|ts|traceId|source|host|message 哈希，同一毫秒内的重复行会撞成
-        同一个 event_id，被 ClickHouse 的 ReplacingMergeTree 和 OpenSearch 的 _id
+        同一个 event_id，被 ClickHouse 的 ReplacingMergeTree 和 Elasticsearch 的 _id
         当成重复数据静默吞掉——表现为"日志量莫名少了一截"。
         seq 取批内序号，既避免批内碰撞，又保证网络重传同一批时 ID 不变（可去重）。
     """

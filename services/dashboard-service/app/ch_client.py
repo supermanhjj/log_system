@@ -1,7 +1,7 @@
 """dashboard-service —— ClickHouse 聚合引擎客户端（阶段4）。
 
 双引擎分工：OS 负责明细全文检索；CH 负责高基数聚合（总览/趋势/级别分布/P95）。
-AGG_ENGINE=ch 时，下面几个原语从 OpenSearch 切到 ClickHouse；=os 时保留旧链路（回退开关）。
+AGG_ENGINE=ch 时，下面几个原语从 Elasticsearch 切到 ClickHouse；=os 时保留旧链路（回退开关）。
 
 设计要点：
   - 走 HTTP interface（8123）：无需 native 端口、跨语言通用、云上托管 CH 也支持。
@@ -86,7 +86,7 @@ TERMS_FIELDS = {
 def terms_on(tenant: Optional[str], field: str, gte_ms: int, lte_ms: int,
              size: int = 50) -> Dict[str, int]:
     if field not in TERMS_FIELDS:
-        # 抛错让调用方回退 OpenSearch（那里能按任意 keyword 聚合），而不是返回错数据
+        # 抛错让调用方回退 Elasticsearch（那里能按任意 keyword 聚合），而不是返回错数据
         raise ValueError(f"unsupported terms field for clickhouse: {field}")
     where = f"{_tenant_cond(tenant)} AND {_ts_cond(gte_ms, lte_ms)}"
     rows = query(

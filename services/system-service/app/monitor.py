@@ -1,6 +1,6 @@
 """自监测总览：组件健康、采集链路诊断、全链路拓扑。
 
-数据原则：全部来自真实探活、PG 台账与 OpenSearch 聚合，不做前端假状态。
+数据原则：全部来自真实探活、PG 台账与 Elasticsearch 聚合，不做前端假状态。
 """
 import json
 import os
@@ -25,14 +25,17 @@ CST = timezone(timedelta(hours=8))
 STATUS_RANK = {"ok": 0, "warn": 1, "fail": 2, "unknown": 3}
 STATUS_LABEL = {"ok": "正常", "warn": "警告", "fail": "异常", "unknown": "未知"}
 
-# 检索层：云上只配 SEARCH_URL 就够了，OPENSEARCH_URL 仅作旧配置兼容回退
-SEARCH_ENGINE = (os.getenv("SEARCH_ENGINE") or "").strip().lower()
-SEARCH_URL = os.getenv("SEARCH_URL") or os.getenv("OPENSEARCH_URL") or "http://opensearch:9200"
+# 检索层只对接 Elasticsearch 7 / 8：云上只配 SEARCH_URL 就够了，OPENSEARCH_URL 仅作旧配置兼容回退
+SEARCH_ENGINE = "elasticsearch"
+SEARCH_URL = os.getenv("SEARCH_URL") or os.getenv("OPENSEARCH_URL") or "http://elasticsearch:9200"
 
 # 消息队列：按 MQ_TYPE 选探活目标；direct 形态下 MQ 不参与链路，标"未启用"
 MQ_TYPE = (os.getenv("MQ_TYPE") or "").strip().lower()
 ROCKETMQ_NAMESRV = os.getenv("ROCKETMQ_NAMESRV", "")
 KAFKA_BROKER = os.getenv("KAFKA_BROKER", "kafka:9092")
+ACTIVEMQ_HOST = os.getenv("ACTIVEMQ_HOST", "activemq")
+ACTIVEMQ_PORT = int(os.getenv("ACTIVEMQ_PORT", "61613"))
+MQ_LABEL = {"rocketmq": "RocketMQ", "kafka": "Kafka", "activemq": "ActiveMQ"}
 
 # 元数据库形态：mysql / polardb / gaussdb / postgres
 DB_FLAVOR = (
@@ -164,13 +167,13 @@ def _check_pg() -> Dict[str, Any]:
                           round((time.perf_counter() - t0) * 1000, 1), flavor=DB_FLAVOR)
 
 
-SEARCH_LABEL = "Elasticsearch" if SEARCH_ENGINE == "elasticsearch" else "OpenSearch"
+SEARCH_LABEL = "Elasticsearch"
 
 
 def _check_os() -> Dict[str, Any]:
     res = _http_json(f"{SEARCH_URL}/_cluster/health", auth=_os_auth(), timeout=2.5)
     if not res["ok"]:
-        return _data_item("os", SEARCH_LABEL, "数据层", "fail",
+        return _data_item("es", SEARCH_LABEL, "数据层", "fail",
                           f"集群探活失败：{res['error'] or res['code']}", res["latencyMs"],
                           reason=f"集群探活失败：{res['error'] or res['code']}")
     payload = res["payload"] if isinstance(res["payload"], dict) else {}
@@ -209,8 +212,8 @@ def _check_os() -> Dict[str, Any]:
         detail = f"集群 red，节点 {nodes}，主分片 {primaries}，未分配分片 {unassigned}"
     else:
         detail = f"集群 green，节点 {nodes}，主分片 {primaries}"
-    return _data_item("os", SEARCH_LABEL, "数据层", status, detail, res["latencyMs"],
-                      reason=reason, clusterStatus=color, engine=SEARCH_ENGINE or "opensearch")
+    return _data_item("es", SEARCH_LABEL, "数据层", status, detail, res["latencyMs"],
+                      reason=reason, clusterStatus=color, engine=SEARCH_ENGINE)
 
 
 def _check_mq() -> Dict[str, Any]:
@@ -219,7 +222,7 @@ def _check_mq() -> Dict[str, Any]:
     直写形态下 MQ 不在链路上：即使配置了地址也只报"未启用"，
     否则会把一个根本没参与写入的中间件显示成"正常"，误导排障。
     """
-    label = {"rocketmq": "RocketMQ", "kafka": "Kafka"}.get(MQ_TYPE, "消息队列")
+    label = MQ_LABEL.get(MQ_TYPE, "消息队列")
     # 真正走 MQ 的三种形态：kafka / dual（双写，MQ 分支生效）/ mq（仅 MQ）
     if INGEST_STORAGE_MODE not in ("kafka", "dual", "mq"):
         # 直写形态下 MQ 不在链路上，但它仍是可切换的缓冲能力：
@@ -243,6 +246,12 @@ def _check_mq() -> Dict[str, Any]:
         return _data_item("mq", "Kafka", "数据层", "ok" if res["ok"] else "fail",
                           f"{KAFKA_BROKER} {'可达' if res['ok'] else '不可达'}",
                           res["latencyMs"], enabled=True)
+    if MQ_TYPE == "activemq":
+        res = _tcp_check(ACTIVEMQ_HOST or "activemq", ACTIVEMQ_PORT)
+        addr = f"{ACTIVEMQ_HOST or 'activemq'}:{ACTIVEMQ_PORT}"
+        return _data_item("mq", "ActiveMQ", "数据层", "ok" if res["ok"] else "fail",
+                          f"{addr}（STOMP） {'可达' if res['ok'] else '不可达'}",
+                          res["latencyMs"], enabled=True)
     return _data_item("mq", "消息队列", "数据层", "ok",
                       "未启用（直写形态不经 MQ）", 0, enabled=False)
 
@@ -252,16 +261,18 @@ def _check_ch() -> Dict[str, Any]:
     pwd = os.getenv("CLICKHOUSE_PASSWORD", "")
     res = _http_json(f"{CLICKHOUSE_HTTP_URL}/ping", auth=(user, pwd) if pwd else None, timeout=2.0)
     if not CH_ACTIVE:
-        # AGG_ENGINE=os 时 CH 不在读写路径。只有真正探活成功才说明容器/服务
-        # 已部署，标成「待机」而不是「正常」；探不通就不画这个幽灵组件。
+        # AGG_ENGINE=os 时 CH 不在读写路径。探活成功说明容器已部署，标「待机」；
+        # 探不通说明现场没装，仍保留一个灰色「未部署」节点——和 Flink 一样，
+        # 让排障的人看得到「这个能力存在但没接入」，而不是从拓扑里消失。
         if not res["ok"]:
             return _data_item("ch", "ClickHouse", "数据层", "unknown",
-                              f"未检测到部署（AGG_ENGINE={AGG_ENGINE}，聚合走 ES）",
-                              res["latencyMs"], enabled=False)
+                              f"未部署（AGG_ENGINE={AGG_ENGINE}，聚合走 ES）",
+                              res["latencyMs"], enabled=False, standby=True, deployed=False,
+                              optional=True, statusText="未部署（未启用）")
         return _data_item("ch", "ClickHouse", "数据层", "unknown",
                           f"已部署，待机（AGG_ENGINE={AGG_ENGINE}，聚合走 ES）",
                           res["latencyMs"], enabled=False, standby=True, deployed=True,
-                          statusText="未启用（待机）")
+                          optional=True, statusText="未启用（待机）")
     if not res["ok"]:
         return _data_item("ch", "ClickHouse", "数据层", "fail",
                           f"探活失败：{res['error'] or res['code']}", res["latencyMs"])
@@ -316,16 +327,25 @@ def _check_consumer() -> Dict[str, Any]:
         return _data_item("consumer", "内置消费端", "计算层", "ok",
                           "未启用（由 Flink 作业消费）", res["latencyMs"], enabled=False)
     failed = int(mc.get("failed") or 0)
-    status = "warn" if mc.get("lastError") or failed else "ok"
+    # 失败是否仍在持续：只认「最后一次错误晚于最后一次成功」。
+    # ingest 侧成功写入会清空 lastError，这里再用时间戳兜底，避免一条历史报错
+    # 或一个累计 failed 计数把状态永久钉在 warn。
+    last_err = mc.get("lastError")
+    err_ts = int(mc.get("lastErrTs") or 0)
+    ok_ts = int(mc.get("lastOkTs") or 0)
+    active_err = bool(last_err) and (not ok_ts or err_ts >= ok_ts)
+    status = "warn" if active_err else "ok"
     p = payload.get("pipeline") or {}
     detail = f"已消费 {mc.get('consumed', 0)} / 回写 {mc.get('written', 0)}，队列 {mc.get('queues', 0)}"
+    if failed and not active_err:
+        detail += f"；历史失败 {failed} 次已自愈"
     if p:
         detail += f"；解析管线 {p.get('mode', '未知')}，规则 {p.get('rules', '—')} 条"
         if p.get("processed") is not None:
             detail += f"，累计处理 {p.get('processed')} 条"
     return _data_item("consumer", "内置计算", "计算层", status, detail,
                       res["latencyMs"], topic=mc.get("topic"), consumerGroup=mc.get("group"),
-                      reason=(mc.get("lastError") or "")[:160])
+                      reason=(last_err or "")[:160] if active_err else "")
 
 
 def _check_compute() -> Dict[str, Any]:
@@ -550,10 +570,10 @@ def build_topology(tenant: str) -> Dict[str, Any]:
     for sid, label, layer, cat in (
         ("agent", "Agent 管控", "control", "管控"),
         ("ingest", "接入网关", "gateway", "接入"),
-        ("mq", {"rocketmq": "RocketMQ", "kafka": "Kafka"}.get(MQ_TYPE, "消息队列"), "buffer", "缓冲"),
+        ("mq", MQ_LABEL.get(MQ_TYPE, "消息队列"), "buffer", "缓冲"),
         ("redis", "Redis 心跳缓存", "storage", "缓存"),
         ("flink", "Flink 解析", "compute", "计算"),
-        ("os", SEARCH_LABEL, "storage", "存储"),
+        ("es", SEARCH_LABEL, "storage", "存储"),
         ("ch", "ClickHouse", "storage", "存储"),
         ("pg", DB_LABEL, "storage", "存储"),
         ("search", "检索服务", "query", "查询"),
@@ -589,12 +609,16 @@ def build_topology(tenant: str) -> Dict[str, Any]:
         if h and h.get("enabled", True) is False and not h.get("standby"):
             continue
         if sid == "ch" and h and h.get("standby"):
-            # 只有探活确认已部署才画待机节点；探不通就不进拓扑，避免幽灵组件。
             if not h.get("deployed"):
+                # 未部署也保留灰色节点（前端会把 active=false 且无边节点置顶），
+                # 与 Flink 的处理保持一致：能力可见、链路不参与。
+                add_node("ch", "ClickHouse（未部署）", layer, cat, h["status"], h["statusText"],
+                         {"detail": h.get("detail", ""), "reason": h.get("reason", ""),
+                          "active": False, "deployed": False, "optional": True})
                 continue
             add_node("ch", "ClickHouse（待机）", layer, cat, h["status"], h["statusText"],
                      {"detail": h.get("detail", ""), "reason": h.get("reason", ""),
-                      "active": False, "deployed": True})
+                      "active": False, "deployed": True, "optional": True})
             continue
         if h:
             add_node(sid, h["name"], layer, cat, h["status"], h["statusText"],
@@ -676,14 +700,14 @@ def build_topology(tenant: str) -> Dict[str, Any]:
             edge("ingest", "mq", "写入缓冲", f"近15分钟 {recent['total']} 条")
         if flink_on:
             edge("mq", "flink", "流式解析")
-            edge("flink", "os", "写入索引", f"近15分钟 {recent['total']} 条")
+            edge("flink", "es", "写入索引", f"近15分钟 {recent['total']} 条")
             if ch_on:
                 edge("flink", "ch", "聚合写入", f"近15分钟 {recent['total']} 条")
         else:
             # 无 Flink 现场：ingest 内置消费端是真实计算节点，画成 MQ → 消费端 → ES/CH
             consumed = (health_map.get("consumer") or {}).get("detail") or ""
             edge("mq", "consumer", "消息拉取/解析", consumed)
-            edge("consumer", "os", "明细回写", f"近15分钟 {recent['total']} 条")
+            edge("consumer", "es", "明细回写", f"近15分钟 {recent['total']} 条")
             if ch_on:
                 edge("consumer", "ch", "聚合回写", f"近15分钟 {recent['total']} 条")
     if not mq_on or INGEST_STORAGE_MODE == "dual":
@@ -691,11 +715,11 @@ def build_topology(tenant: str) -> Dict[str, Any]:
         # 直写形态先经过内置解析管线，再落 ES；把计算步骤画成真实节点。
         if "compute" in node_ids:
             edge("ingest", "compute", "解析/归一", f"近15分钟 {recent['total']} 条")
-            edge("compute", "os", "明细直写", f"近15分钟 {recent['total']} 条")
+            edge("compute", "es", "明细直写", f"近15分钟 {recent['total']} 条")
             if ch_on:
                 edge("compute", "ch", "聚合直写", f"近15分钟 {recent['total']} 条")
         else:
-            edge("ingest", "os", "明细直写", f"近15分钟 {recent['total']} 条")
+            edge("ingest", "es", "明细直写", f"近15分钟 {recent['total']} 条")
             if ch_on:
                 edge("ingest", "ch", "聚合直写", f"近15分钟 {recent['total']} 条")
     # Redis 在当前版本只承担 Agent 心跳缓存：agent-service 写入后回读（列表/详情），
@@ -704,9 +728,9 @@ def build_topology(tenant: str) -> Dict[str, Any]:
     edge("redis", "agent", "心跳回读", "Agent 列表/详情的在线判定")
     edge("ingest", "pg", "台账/审计")
     edge("agent", "pg", "采集器台账")
-    edge("os", "search", "索引查询")
-    edge("os", "dashboard", "聚合查询")
-    edge("os", "alarm", "规则判定")
+    edge("es", "search", "索引查询")
+    edge("es", "dashboard", "聚合查询")
+    edge("es", "alarm", "规则判定")
     if ch_on:
         edge("ch", "dashboard", "聚合读取")
     edge("pg", "system", "元数据")
@@ -729,10 +753,10 @@ def build_topology(tenant: str) -> Dict[str, Any]:
                               "label": "归属", "status": a["status"],
                               "metric": "心跳租户"})
         edges.append({"source": f"tenant:{code}", "target": f"index:{code}", "label": "写入索引",
-                      "status": (health_map.get("os") or {}).get("status", "unknown"),
+                      "status": (health_map.get("es") or {}).get("status", "unknown"),
                       "metric": f"近15分钟 {recent['tenants'].get(code, 0)} 条"})
-        edges.append({"source": "os", "target": f"index:{code}", "label": "存储",
-                      "status": (health_map.get("os") or {}).get("status", "unknown"), "metric": ""})
+        edges.append({"source": "es", "target": f"index:{code}", "label": "存储",
+                      "status": (health_map.get("es") or {}).get("status", "unknown"), "metric": ""})
 
     summary = {
         "collectors": len(agents),
@@ -822,7 +846,7 @@ def run_diagnose(tenant: str, hostname: Optional[str], authorization: Optional[s
                          ingest.get("detail", "无探活结果"), {"latencyMs": ingest.get("latencyMs")},
                          "检查 ingest-service 与 /ingest/collector"))
     mq = health_map.get("mq", {})
-    os_health = health_map.get("os", {})
+    es_health = health_map.get("es", {})
     ch_health = health_map.get("ch", {})
     # 写入模式以 INGEST_STORAGE_MODE 为准；直写形态下 MQ/Flink 不参与链路，不能拿它们判故障
     # kafka/dual/mq 三种形态都走 MQ 主干，不能再判成「直写存储」
@@ -832,14 +856,14 @@ def run_diagnose(tenant: str, hostname: Optional[str], authorization: Optional[s
     ch_detail = f"；聚合 {ch_health.get('detail', '无探活结果')}" if CH_ACTIVE else ""
     if mode == "mq":
         consumer = health_map.get("consumer") or health_map.get("flink") or {}
-        detail = f"明细 {os_health.get('detail', '无探活结果')}{ch_detail}"
+        detail = f"明细 {es_health.get('detail', '无探活结果')}{ch_detail}"
         if consumer:
             detail = f"{consumer.get('name')}：{consumer.get('detail')}；" + detail
-        both_ok = (os_health.get("status") == "ok" and ch_ok
+        both_ok = (es_health.get("status") == "ok" and ch_ok
                    and consumer.get("status") in (None, "ok"))
         advice = ("检查 MQ 消费端与 Elasticsearch/CSS 回写链路"
                   + ("、ClickHouse 回写链路" if CH_ACTIVE else ""))
-        if "yellow" in str(os_health.get("detail", "")):
+        if "yellow" in str(es_health.get("detail", "")):
             advice = ("ES 集群 yellow：单节点没有副本分片可分配，读写不受影响；"
                       "将索引副本数设为 0 或扩容节点即可消警，不是写入失败")
         checks.append(_check("write_buffer", "存储回写", "ok" if both_ok else "warn",
@@ -847,8 +871,8 @@ def run_diagnose(tenant: str, hostname: Optional[str], authorization: Optional[s
                                       "mq": mq.get("status"), "consumer": consumer.get("status")},
                              advice))
     else:
-        detail = f"明细 {os_health.get('detail', '无探活结果')}{ch_detail}"
-        both_ok = os_health.get("status") == "ok" and ch_ok
+        detail = f"明细 {es_health.get('detail', '无探活结果')}{ch_detail}"
+        both_ok = es_health.get("status") == "ok" and ch_ok
         checks.append(_check("write_buffer", "直写存储", "ok" if both_ok else "warn",
                              detail, {"storageMode": "direct", "aggEngine": AGG_ENGINE},
                              "检查 Elasticsearch/CSS 写入链路"

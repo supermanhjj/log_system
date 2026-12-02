@@ -14,9 +14,10 @@
     MQ_CONSUMER_BATCH     单次拉取条数，默认 64
     MQ_CONSUMER_GROUP     消费组，默认复用 ROCKETMQ_GROUP / ruilog-ingest
 
-支持两种 MQ：
+支持三种 MQ：
     MQ_TYPE=rocketmq  纯标准库 remoting 长轮询（不额外引入客户端依赖）
     MQ_TYPE=kafka     confluent-kafka Consumer
+    MQ_TYPE=activemq  STOMP 1.2 订阅（ack=client，写成功后再确认）
 """
 import base64
 import json
@@ -27,14 +28,20 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from . import ch_writer
 from . import index_manager
+from . import mq_activemq
+from .es_client import bulk as es_bulk
 from . import mq_rocketmq
 
 MODE = (os.getenv("INGEST_STORAGE_MODE", "direct") or "direct").strip().lower()
 MQ_TYPE = (os.getenv("MQ_TYPE", "kafka") or "kafka").strip().lower()
 NAMESRV = os.getenv("ROCKETMQ_NAMESRV", "")
 KAFKA_BROKER = os.getenv("KAFKA_BROKER", "kafka:9092")
-TOPIC = os.getenv("ROCKETMQ_TOPIC") or mq_rocketmq.normalize_topic(
-    os.getenv("KAFKA_TOPIC_RAW", "ruilog.logs.raw"))
+ACTIVEMQ_QUEUE = os.getenv("ACTIVEMQ_QUEUE") or os.getenv("KAFKA_TOPIC_RAW", "ruilog.logs.raw")
+TOPIC = (
+    ACTIVEMQ_QUEUE if MQ_TYPE == "activemq"
+    else os.getenv("ROCKETMQ_TOPIC") or mq_rocketmq.normalize_topic(
+        os.getenv("KAFKA_TOPIC_RAW", "ruilog.logs.raw"))
+)
 GROUP = os.getenv("MQ_CONSUMER_GROUP") or os.getenv("ROCKETMQ_GROUP", "ruilog-ingest")
 START_FROM = (os.getenv("MQ_CONSUMER_START", "latest") or "latest").strip().lower()
 BATCH = int(os.getenv("MQ_CONSUMER_BATCH", "64"))
@@ -47,7 +54,8 @@ ENABLED = (_ENABLED_ENV not in ("0", "false", "no", "off")) if _ENABLED_ENV else
 STATS: Dict[str, Any] = {
     "enabled": ENABLED, "mqType": MQ_TYPE, "topic": TOPIC, "group": GROUP,
     "consumed": 0, "written": 0, "failed": 0, "lastTs": None,
-    "lastError": None, "queues": 0, "startedAt": None,
+    "lastError": None, "lastErrTs": None, "lastOkTs": None, "queues": 0,
+    "startedAt": None,
 }
 _stats_lock = threading.Lock()
 _os_client = None
@@ -61,7 +69,12 @@ def _doc_id(d: Dict[str, Any]) -> str:
 
 
 def _write_batch(docs: List[Dict[str, Any]]) -> None:
-    """按租户分组批量写；任一组失败抛异常，由调用方决定不提交位点。"""
+    """按租户分组批量写；任一组失败抛异常，由调用方决定不提交位点。
+
+    单批内部对连接级失败做退避重试：ES/CH 冷启动或瞬时抖动不该被记成消费失败
+    （否则自监测的「内置消费端」会长期停在 warn）。位点仍在整批成功后提交，
+    失败重试不会产生重复文档（_id=event_id 幂等）。
+    """
     if not docs:
         return
     from .main import os_client  # 延迟导入，避免模块加载期依赖网络
@@ -73,7 +86,6 @@ def _write_batch(docs: List[Dict[str, Any]]) -> None:
             continue
         by_tenant.setdefault(tenant, []).append(d)
 
-    from opensearchpy import helpers
 
     for tenant, group in by_tenant.items():
         idx = index_manager.ensure_write_target(os_client, tenant)
@@ -81,12 +93,16 @@ def _write_batch(docs: List[Dict[str, Any]]) -> None:
         for d in group:
             did = _doc_id(d)
             actions.append({"_index": idx, "_id": did, "_source": d} if did else {"_index": idx, "_source": d})
-        helpers.bulk(os_client, actions)
+        index_manager.retry_transient(es_bulk, os_client, actions)
         if ch_writer.enabled():
             ch_writer.publish(group, tenant)
+    now = int(time.time() * 1000)
     with _stats_lock:
         STATS["written"] += len(docs)
-        STATS["lastTs"] = int(time.time() * 1000)
+        STATS["lastTs"] = now
+        # 成功即恢复：清掉上一次错误，避免一条历史报错把健康状态永久拖成 warn
+        STATS["lastOkTs"] = now
+        STATS["lastError"] = None
 
 
 # ---------------------------------------------------------------------------
@@ -262,6 +278,7 @@ class _RocketConsumer:
                 with _stats_lock:
                     STATS["failed"] += 1
                     STATS["lastError"] = f"{type(e).__name__}: {e}"[:200]
+                    STATS["lastErrTs"] = int(time.time() * 1000)
                 self._drop()
                 broker = None
                 time.sleep(3)
@@ -331,6 +348,7 @@ def _start_kafka() -> None:
                 with _stats_lock:
                     STATS["failed"] += 1
                     STATS["lastError"] = f"{type(e).__name__}: {e}"[:200]
+                    STATS["lastErrTs"] = int(time.time() * 1000)
                 time.sleep(3)
     threading.Thread(target=loop, daemon=True, name="mq-consume-kafka").start()
 
@@ -349,12 +367,15 @@ def start() -> None:
     try:
         if MQ_TYPE == "rocketmq":
             _RocketConsumer(NAMESRV, TOPIC, GROUP).start()
+        elif MQ_TYPE == "activemq":
+            mq_activemq.ActiveMQConsumer(TOPIC, GROUP, BATCH).start()
         else:
             _start_kafka()
         print(f"[mq-consumer] started type={MQ_TYPE} topic={TOPIC} group={GROUP}", flush=True)
     except Exception as e:  # noqa: BLE001  消费端起不来不阻塞接入网关
         with _stats_lock:
             STATS["lastError"] = f"{type(e).__name__}: {e}"[:200]
+            STATS["lastErrTs"] = int(time.time() * 1000)
         print(f"[mq-consumer] start failed: {e}", flush=True)
 
 

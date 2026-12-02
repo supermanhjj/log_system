@@ -139,7 +139,7 @@ def replay(req: ReplayIn, _: Dict[str, Any] = Depends(_admin)) -> Dict[str, Any]
         raise HTTPException(status_code=400, detail="单次重放上限 10000 条，更多请分批")
 
     from .main import index_for, os_client
-    from opensearchpy import helpers
+    from .es_client import bulk as es_bulk
 
     body = {
         "size": req.limit,
@@ -150,7 +150,7 @@ def replay(req: ReplayIn, _: Dict[str, Any] = Depends(_admin)) -> Dict[str, Any]
     try:
         resp = os_client.search(index=index_for(req.tenant), body=body)
     except Exception as e:  # noqa: BLE001
-        raise HTTPException(status_code=502, detail=f"OpenSearch 查询失败：{e}")
+        raise HTTPException(status_code=502, detail=f"Elasticsearch 查询失败：{e}")
 
     hits = (resp.get("hits") or {}).get("hits") or []
     rules, pmap = pipeline._load()
@@ -181,7 +181,7 @@ def replay(req: ReplayIn, _: Dict[str, Any] = Depends(_admin)) -> Dict[str, Any]
     updated = 0
     if actions:
         try:
-            helpers.bulk(os_client, actions, raise_on_error=False)
+            es_bulk(os_client, actions, raise_on_error=False)
             updated = len(actions)
         except Exception as e:  # noqa: BLE001
             raise HTTPException(status_code=502, detail=f"写回失败：{e}")

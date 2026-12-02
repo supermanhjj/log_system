@@ -71,24 +71,7 @@ def test_closed_event_reopens_only_on_new_hit():
     assert main._closed_event_has_new_hit({"status": "维护中", "updated_at": closed_at}, {"lastSeenTs": 1}) is False
 
 
-# ---------------- OpenSearch 连接参数 ----------------
-def test_opensearch_kwargs_follow_env(monkeypatch):
-    monkeypatch.setattr(main, "OPENSEARCH_SCHEME", "http")
-    monkeypatch.setattr(main, "OPENSEARCH_USER", "")
-    monkeypatch.setattr(main, "OPENSEARCH_PASSWORD", "")
-    monkeypatch.setattr(main, "OPENSEARCH_VERIFY_CERTS", False)
-    kw = main._opensearch_kwargs()
-    # 默认保持无认证、不校验证书，与自建测试环境一致
-    assert kw["use_ssl"] is False and kw["verify_certs"] is False
-    assert "http_auth" not in kw
-
-    monkeypatch.setattr(main, "OPENSEARCH_SCHEME", "https")
-    monkeypatch.setattr(main, "OPENSEARCH_USER", "admin")
-    monkeypatch.setattr(main, "OPENSEARCH_PASSWORD", "secret")
-    monkeypatch.setattr(main, "OPENSEARCH_VERIFY_CERTS", True)
-    kw = main._opensearch_kwargs()
-    assert kw["use_ssl"] is True and kw["verify_certs"] is True
-    assert kw["http_auth"] == ("admin", "secret")
+# 检索连接参数统一由 es_gateway 覆盖（见 services/tests/test_es_gateway.py）
 
 
 # ---------------- 样例原文回退 ----------------

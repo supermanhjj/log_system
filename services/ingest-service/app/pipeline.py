@@ -8,7 +8,7 @@
         都取不到值——默认必须是 active，否则新装环境就是"有日志但页面全空"。
     shadow
         老链路 normalize_record 结果照常入库，管线结果只写 attrs.__shadow，
-        两边可在 OpenSearch 里逐条比对。改规则前想先验证就用它。
+        两边可在 Elasticsearch 里逐条比对。改规则前想先验证就用它。
     off
         完全停用解析。
 

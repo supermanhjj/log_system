@@ -1,4 +1,4 @@
-"""search-service —— 检索网关：OpenSearch 检索封装（PPL + DSL）。
+"""search-service —— 检索网关：Elasticsearch 检索封装（PPL + DSL）。
 
 对应原型 LOG-0201 / DSH-0302。
 - POST /query      : 文档列表检索（DSL，支持时间范围 / 级别 / 来源 / 关键字 / 分页 / 排序；返回 _id 供详情抽屉）
@@ -8,7 +8,7 @@
 - GET  /saved-views: 保存的视图列表（PG，本切片为 stub）
 - POST /saved-views: 保存视图（PG，本切片为 stub）
 
-开发期 OpenSearch 安全插件已关闭，连接无需账号密码。租户隔离：tenant 映射到固定索引
+开发期 Elasticsearch 安全插件已关闭，连接无需账号密码。租户隔离：tenant 映射到固定索引
 logs-<tenant>；tenant=all 走 logs-* 并按需附加 tenant_id 过滤（由鉴权中间件统一注入，本切片前端透传）。
 """
 import json
@@ -23,41 +23,20 @@ import psycopg2.extras
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-from opensearchpy import OpenSearch
 
+from .es_client import EsClient, resolve_url
 from .authz import _conn, current_identity, resolve_tenant, tenant_directory
 from . import dbcompat  # 双方言访问层
 
-OPENSEARCH_HOST = os.getenv("OPENSEARCH_HOST", "opensearch")
-OPENSEARCH_PORT = int(os.getenv("OPENSEARCH_PORT", "9200"))
-# 认证默认关闭；云上开安全插件时由环境变量打开，不设账号则保持原来的无认证行为。
-OPENSEARCH_SCHEME = os.getenv("OPENSEARCH_SCHEME", "http")
-OPENSEARCH_USER = os.getenv("OPENSEARCH_USER", "")
-OPENSEARCH_PASSWORD = os.getenv("OPENSEARCH_PASSWORD", "")
-OPENSEARCH_VERIFY_CERTS = os.getenv("OPENSEARCH_VERIFY_CERTS", "false").lower() == "true"
+# 检索入口统一由 es_gateway 解析：SEARCH_URL 优先，OPENSEARCH_* 仅作旧配置回退。
+# 现网只对接 Elasticsearch 7 / 8（自建 ES8 为 HTTP + 账号密码），不再保留 Elasticsearch 分支。
+SEARCH_URL = os.getenv("SEARCH_URL", "").strip() or resolve_url()
+SEARCH_USER = os.getenv("SEARCH_USER") or os.getenv("OPENSEARCH_USER", "")
+SEARCH_PASSWORD = os.getenv("SEARCH_PASSWORD") or os.getenv("OPENSEARCH_PASSWORD", "")
+SEARCH_VERIFY_CERTS = os.getenv("SEARCH_INSECURE", "").lower() not in ("1", "true", "yes", "on")
 
-# 检索引擎类型：opensearch（原生 PPL 插件）| elasticsearch（应用层 PPL→DSL 转译）。
-# 阿里云 ES 7/8 没有 PPL 插件，必须走 elasticsearch 分支；华为云 CSS 用 OpenSearch 引擎可走 opensearch。
-SEARCH_ENGINE = os.getenv("SEARCH_ENGINE", "opensearch").strip().lower()
-if SEARCH_ENGINE not in ("opensearch", "elasticsearch"):
-    raise RuntimeError(f"SEARCH_ENGINE 只能是 opensearch 或 elasticsearch，当前为 {SEARCH_ENGINE!r}")
-SEARCH_URL = os.getenv("SEARCH_URL", "").strip() or \
-    f"{OPENSEARCH_SCHEME}://{OPENSEARCH_HOST}:{OPENSEARCH_PORT}"
-
-
-def _opensearch_kwargs():
-    kw = {
-        "hosts": [{"host": OPENSEARCH_HOST, "port": OPENSEARCH_PORT}],
-        "use_ssl": OPENSEARCH_SCHEME == "https",
-        "verify_certs": OPENSEARCH_VERIFY_CERTS,
-    }
-    if OPENSEARCH_USER and OPENSEARCH_PASSWORD:
-        kw["http_auth"] = (OPENSEARCH_USER, OPENSEARCH_PASSWORD)
-    return kw
-
-
-# 开发期安全插件关闭，无 auth；连接惰性建立，模块导入不触发网络。
-client = OpenSearch(**_opensearch_kwargs())
+# 连接惰性建立，模块导入不触发网络。
+client = EsClient.from_env()
 
 app = FastAPI(title="search-service", version="0.3.0")
 app.add_middleware(
@@ -117,7 +96,7 @@ def index_for(tenant: Optional[str]) -> str:
 
 
 # 时区：统一以东八区(Asia/Shanghai)展示时间，与本地时间对齐。
-# 背景：OpenSearch date 字段写入时归一为 UTC 存储；此处仅作用于对外展示层，
+# 背景：Elasticsearch date 字段写入时归一为 UTC 存储；此处仅作用于对外展示层，
 # 不影响存储。容器内已统一 TZ=Asia/Shanghai，但聚合/格式化需显式按东八区处理。
 CST = timezone(timedelta(hours=8))  # Asia/Shanghai，无夏令时
 
@@ -125,7 +104,7 @@ CST = timezone(timedelta(hours=8))  # Asia/Shanghai，无夏令时
 # ----------------------------------------------------------------------------
 # 检索耗时指标（运行总览「检索耗时分布」的数据源）
 #
-# 云上 ES/CSS 没有 OpenSearch 的 query-insights 插件（top_queries-* 索引不存在），
+# 云上 ES/CSS 没有 Elasticsearch 的 query-insights 插件（top_queries-* 索引不存在），
 # 因此由检索网关自己在每次检索结束后落一条耗时样本，供 dashboard 聚合 P95。
 # 写入走后台任务，不占用检索响应时间；索引按天滚动，字段固定，不随日志字段变化。
 # ----------------------------------------------------------------------------
@@ -152,10 +131,10 @@ _METRICS_MAPPING = {
 
 
 def _search_headers() -> Dict[str, str]:
-    if not (OPENSEARCH_USER and OPENSEARCH_PASSWORD):
+    if not (SEARCH_USER and SEARCH_PASSWORD):
         return {}
     import base64
-    token = base64.b64encode(f"{OPENSEARCH_USER}:{OPENSEARCH_PASSWORD}".encode()).decode()
+    token = base64.b64encode(f"{SEARCH_USER}:{SEARCH_PASSWORD}".encode()).decode()
     return {"Authorization": f"Basic {token}"}
 
 
@@ -163,7 +142,7 @@ def _ensure_metrics_index(idx: str) -> None:
     if idx in _metrics_ready:
         return
     r = httpx.put(f"{SEARCH_URL}/{idx}", json=_METRICS_MAPPING, headers=_search_headers(),
-                  timeout=5, verify=OPENSEARCH_VERIFY_CERTS)
+                  timeout=5, verify=SEARCH_VERIFY_CERTS)
     # 400 = 已存在；其他错误交给写入阶段暴露，但不再重复建索引
     if r.status_code >= 400 and "already_exists" not in r.text:
         print(f"[search-service] metrics index create failed: {r.status_code} {r.text[:200]}", flush=True)
@@ -184,11 +163,11 @@ def record_search_metric(tenant: str, indices: str, kind: str, latency_ms: float
                 "latency_ms": round(float(latency_ms), 1),
                 "tenant": tenant,
                 "indices": indices,
-                "engine": SEARCH_ENGINE,
+                "engine": "elasticsearch",
                 "kind": kind,
                 "ok": bool(ok),
             },
-            headers=_search_headers(), timeout=5, verify=OPENSEARCH_VERIFY_CERTS,
+            headers=_search_headers(), timeout=5, verify=SEARCH_VERIFY_CERTS,
         )
     except Exception as e:  # noqa: BLE001
         print(f"[search-service] metrics write skipped: {e}", flush=True)
@@ -325,7 +304,7 @@ def _terms_clause(field: str, value) -> Optional[Dict[str, Any]]:
     """统一处理单值 / 逗号串 / 数组三种入参形态。
 
     前端筛选控件可能传 "system"，也可能传多选数组 ["system","middleware"]，
-    直接 term 会让数组变成非法 DSL（OpenSearch 400），所以在这里收口。
+    直接 term 会让数组变成非法 DSL（Elasticsearch 400），所以在这里收口。
     """
     if value is None or value == "":
         return None
@@ -635,28 +614,11 @@ def pql(req: PqlReq, background: BackgroundTasks,
     t0 = time.perf_counter()
     idx = index_for(tenant)
     try:
-        if SEARCH_ENGINE == "elasticsearch":
-            out = _pql_via_es(stmt, idx, tenant, directory)
-            background.add_task(record_search_metric, tenant, idx, "pql",
-                                (time.perf_counter() - t0) * 1000, True)
-            return out
-        # opensearch-py 2.x 未暴露公开 perform_request；PPL 走 /_plugins/_ppl 直连。
-        resp = httpx.post(
-            f"{SEARCH_URL}/_plugins/_ppl",
-            json={"query": stmt},
-            timeout=30,
-        )
-        resp.raise_for_status()
-        data = resp.json()
+        # ES 7/8 都没有 PPL 插件，统一走 PPL→DSL 转译。
+        out = _pql_via_es(stmt, idx, tenant, directory)
         background.add_task(record_search_metric, tenant, idx, "pql",
                             (time.perf_counter() - t0) * 1000, True)
-        return localize_tenant_columns({
-            "schema": data.get("schema"),
-            "datarows": data.get("datarows"),
-            "total": data.get("total"),
-            "tenant": tenant,
-            "index": index_for(tenant),
-        }, directory)
+        return out
     except HTTPException:
         # 400（语法/能力不支持）必须原样返回，模型和前端要靠状态码区分「语句写错」与「引擎故障」
         background.add_task(record_search_metric, tenant, idx, "pql",
@@ -670,7 +632,7 @@ def pql(req: PqlReq, background: BackgroundTasks,
 
 def _pql_via_es(stmt: str, index: str, tenant: Optional[str],
                 directory: List[Dict[str, str]]) -> Dict[str, Any]:
-    """ES 引擎：PPL → DSL，走 _search。返回形态与 OpenSearch PPL 一致。"""
+    """ES 引擎：PPL → DSL，走 _search。返回形态与 Elasticsearch PPL 一致。"""
     from .ppl_es import PPLSyntaxError, PPLUnsupported, build_es_query, to_ppl_shape
 
     try:
@@ -683,16 +645,11 @@ def _pql_via_es(stmt: str, index: str, tenant: Optional[str],
     except PPLSyntaxError as e:
         raise HTTPException(status_code=400, detail=f"ppl 语法错误：{e}") from e
 
-    headers = {}
-    if OPENSEARCH_USER and OPENSEARCH_PASSWORD:
-        import base64
-        token = base64.b64encode(
-            f"{OPENSEARCH_USER}:{OPENSEARCH_PASSWORD}".encode()).decode()
-        headers["Authorization"] = f"Basic {token}"
+    headers = _search_headers()
 
     post_body = {k: v for k, v in body.items() if k != "meta"}
     resp = httpx.post(f"{SEARCH_URL}/{index}/_search", json=post_body,
-                      headers=headers, timeout=30, verify=OPENSEARCH_VERIFY_CERTS)
+                      headers=headers, timeout=30, verify=SEARCH_VERIFY_CERTS)
     if resp.status_code >= 400:
         raise HTTPException(status_code=502,
                             detail=f"es search error: {resp.status_code} {resp.text[:300]}")

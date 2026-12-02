@@ -134,7 +134,7 @@ ES_COMMANDS = {"source", "where", "fields", "stats", "sort", "head"}
 
 
 def search_engine() -> str:
-    raw = os.getenv("SEARCH_ENGINE", "opensearch").strip().lower()
+    raw = os.getenv("SEARCH_ENGINE", "elasticsearch").strip().lower()
     return "elasticsearch" if raw == "elasticsearch" else "opensearch"
 
 
@@ -144,7 +144,7 @@ def allowed_commands(rules: List[Dict[str, Any]]) -> set:
     if not cmds:
         cmds = {"source", "where", "fields", "stats", "sort", "head"}
     if search_engine() == "elasticsearch":
-        # 规则库可能登记了 eval/case 等 OpenSearch 专有命令，ES 下必须收口，
+        # 规则库可能登记了 eval/case 等 Elasticsearch 专有命令，ES 下必须收口，
         # 否则模型生成的语句会在执行阶段才 400，用户看到的是"检索失败"而不是"语法不支持"。
         cmds = cmds & ES_COMMANDS or set(ES_COMMANDS)
     return cmds
@@ -343,7 +343,7 @@ def build_prompt(question: str, rules: List[Dict[str, Any]],
         "不要使用 Markdown 代码块。",
         f"输出格式：{schema}",
         "【硬约束】",
-        "- 查询语言为 OpenSearch PPL，管道用 | 分隔。**不要输出 source= 开头的索引段**，"
+        "- 查询语言为 Elasticsearch PPL，管道用 | 分隔。**不要输出 source= 开头的索引段**，"
         "语句直接从 where / stats / fields / sort 等命令开始；索引由检索网关按当前租户自动补齐，"
         "禁止在语句中写死任何租户名、租户编码或索引名。",
         tenant_rules,

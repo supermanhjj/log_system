@@ -108,6 +108,8 @@ const cfgForm = reactive({ retainDays: 30, aggregateRetainDays: 90, rollThreshol
 const cfgOriginal = ref({ retainDays: 30, aggregateRetainDays: 90 })
 const cfgRetentionOptions = ref([])
 const cfgStrategies = ref([])
+// ClickHouse 是可选聚合引擎：未部署时聚合保留期只能展示为「不适用」，不能让人以为改了会生效。
+const chStatus = ref({ enabled: true, engine: 'clickhouse', reason: '' })
 
 async function loadConfig() {
   cfgLoading.value = true
@@ -126,6 +128,7 @@ async function loadConfig() {
     cfgUpdatedAt.value = res.updatedAt || ''
     cfgStrategies.value = res.strategies || []
     cfgRetentionOptions.value = res.retentionOptions || [1, 2, 3, 4, 5, 7, 14, 30, 60, 90, 180]
+    chStatus.value = res.clickhouse || { enabled: true, engine: 'clickhouse', reason: '' }
   } catch (e) {
     cfgError.value = errText(e, '存储配置加载失败')
   } finally {
@@ -137,7 +140,7 @@ async function saveConfig() {
   // 缩短保留期 = 永久删数据。先把真实影响量查出来给人看，再要求二次确认。
   const old = cfgOriginal.value
   const shrinkDetail = cfgForm.retainDays < old.retainDays
-  const shrinkAgg = cfgForm.aggregateRetainDays < old.aggregateRetainDays
+  const shrinkAgg = chStatus.value.enabled && cfgForm.aggregateRetainDays < old.aggregateRetainDays
   if (shrinkDetail || shrinkAgg) {
     try {
       const target = Math.min(
@@ -151,10 +154,14 @@ async function saveConfig() {
       const size = (v) => (v == null ? '不可得' : (v / 1024 ** 3).toFixed(1) + ' GB')
       const msg = [
         `明细保留：${old.retainDays} 天 → ${cfgForm.retainDays} 天`,
-        `聚合保留：${old.aggregateRetainDays} 天 → ${cfgForm.aggregateRetainDays} 天`,
+        chStatus.value.enabled
+          ? `聚合保留：${old.aggregateRetainDays} 天 → ${cfgForm.aggregateRetainDays} 天`
+          : '聚合保留：未部署 ClickHouse，本次不涉及聚合数据',
         '',
-        `OpenSearch 将删除 ${os.indexCount ?? 0} 个日期索引、约 ${num(os.docs)} 条 / ${size(os.bytes)} 日志。`,
-        `ClickHouse 将标记删除约 ${num(ch.docs)} 条聚合记录${ch.error ? '（统计不可得：' + ch.error + '）' : ''}。`,
+        `Elasticsearch 将删除 ${os.indexCount ?? 0} 个日期索引、约 ${num(os.docs)} 条 / ${size(os.bytes)} 日志。`,
+        chStatus.value.enabled
+          ? `ClickHouse 将标记删除约 ${num(ch.docs)} 条聚合记录${ch.error ? '（统计不可得：' + ch.error + '）' : ''}。`
+          : '',
         '',
         impact.warning || '',
         '此操作不可恢复。确认继续？',
@@ -174,13 +181,20 @@ async function saveConfig() {
 
   cfgSaving.value = true
   try {
-    const res = await putStorageConfig({ ...cfgForm })
-    ElMessage.success(res.message || '存储配置已保存')
+    // ClickHouse 未部署时不要把这个字段发给后端：它不会生效，也不该落库。
+    const payload = { ...cfgForm }
+    if (!chStatus.value.enabled) delete payload.aggregateRetainDays
+    const res = await putStorageConfig(payload)
+    const chSkipped = res.applied?.clickhouse?.skipped
+    if (chSkipped) ElMessage.warning(res.message || '聚合保留未生效')
+    else ElMessage.success(res.message || '存储配置已保存')
     if (res.config) {
       cfgUpdatedAt.value = res.config.updatedAt || ''
       cfgOriginal.value = {
         retainDays: res.config.retainDays,
-        aggregateRetainDays: res.config.aggregateRetainDays ?? res.config.retainDays,
+        aggregateRetainDays: chStatus.value.enabled
+          ? (res.config.aggregateRetainDays ?? res.config.retainDays)
+          : cfgOriginal.value.aggregateRetainDays,
       }
     }
     loadCapacity()
@@ -522,16 +536,19 @@ watch(rangeLabel, () => loadCapacity())
               <el-select v-model="cfgForm.retainDays" :disabled="!canUpdate" style="width:180px">
                 <el-option v-for="d in cfgRetentionOptions" :key="d" :label="`${d} 天`" :value="d" />
               </el-select>
-              <span class="param-note">OpenSearch 明细；缩短会永久删除历史索引，保存前需二次确认</span>
+              <span class="param-note">Elasticsearch 明细；缩短会永久删除历史索引，保存前需二次确认</span>
             </div>
           </div>
           <div class="param-row">
             <label class="param-label">聚合保留期</label>
             <div class="param-control">
-              <el-select v-model="cfgForm.aggregateRetainDays" :disabled="!canUpdate" style="width:180px">
+              <el-select v-model="cfgForm.aggregateRetainDays" :disabled="!canUpdate || !chStatus.enabled" style="width:180px">
                 <el-option v-for="d in cfgRetentionOptions" :key="d" :label="`${d} 天`" :value="d" />
               </el-select>
-              <span class="param-note">ClickHouse 聚合数据（列存压缩 8~10 倍，可比明细留更久）</span>
+              <span v-if="chStatus.enabled" class="param-note">ClickHouse 聚合数据（列存压缩 8~10 倍，可比明细留更久）</span>
+              <span v-else class="param-note param-note--off">
+                {{ chStatus.reason }}；该配置不适用，明细保留仍由 Elasticsearch ILM 管理
+              </span>
             </div>
           </div>
           <div class="param-row">
@@ -725,6 +742,7 @@ watch(rangeLabel, () => loadCapacity())
 .param-label { width: 96px; flex-shrink: 0; text-align: right; font-size: 13px; color: var(--color-text-2); }
 .param-control { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .param-note { font-size: 12px; color: var(--color-text-3); }
+.param-note--off { color: #b26a00; }  /* 不适用要显眼一点，别让人以为是可选项 */
 
 .note { margin: 0; padding: 10px 0 0; font-size: 12px; color: var(--color-text-3); }
 .empty-box { padding: 22px 0; color: var(--color-text-3); font-size: 13px; text-align: center; }

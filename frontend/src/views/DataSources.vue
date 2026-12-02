@@ -90,7 +90,39 @@ const ROLE_HINTS = {
 }
 const regionOptions = computed(() => [...new Set(tableData.value.map((x) => x.region).filter((r) => r && r !== '—'))])
 const typeOptions = computed(() => ['自动发现', ...INGEST_TYPES])
-const caps = computed(() => meta.value.capabilities || {})
+const CAP_LABELS = {
+  opensearch: 'Elasticsearch',
+  postgres: 'PostgreSQL',
+  agentService: '管控服务',
+}
+
+// 组件连通由后端按当前部署形态返回：消息队列不再固定叫 Kafka，
+// 而是带 type/label/endpoint，ActiveMQ / RocketMQ / Kafka 共用同一套渲染。
+const capItems = computed(() => {
+  const raw = meta.value.capabilities || {}
+  const items = []
+
+  for (const key of ['opensearch', 'postgres']) {
+    if (key in raw) items.push({ key, label: CAP_LABELS[key], ok: !!raw[key], endpoint: '' })
+  }
+
+  if (raw.mq && typeof raw.mq === 'object') {
+    items.push({
+      key: 'mq',
+      label: raw.mq.label || raw.mq.type || '消息队列',
+      ok: !!raw.mq.ok,
+      endpoint: raw.mq.endpoint || '',
+    })
+  } else if ('kafka' in raw) {
+    // 兼容旧后端返回：旧字段固定代表 Kafka
+    items.push({ key: 'kafka', label: 'Kafka', ok: !!raw.kafka, endpoint: '' })
+  }
+
+  if ('agentService' in raw) {
+    items.push({ key: 'agentService', label: CAP_LABELS.agentService, ok: !!raw.agentService, endpoint: '' })
+  }
+  return items
+})
 
 function fmt(n) {
   return (n ?? 0).toLocaleString('zh-CN')
@@ -265,7 +297,7 @@ async function onTest() {
 }
 function onDelete(row) {
   ElMessageBox.confirm(
-    `确认移除「${row.name}」的登记配置？已写入 OpenSearch 的日志不会被删除，该来源仍会以「自动发现」形态出现在列表中。`,
+    `确认移除「${row.name}」的登记配置？已写入 Elasticsearch 的日志不会被删除，该来源仍会以「自动发现」形态出现在列表中。`,
     '移除登记配置', { type: 'warning', confirmButtonText: '移除', cancelButtonText: '取消' },
   ).then(async () => {
     try {
@@ -353,8 +385,9 @@ onUnmounted(() => clearInterval(timer))
       </div>
       <div class="cap-line">
         <span>组件连通：</span>
-        <el-tag v-for="(v, k) in caps" :key="k" :type="v ? 'success' : 'danger'" size="small" effect="plain">
-          {{ { opensearch: 'OpenSearch', postgres: 'PostgreSQL', kafka: 'Kafka', agentService: '管控服务' }[k] || k }} {{ v ? '可达' : '不可达' }}
+        <el-tag v-for="c in capItems" :key="c.key" :type="c.ok ? 'success' : 'danger'" size="small" effect="plain"
+          :title="c.endpoint ? `${c.label}：${c.endpoint}` : c.label">
+          {{ c.label }} {{ c.ok ? '可达' : '不可达' }}
         </el-tag>
         <span class="info-note">更新于 {{ updatedAt || '—' }} · 每 30 秒自动刷新</span>
       </div>
@@ -590,7 +623,7 @@ onUnmounted(() => clearInterval(timer))
         <el-divider content-position="left">基础信息</el-divider>
         <el-form-item label="来源标识" prop="sourceKey">
           <el-input v-model="form.sourceKey" :disabled="formMode === 'edit'" placeholder="与真实日志的来源字段值一致，如 order-service" />
-          <div class="form-hint">该值用于匹配 OpenSearch 日志；保存后可在「自动发现」中核对是否已有数据</div>
+          <div class="form-hint">该值用于匹配 Elasticsearch 日志；保存后可在「自动发现」中核对是否已有数据</div>
         </el-form-item>
         <el-form-item label="显示名称"><el-input v-model="form.displayName" placeholder="留空则显示来源标识" /></el-form-item>
         <el-form-item label="接入类型" prop="ingestType">

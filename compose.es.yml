@@ -1,0 +1,55 @@
+# 本地联调用的两代 Elasticsearch：按需启动，互不干扰
+#
+#   docker compose -f compose.es.yml --profile es7 up -d      # 7.10.2，9200，无认证
+#   docker compose -f compose.es.yml --profile es8 up -d      # 8.5.3，9201，HTTP + 账号密码
+#   docker compose -f compose.es.yml --profile es8 down
+#
+# 现场自建 ES8 是「HTTP + 账号密码」，所以这里同样关掉 HTTP TLS，
+# 用来复现真实现场的连接方式；需要验证 HTTPS 时另配证书挂载即可。
+#
+# 平台切换引擎只需要改 SEARCH_URL（以及 SEARCH_USER/SEARCH_PASSWORD），
+# 代码与镜像不变：ES 7 与 ES 8 走同一套 REST 调用。
+services:
+  es7:
+    profiles: ["es7"]
+    image: docker.elastic.co/elasticsearch/elasticsearch:7.10.2
+    container_name: ruilog-es7
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "false"
+      ES_JAVA_OPTS: "-Xms512m -Xmx512m"
+      TZ: Asia/Shanghai
+    ulimits:
+      memlock: -1
+      nofile: 65536
+    ports:
+      - "9200:9200"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:9200/_cluster/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  es8:
+    profiles: ["es8"]
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.5.3
+    container_name: ruilog-es8
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "true"
+      # 现场自建 ES8 没有 HTTPS，只有账号密码；与 7.x 的差异仅此一处
+      xpack.security.http.ssl.enabled: "false"
+      xpack.security.transport.ssl.enabled: "false"
+      ELASTIC_PASSWORD: "${ES8_PASSWORD:-RuiLog@2026}"
+      ES_JAVA_OPTS: "-Xms512m -Xmx512m"
+      TZ: Asia/Shanghai
+    ulimits:
+      memlock: -1
+      nofile: 65536
+    ports:
+      - "9201:9200"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS -u elastic:$${ELASTIC_PASSWORD} http://localhost:9200/_cluster/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12

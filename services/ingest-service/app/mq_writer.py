@@ -1,24 +1,29 @@
-"""ingest-service —— MQ 双协议写入层（阶段3：云托管中间件）。
+"""ingest-service —— MQ 多协议写入层（阶段3：云托管中间件）。
 
 为什么要多这一层：
-    现场/云平台给的消息中间件不统一——阿里云是 RocketMQ，华为云是 Kafka(DMS)。
-    业务代码不应该感知具体 MQ 产品，所以把「写消息」抽成 mq_writer，用 MQ_TYPE 切换：
+    现场/云平台给的消息中间件不统一——阿里云是 RocketMQ，华为云是 Kafka(DMS)
+    或 ActiveMQ。业务代码不应该感知具体 MQ 产品，所以把「写消息」抽成 mq_writer，
+    用 MQ_TYPE 切换：
         MQ_TYPE=kafka       → confluent-kafka（原有主干，幂等 producer）
         MQ_TYPE=rocketmq    → mq_rocketmq（纯标准库 remoting 生产端）
+        MQ_TYPE=activemq    → mq_activemq（STOMP 1.2，持久化 Queue）
 
 对上游暴露的接口与 kafka_writer 完全一致（mode/use_kafka/use_opensearch/publish/health），
 所以 main.py 只需改一行 import。
 
 环境变量：
-    MQ_TYPE             kafka | rocketmq，默认 kafka
+    MQ_TYPE             kafka | rocketmq | activemq，默认 kafka
     KAFKA_BROKER        仅 kafka 用
     ROCKETMQ_NAMESRV    仅 rocketmq 用，如 rmqnamesrv:9876
     ROCKETMQ_TOPIC      可选，缺省用 KAFKA_TOPIC_RAW 归一化后的名字
                         （RocketMQ 不允许 '.'，会自动替换为 '-'）
+    ACTIVEMQ_HOST/PORT  仅 activemq 用，默认 activemq:61613（STOMP）
+    ACTIVEMQ_QUEUE      不填时用 KAFKA_TOPIC_RAW 原名
 """
 import os
 from typing import Any, Dict, List
 
+from . import mq_activemq
 from . import mq_rocketmq
 
 MQ_TYPE = os.getenv("MQ_TYPE", "kafka").strip().lower()
@@ -28,6 +33,7 @@ ROCKETMQ_TOPIC = os.getenv(
     "ROCKETMQ_TOPIC",
     mq_rocketmq.normalize_topic(os.getenv("KAFKA_TOPIC_RAW", "ruilog.logs.raw")),
 )
+ACTIVEMQ_QUEUE = os.getenv("ACTIVEMQ_QUEUE") or os.getenv("KAFKA_TOPIC_RAW", "ruilog.logs.raw")
 
 
 def _kw():
@@ -51,7 +57,9 @@ def use_opensearch() -> bool:
 
 
 def backend() -> str:
-    return "rocketmq" if MQ_TYPE == "rocketmq" else "kafka"
+    if MQ_TYPE in ("rocketmq", "activemq"):
+        return MQ_TYPE
+    return "kafka"
 
 
 def publish(docs: List[Dict[str, Any]], tenant: str) -> int:
@@ -66,6 +74,13 @@ def publish(docs: List[Dict[str, Any]], tenant: str) -> int:
         return mq_rocketmq.send_batch(
             ROCKETMQ_NAMESRV, ROCKETMQ_TOPIC, enriched, tenant, group=ROCKETMQ_GROUP
         )
+    if backend() == "activemq":
+        enriched = []
+        for seq, d in enumerate(docs):
+            payload = dict(d)
+            payload.setdefault("event_id", _kw()._event_id(d, seq))
+            enriched.append(payload)
+        return mq_activemq.send_batch(ACTIVEMQ_QUEUE, enriched, tenant)
     return _kw().publish(docs, tenant)
 
 
@@ -86,4 +101,16 @@ def health() -> Dict[str, Any]:
             }
         except Exception as e:  # noqa: BLE001
             return {"backend": "rocketmq", "namesrv": ROCKETMQ_NAMESRV, "topic": ROCKETMQ_TOPIC, "ok": False, "error": str(e)}
+    if backend() == "activemq":
+        res = mq_activemq.ping()
+        return {
+            "backend": "activemq",
+            "host": res["host"],
+            "port": res["port"],
+            "queue": ACTIVEMQ_QUEUE,
+            "destinationType": mq_activemq.DEST_TYPE,
+            "ok": res["ok"],
+            "latencyMs": res["latencyMs"],
+            **({"error": res["error"]} if res.get("error") else {}),
+        }
     return {"backend": "kafka", **_kw().health()}

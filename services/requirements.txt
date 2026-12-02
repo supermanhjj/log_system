@@ -10,7 +10,6 @@ PyMySQL==1.1.1
 redis==5.1.0
 kafka-python==2.0.2
 confluent-kafka==2.3.0
-opensearch-py==2.6.0
 clickhouse-driver==0.2.7
 
 # 鉴权 / 安全
@@ -22,3 +21,6 @@ python-multipart==0.0.12
 httpx==0.27.0
 
 PyYAML==6.0.2
+
+# ActiveMQ（华为云可选）：STOMP 1.2 客户端
+stomp.py==8.2.0

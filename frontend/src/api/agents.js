@@ -1,7 +1,7 @@
 // agent-service（nginx 路由 /api/agents/ → agent-service:8000/）
 //
 // Agent 主机来自真实心跳自动注册，状态由 Redis 心跳 + 超时判定，采集速率由
-// OpenSearch 真实日志反推；重启/升级为真实指令队列，不含任何模拟进度。
+// Elasticsearch 真实日志反推；重启/升级为真实指令队列，不含任何模拟进度。
 import axios from 'axios'
 import { attachAuth, currentTenant } from './http'
 

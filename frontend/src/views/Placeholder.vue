@@ -12,7 +12,7 @@ const route = useRoute()
             {{ route.meta.title || '模块' }} · 建设中
           </div>
           <div style="font-size: 13px; color: var(--color-text-3)">
-            当前切片：日志检索已打通 UI → web(nginx) → search-service → OpenSearch(PPL/DSL)
+            当前切片：日志检索已打通 UI → web(nginx) → search-service → Elasticsearch(PPL→DSL)
           </div>
         </div>
       </template>

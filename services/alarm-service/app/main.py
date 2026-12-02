@@ -2,10 +2,10 @@
 
 对应原型 ALM-0401 / ALM-0402。设计原则与 dashboard-service / search-service 一致：
 - 事件主表 / 规则主表 / 状态流转落 PostgreSQL（alarm-service 是平台中唯一约定使用 PG 的服务）；
-- 告警事件的「实时判定」完全由本服务对 OpenSearch 日志索引（logs-*）按规则实时聚合得出，
+- 告警事件的「实时判定」完全由本服务对 Elasticsearch 日志索引（logs-*）按规则实时聚合得出，
   不依赖任何前端硬编码或样例数据；
 - 规则关闭 / 维护中等人工状态通过 Postgres 状态覆盖表（alarm_event_states）持久化，
-  与 OpenSearch 中的真实日志解耦，二者在列表接口合并返回。
+  与 Elasticsearch 中的真实日志解耦，二者在列表接口合并返回。
 
 真实日志字段（见 tools/log-generator 与 Fluent Bit 解析）：
   @timestamp / level(ERROR|WARN|INFO) / source(业务服务) / host(主机) /
@@ -24,39 +24,22 @@ import psycopg2
 import psycopg2.extras
 from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from opensearchpy import OpenSearch
 from pydantic import BaseModel, Field, field_validator
 
+from .es_client import EsClient
 from .authz import current_identity, is_admin, resolve_tenant
 
 # ---------------------------------------------------------------------------
 # 连接（惰性，模块导入不触网；首次请求才建连）
 # ---------------------------------------------------------------------------
-OPENSEARCH_HOST = os.getenv("OPENSEARCH_HOST", "opensearch")
-OPENSEARCH_PORT = int(os.getenv("OPENSEARCH_PORT", "9200"))
-# 认证默认关闭；云上开安全插件时由环境变量打开，不设账号则保持原来的无认证行为。
-OPENSEARCH_SCHEME = os.getenv("OPENSEARCH_SCHEME", "http")
-OPENSEARCH_USER = os.getenv("OPENSEARCH_USER", "")
-OPENSEARCH_PASSWORD = os.getenv("OPENSEARCH_PASSWORD", "")
-OPENSEARCH_VERIFY_CERTS = os.getenv("OPENSEARCH_VERIFY_CERTS", "false").lower() == "true"
+# 检索入口统一由 es_client / es_gateway 解析（SEARCH_URL 优先，OPENSEARCH_* 兼容回退）。
 from .dbconf import build_dsn  # PolarDB 优先，POSTGRES_* 仅兼容
 from . import dbcompat  # 双方言访问层
 
 PG_DSN = build_dsn("alarm-service", override="ALARM_PG_DSN")
 
 
-def _opensearch_kwargs():
-    kw = {
-        "hosts": [{"host": OPENSEARCH_HOST, "port": OPENSEARCH_PORT}],
-        "use_ssl": OPENSEARCH_SCHEME == "https",
-        "verify_certs": OPENSEARCH_VERIFY_CERTS,
-    }
-    if OPENSEARCH_USER and OPENSEARCH_PASSWORD:
-        kw["http_auth"] = (OPENSEARCH_USER, OPENSEARCH_PASSWORD)
-    return kw
-
-
-os_client = OpenSearch(**_opensearch_kwargs())
+os_client = EsClient.from_env()
 
 # 真实业务数据源（与 log-generator SOURCES 对齐，作为「关联数据源」下拉候选）
 REAL_SOURCES = [
@@ -651,7 +634,7 @@ def row_to_template(r: Dict[str, Any]) -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# OpenSearch 取数原语（事件实时判定）
+# Elasticsearch 取数原语（事件实时判定）
 # ---------------------------------------------------------------------------
 def _must_for_rule(rule: Dict[str, Any], gte: int, lte: int) -> List[Dict[str, Any]]:
     must = [{"range": {"@timestamp": {"gte": gte, "lte": lte}}}]
@@ -770,7 +753,7 @@ def evaluate_rule(rule: Dict[str, Any], idx: str, now: int) -> Optional[Dict[str
     }
 
 
-# 事件判定结果按租户缓存（避免每次刷新都打满 OpenSearch）
+# 事件判定结果按租户缓存（避免每次刷新都打满 Elasticsearch）
 _EVAL_CACHE: Dict[str, Dict[str, Any]] = {}
 EVAL_CACHE_TTL = 15 * 1000
 
@@ -809,7 +792,7 @@ def source_aliases(tenant: str) -> Dict[str, str]:
 def _closed_event_has_new_hit(state: Dict[str, Any], ev: Dict[str, Any]) -> bool:
     """已关闭事件是否出现「关闭之后」的新命中。
 
-    关闭时间取 alarm_event_states.updated_at；最新命中取 OpenSearch 的 max(@timestamp)。
+    关闭时间取 alarm_event_states.updated_at；最新命中取 Elasticsearch 的 max(@timestamp)。
     只要存在关闭后的日志，就说明这是一次新的告警，应自动回到「告警中」。
     """
     if state.get("status") != "已恢复":
@@ -973,7 +956,7 @@ def _iso_local(ms: int) -> str:
 
     @timestamp 在索引里是 UTC，但检索页时间选择器、结果表格都按浏览器本地时区展示。
     这里输出 `2026-11-23T17:11:22+08:00` 这类带偏移的 ISO 时间，PPL 里看到的钟点
-    与页面时间范围一致，同时 OpenSearch 仍按同一绝对时刻过滤。
+    与页面时间范围一致，同时 Elasticsearch 仍按同一绝对时刻过滤。
     """
     return datetime.fromtimestamp(ms / 1000, tz=timezone.utc).astimezone().isoformat(timespec="seconds")
 

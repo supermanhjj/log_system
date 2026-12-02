@@ -1,14 +1,14 @@
 """日志空间管理：容量概览、存储配置、索引管理、租户配额。
 
 数据来源**全部真实**，没有任何模拟值：
-- OpenSearch `_cat/indices`   → 索引体积 / 文档数 / health / 创建时间
-- OpenSearch `_cluster/stats` → 节点所在文件系统的总量与可用空间
-- OpenSearch `date_histogram` → 容量趋势（按天文档分布反推累计占用）
+- Elasticsearch `_cat/indices`   → 索引体积 / 文档数 / health / 创建时间
+- Elasticsearch `_cluster/stats` → 节点所在文件系统的总量与可用空间
+- Elasticsearch `date_histogram` → 容量趋势（按天文档分布反推累计占用）
 - PostgreSQL                  → storage_config / tenant_quotas / storage_snapshots
 
 口径约定（重要，避免"假数据"式自圆其说）：
 1. **总容量是配置值，不是查询值**：`storage_config.quota_gb` 表示上云后实际分配给
-   日志平台的总空间（API 对外字段 `totalGB`）。绝不用 OpenSearch 节点的 fs 读数反推
+   日志平台的总空间（API 对外字段 `totalGB`）。绝不用 Elasticsearch 节点的 fs 读数反推
    总容量——那是 Docker 虚拟磁盘大小，既不等于云上获批容量，也不是日志专用空间。
    总容量未配置（0）时如实显示「未配置」，可用与占用率显示「—」。
 2. 四张容量卡：`已用 = 日志索引实际 store.size`，`可用 = 总容量 - 已用`，
@@ -21,6 +21,7 @@
    且只允许对已转冷的索引执行，活动索引一律拒绝。
 """
 import os
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -29,6 +30,7 @@ from pydantic import BaseModel
 
 from .audit import write_audit
 from .db import pg_exec, pg_query, pg_scalar, to_cst_str
+from .es_client import DETAIL_RETENTION_POLICY, EsClient
 from .security import client_ip, require, require_any
 
 router = APIRouter(prefix="/storage", tags=["storage"])
@@ -52,47 +54,39 @@ INDEX_NAME_RE = r"^logs-[A-Za-z0-9_-]+(-\d{4}\.\d{2}\.\d{2})?$"
 # 又避免运维填 0 或 1e9 这类会瞬间清空 / 永久占盘的值。配置项存数据库，
 # 不在代码里写死 UI 选项。
 RETENTION_DAYS = (1, 2, 3, 4, 5, 7, 14, 30, 60, 90, 180)
-ISM_POLICY_ID = "ruilog-detail-retention"
-# 检索/存储引擎：opensearch（自带 ISM、PPL 插件）| elasticsearch（云 ES 7）
-# 云 ES 没有 ISM 与 PPL 插件，对应能力要换成 ILM + 应用侧 DSL 转译。
-SEARCH_ENGINE = os.getenv("SEARCH_ENGINE", "opensearch").strip().lower()
+# 明细保留策略名由 es_gateway 统一定义，写入侧与管理侧绑同一个名字。
+RETENTION_POLICY_ID = DETAIL_RETENTION_POLICY
+# 只匹配日期索引 logs-<tenant>-YYYY.MM.DD：读别名 logs-<tenant> 和
+# 检索指标索引 ruilog-metrics-* 都不该被日志保留策略托管。
+DETAIL_INDEX_PATTERN = "logs-*-*"
+# 检索层只对接 Elasticsearch 7 / 8：生命周期统一用 ILM（不再有 ISM 分支）。
+SEARCH_ENGINE = "elasticsearch"
+# ClickHouse 是可选的聚合引擎：AGG_ENGINE≠ch 时聚合保留期对现场不适用，
+# 页面要能显式说明「未部署」，保存时也不能因为连不上它而整页失败。
+AGG_ENGINE = os.getenv("AGG_ENGINE", "os").strip().lower()
+CH_ACTIVE = AGG_ENGINE == "ch"
+
 
 
 def engine() -> str:
-    return "elasticsearch" if SEARCH_ENGINE == "elasticsearch" else "opensearch"
+    return SEARCH_ENGINE
 
 _os_client = None
 
 
 # ---------------------------------------------------------------------------
-# OpenSearch 访问
+# Elasticsearch 访问（ES 7 / ES 8 统一走 es_gateway）
 # ---------------------------------------------------------------------------
 def os_client():
-    """惰性创建客户端；开发环境安全插件关闭，因此不强制带认证。"""
+    """惰性创建客户端；URL/账号/证书由 SEARCH_* 环境变量解析。"""
     global _os_client
     if _os_client is None:
-        from opensearchpy import OpenSearch
-
-        kwargs: Dict[str, Any] = {
-            "hosts": [{
-                "host": os.getenv("OPENSEARCH_HOST", "opensearch"),
-                "port": int(os.getenv("OPENSEARCH_PORT", "9200")),
-            }],
-            "use_ssl": os.getenv("OPENSEARCH_SCHEME", "http") == "https",
-            "verify_certs": os.getenv("OPENSEARCH_VERIFY_CERTS", "false").lower() == "true",
-            "timeout": 15,
-            "max_retries": 1,
-            "retry_on_timeout": False,
-        }
-        user, pwd = os.getenv("OPENSEARCH_USER"), os.getenv("OPENSEARCH_PASSWORD")
-        if user and pwd:
-            kwargs["http_auth"] = (user, pwd)
-        _os_client = OpenSearch(**kwargs)
+        _os_client = EsClient.from_env()
     return _os_client
 
 
 def os_call(fn, *args, **kwargs):
-    """统一把驱动异常转成 503，前端能显示「OpenSearch 不可用」而不是 500 空错。"""
+    """统一把驱动异常转成 503，前端能显示「Elasticsearch 不可用」而不是 500 空错。"""
     try:
         return fn(*args, **kwargs)
     except HTTPException:
@@ -100,7 +94,7 @@ def os_call(fn, *args, **kwargs):
     except Exception as e:  # noqa: BLE001
         raise HTTPException(
             status_code=503,
-            detail=f"OpenSearch 不可用：{e.__class__.__name__} {str(e)[:160]}",
+            detail=f"Elasticsearch 不可用：{e.__class__.__name__} {str(e)[:160]}",
         )
 
 
@@ -423,66 +417,56 @@ def capacity(
 
 
 # ---------------------------------------------------------------------------
-# 保留期联动（OpenSearch ISM + ClickHouse TTL）
+# 保留期联动（Elasticsearch ILM + ClickHouse TTL）
 # ---------------------------------------------------------------------------
-def _ism_policy_body(detail_days: int) -> Dict[str, Any]:
-    """构造 ISM 策略，与 opensearch/ism/ruilog-detail-retention.json 同源。
-
-    镜像只 COPY services/，运行容器里没有那份 JSON 文件，所以这里构造。
-    修改 warm/delete 阈值时两处必须同步；delete 阶段由保留期动态覆盖。
-    """
-    warm_at = min(2, max(1, detail_days // 2))
-    return {"policy": {
-        "description": "RuiLog 明细索引生命周期；删除阈值由平台存储配置联动",
-        "default_state": "hot",
-        "states": [
-            {"name": "hot", "actions": [],
-             "transitions": [{"state_name": "warm",
-                              "conditions": {"min_index_age": f"{warm_at}d"}}]},
-            {"name": "warm", "actions": [{"force_merge": {"max_num_segments": 1}}],
-             "transitions": [{"state_name": "delete",
-                              "conditions": {"min_index_age": f"{detail_days}d"}}]},
-            {"name": "delete", "actions": [{"delete": {}}]},
-        ],
-        "ism_template": [{"index_patterns": ["logs-*-*"], "priority": 100}],
-    }}
-
-
 def _ilm_policy_body(detail_days: int) -> Dict[str, Any]:
-    """Elasticsearch 版保留策略：ILM 三阶段，语义与 ISM 对齐。"""
-    warm_at = min(2, max(1, detail_days // 2))
-    return {"policy": {"phases": {
+    """Elasticsearch 版保留策略：ILM 三阶段，语义与 ISM 对齐。
+
+    阶段按 min_age 排成时间轴，两个阶段不能落在同一时间点；保留期只有
+    1~2 天时没有「转冷」的空间，直接 hot → delete。
+    """
+    phases: Dict[str, Any] = {
         "hot": {"min_age": "0ms", "actions": {"set_priority": {"priority": 100}}},
-        "warm": {"min_age": f"{warm_at}d",
-                 "actions": {"forcemerge": {"max_num_segments": 1}}},
-        "delete": {"min_age": f"{detail_days}d", "actions": {"delete": {}}},
-    }}}
+    }
+    if detail_days > 2:
+        warm_at = min(2, detail_days - 1)
+        phases["warm"] = {"min_age": f"{warm_at}d",
+                          "actions": {"forcemerge": {"max_num_segments": 1}}}
+    phases["delete"] = {"min_age": f"{detail_days}d", "actions": {"delete": {}}}
+    return {"policy": {"phases": phases}}
+
+
+def bind_detail_retention() -> int:
+    """把保留策略挂到所有已有日期索引，返回挂上的索引数。
+
+    为什么必须显式绑：ILM 只处理带 `index.lifecycle.name` 的索引。
+    只 PUT 策略不绑索引，界面显示保留期改成功，数据却一条都不会删。
+    新建索引由写入侧建索引时直接带上该设置，这里负责存量。
+    """
+    c = os_client()
+    c.indices.put_settings(
+        DETAIL_INDEX_PATTERN,
+        {"index": {"lifecycle": {"name": RETENTION_POLICY_ID}}})
+    rows = c.transport.perform_request(
+        "GET", f"/_cat/indices/{DETAIL_INDEX_PATTERN}",
+        params={"format": "json", "h": "index"}) or []
+    return len(rows)
 
 
 def apply_detail_retention(detail_days: int) -> Dict[str, Any]:
-    """把明细保留期写进策略，最长半小时自动生效。失败如实抛错。
+    """写策略 + 绑存量索引，两步都成功才算生效；失败如实抛错。
 
-    OpenSearch → ISM 策略（/_plugins/_ism）；Elasticsearch → ILM 策略（/_ilm）。
-    注意 ES 的 ILM 只对设置了 index.lifecycle.name 的索引生效，
-    云 ES 上由索引模板或控制台策略绑定完成，这里不越权改模板。
+    改完配置后：存量索引到期由 ILM 删，新建索引在创建时已带同一策略，
+    因此保留期是「从配置那一刻起对全部日志生效」，不是只管新数据。
     """
     c = os_client()
-    if engine() == "elasticsearch":
-        c.transport.perform_request(
-            "PUT", f"/_ilm/policy/{ISM_POLICY_ID}", body=_ilm_policy_body(detail_days))
-        return {"policy": ISM_POLICY_ID, "engine": "elasticsearch",
-                "deleteAfterDays": detail_days, "mechanism": "ILM"}
-    path = f"/_plugins/_ism/policies/{ISM_POLICY_ID}"
-    params: Dict[str, Any] = {}
-    try:
-        cur = c.transport.perform_request("GET", path)
-        params = {"if_seq_no": cur.get("_seq_no"),
-                  "if_primary_term": cur.get("_primary_term")}
-    except Exception:  # noqa: BLE001
-        pass  # 策略尚未创建，直接 PUT 新建
-    c.transport.perform_request("PUT", path,
-                                body=_ism_policy_body(detail_days), params=params)
-    return {"policy": ISM_POLICY_ID, "deleteAfterDays": detail_days}
+    c.transport.perform_request(
+        "PUT", f"/_ilm/policy/{RETENTION_POLICY_ID}", body=_ilm_policy_body(detail_days))
+    bound = bind_detail_retention()
+    return {"policy": RETENTION_POLICY_ID, "engine": "elasticsearch",
+            "deleteAfterDays": detail_days, "mechanism": "ILM",
+            "boundIndices": bound}
+
 
 
 def _ch_query(sql: str, timeout: int = 30) -> str:
@@ -507,6 +491,34 @@ def _ch_query(sql: str, timeout: int = 30) -> str:
     if r.status_code >= 400:
         raise RuntimeError(f"ClickHouse HTTP {r.status_code}: {r.text[:300]}")
     return r.text.strip()
+
+
+def clickhouse_status(force: bool = False) -> Dict[str, Any]:
+    """聚合引擎可用性：AGG_ENGINE 开关 + 一次轻量探活，结果缓存 30 秒。
+
+    两种「不可用」要区分开：
+    - AGG_ENGINE≠ch：现场本就没规划 ClickHouse，聚合保留期不适用；
+    - AGG_ENGINE=ch 但探活失败：配置了却没起来，属于部署异常，要如实提示。
+    """
+    if not CH_ACTIVE:
+        return {"enabled": False, "engine": "none", "aggEngine": AGG_ENGINE,
+                "reason": f"未启用聚合引擎（AGG_ENGINE={AGG_ENGINE}），聚合保留不适用"}
+    now = time.time()
+    cached = _CH_STATUS.get("value")
+    if not force and cached and now - float(_CH_STATUS.get("at") or 0) < _CH_STATUS_TTL:
+        return cached
+    try:
+        _ch_query("SELECT 1", timeout=2)
+        value = {"enabled": True, "engine": "clickhouse", "aggEngine": AGG_ENGINE, "reason": ""}
+    except Exception as e:  # noqa: BLE001
+        value = {"enabled": False, "engine": "clickhouse", "aggEngine": AGG_ENGINE,
+                 "reason": f"AGG_ENGINE=ch，但 ClickHouse 不可用：{type(e).__name__}: {str(e)[:120]}"}
+    _CH_STATUS.update({"at": now, "value": value})
+    return value
+
+
+_CH_STATUS: Dict[str, Any] = {}
+_CH_STATUS_TTL = 30.0
 
 
 def apply_aggregate_retention(days: int) -> Dict[str, Any]:
@@ -537,6 +549,8 @@ class ConfigIn(BaseModel):
 @router.get("/config")
 def get_config(user: Dict[str, Any] = Depends(require("storage", "view"))):
     cfg = read_config()
+    # 聚合保留期是 ClickHouse 的能力，页面要按现场实际部署决定是否可配。
+    cfg["clickhouse"] = clickhouse_status()
     cfg["note"] = ("平台总容量是配置值：按上云后实际分配给日志平台的空间填写，0 表示尚未配置；"
                    "各租户配额之和不得超过总容量。物理卷读数仅供参考，不参与容量计算。"
                    "保留天数是日志生命周期的唯一来源，清理动作只删除早于保留天数的日志。")
@@ -551,6 +565,7 @@ def put_config(
 ):
     sets: List[str] = []
     params: List[Any] = []
+    ch_status = clickhouse_status() if req.aggregateRetainDays is not None else None
     if req.retainDays is not None:
         if req.retainDays not in RETENTION_DAYS:
             raise HTTPException(
@@ -565,8 +580,11 @@ def put_config(
                 status_code=400,
                 detail=f"聚合保留天数只能选 {'/'.join(map(str, RETENTION_DAYS))} 天",
             )
-        sets.append("aggregate_retain_days=%s")
-        params.append(req.aggregateRetainDays)
+        # ClickHouse 未启用/未部署时不落库、不写 TTL：这个值在现场不会生效，
+        # 存下来只会在下次打开页面时继续误导人。
+        if ch_status and ch_status["enabled"]:
+            sets.append("aggregate_retain_days=%s")
+            params.append(req.aggregateRetainDays)
     if req.rollThreshold is not None:
         if not 50 <= req.rollThreshold <= 95:
             raise HTTPException(status_code=400, detail="滚动阈值需在 50-95 之间")
@@ -607,12 +625,18 @@ def put_config(
         try:
             applied["opensearch"] = apply_detail_retention(req.retainDays)
         except Exception as e:  # noqa: BLE001
-            errors.append(f"OpenSearch ISM: {type(e).__name__}: {str(e)[:160]}")
+            errors.append(f"Elasticsearch ILM: {type(e).__name__}: {str(e)[:160]}")
     if req.aggregateRetainDays is not None:
-        try:
-            applied["clickhouse"] = apply_aggregate_retention(req.aggregateRetainDays)
-        except Exception as e:  # noqa: BLE001
-            errors.append(f"ClickHouse TTL: {type(e).__name__}: {str(e)[:160]}")
+        if not (ch_status and ch_status["enabled"]):
+            # 可选组件缺位属于「不适用」，不是保存失败：明细保留照常保存，
+            # 响应里明确告诉前端聚合保留没有生效。
+            applied["clickhouse"] = {"skipped": True,
+                                    "reason": (ch_status or {}).get("reason", "聚合引擎未启用")}
+        else:
+            try:
+                applied["clickhouse"] = apply_aggregate_retention(req.aggregateRetainDays)
+            except Exception as e:  # noqa: BLE001
+                errors.append(f"ClickHouse TTL: {type(e).__name__}: {str(e)[:160]}")
     if errors:
         raise HTTPException(status_code=502,
                             detail="保留期未能同步到存储引擎：" + "；".join(errors))
@@ -626,8 +650,11 @@ def put_config(
                 {"fields": req.model_dump(exclude_none=True)},
                 client_ip(request.headers.get("x-forwarded-for"),
                           request.client.host if request.client else ""))
+    skipped_ch = (applied.get("clickhouse") or {}).get("skipped")
     return {"ok": True, "config": read_config(), "applied": applied,
-            "message": "存储配置已保存并生效"}
+            "message": ("存储配置已保存；聚合保留未生效（" +
+                        str((applied.get("clickhouse") or {}).get("reason", "")) + "）")
+            if skipped_ch else "存储配置已保存并生效"}
 
 
 @router.get("/retention-impact")
@@ -637,7 +664,7 @@ def retention_impact(
 ):
     """预估把保留期缩短到 days 天会波及多少数据（高危操作前的只读核查）。
 
-    OpenSearch 按索引创建时间估算（ISM 也是按 index age 删），ClickHouse 按
+    Elasticsearch 按索引创建时间估算（ISM 也是按 index age 删），ClickHouse 按
     ts 精确 count。数字取不到就如实标 null，绝不填 0 让运维误以为没有影响。
     """
     if days not in RETENTION_DAYS:
@@ -655,24 +682,32 @@ def retention_impact(
     }
 
     ch_info: Dict[str, Any] = {"docs": None, "error": None}
-    try:
-        # ts 是 DateTime64(3,'UTC')，服务器时区 Asia/Shanghai：
-        # 必须用 toUnixTimestamp 换 epoch 再转 UTC，直接 now() 比较会偏 8 小时。
-        sql = (f"SELECT count() FROM ruilog.logs WHERE ts < "
-               f"toDateTime64(toUnixTimestamp(now()) - {days} * 86400, 3, 'UTC')")
-        txt = _ch_query(sql, timeout=60)
-        ch_info["docs"] = int(txt.splitlines()[0].strip()) if txt else 0
-    except Exception as e:  # noqa: BLE001
-        ch_info["error"] = f"{type(e).__name__}: {str(e)[:160]}"
+    ch_status = clickhouse_status()
+    if not ch_status["enabled"]:
+        # 没部署 ClickHouse 就不该给出「将删除聚合数据」的暗示，
+        # docs=null 表示不可得，reason 说明不适用而非故障。
+        ch_info = {"docs": None, "skipped": True, "reason": ch_status["reason"]}
+    else:
+        try:
+            # ts 是 DateTime64(3,'UTC')，服务器时区 Asia/Shanghai：
+            # 必须用 toUnixTimestamp 换 epoch 再转 UTC，直接 now() 比较会偏 8 小时。
+            sql = (f"SELECT count() FROM ruilog.logs WHERE ts < "
+                   f"toDateTime64(toUnixTimestamp(now()) - {days} * 86400, 3, 'UTC')")
+            txt = _ch_query(sql, timeout=60)
+            ch_info["docs"] = int(txt.splitlines()[0].strip()) if txt else 0
+        except Exception as e:  # noqa: BLE001
+            ch_info["error"] = f"{type(e).__name__}: {str(e)[:160]}"
 
+    warning = f"将删除早于 {days} 天的全部明细索引，不可恢复。"
+    if ch_status["enabled"]:
+        warning += "ClickHouse 聚合数据的实际删除在后续 merge 时发生，可能延后数十分钟。"
+    else:
+        warning += "当前未部署 ClickHouse，聚合数据不在本次删除范围内。"
     return {
         "days": days,
         "opensearch": os_info,
         "clickhouse": ch_info,
-        "warning": (
-            f"将删除早于 {days} 天的全部明细索引与聚合数据，不可恢复。"
-            "ClickHouse 的实际删除在后续 merge 时发生，可能延后数十分钟。"
-        ),
+        "warning": warning,
     }
 
 
@@ -783,7 +818,7 @@ def clean_index(
         raise HTTPException(status_code=400, detail="mode 仅支持 purge 或 drop")
 
     body = {"query": {"range": {"@timestamp": {"lt": f"now-{cfg['retainDays']}d/d"}}}}
-    # 注意：delete_by_query 的 timeout 参数会被 opensearch-py 当作传输层超时（要求数值），
+    # 注意：delete_by_query 的 timeout 参数会被 es_gateway 当作传输层超时（要求数值），
     # 想放宽删除耗时必须用 request_timeout，不能传 "60s" 字符串。踩过一次，503 报错。
     res = os_call(
         os_client().delete_by_query,
@@ -910,7 +945,7 @@ def put_quota(
 #
 # 商用口径：租户开通即建 logs-<code>（显式 mapping，避免首条日志把 @timestamp/status
 # 推断成错误类型）；注销时删除空索引。这与「按租户动态索引 + 索引模板」的方向一致，
-# 本地 OpenSearch 无 index template 管理页，先以显式 mapping 落地。
+# 本地 Elasticsearch 无 index template 管理页，先以显式 mapping 落地。
 # ---------------------------------------------------------------------------
 def _utc_index_date() -> str:
     """索引日期后缀取 UTC，与 @timestamp 的 UTC 语义一致。"""
@@ -927,10 +962,12 @@ def _utc_index_date() -> str:
 def ensure_tenant_index(code: str) -> bool:
     """开通租户时建当天索引 + 读写别名；已存在则幂等跳过。
 
-      logs-<code>-YYYY.MM.DD  实际索引，ISM 管理生命周期
+      logs-<code>-YYYY.MM.DD  实际索引，由 ILM 保留策略管理生命周期
       logs-<code>-write       写别名，只指向当天索引
       logs-<code>             读别名，指向该租户全部日期索引
 
+    建索引时显式带上 index.lifecycle.name，不依赖集群是否装了索引模板：
+    少了这一句，新索引不会被 ILM 托管，保留期到点也不会删。
     查询服务仍按 logs-<code> 查，代码零改动。失败返回 False（不阻塞租户登记）。
     """
     try:
@@ -942,7 +979,9 @@ def ensure_tenant_index(code: str) -> bool:
 
         if not c.indices.exists(index=idx):
             try:
-                c.indices.create(index=idx)  # mapping / shards 全部继承 index template
+                # mapping / shards 继承索引模板，这里只补生命周期，不与模板冲突
+                c.indices.create(index=idx, body={
+                    "settings": {"index.lifecycle.name": RETENTION_POLICY_ID}})
             except Exception as e:  # noqa: BLE001
                 if "resource_already_exists" not in str(e).lower():
                     raise

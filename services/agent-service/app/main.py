@@ -9,7 +9,7 @@
   无 exec 插件，见 fluent-bit.conf 注释）。心跳里 ts 是写死的占位串，因此**服务端一律以接收
   时刻为准**，客户端 ts 只作原样留档，不用于状态判定（防止客户端时钟漂移 / 占位值污染）。
 - 心跳写 Redis（最近心跳、累计次数、最近间隔）+ PG（自动注册主机元数据）。
-- 采集速率 / 采集覆盖不是 Agent 自报（当前心跳不带吞吐），而是由本服务对 OpenSearch 真实日志
+- 采集速率 / 采集覆盖不是 Agent 自报（当前心跳不带吞吐），而是由本服务对 Elasticsearch 真实日志
   聚合反推，并在返回里明确标注口径；每台 Agent 可配置自己负责的 host/source 集合，上线后
   一机一源、一机多源、多机一源都能对上。
 - 重启 / 批量升级是**真实指令队列**：服务端落库并随心跳响应下发，进度按「已下发 / 已确认」
@@ -33,22 +33,16 @@ import redis
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
-from opensearchpy import OpenSearch
 from pydantic import BaseModel, Field
 
 from . import agent_package as pkg
+from .es_client import EsClient
 from .authz import current_identity, is_admin, resolve_tenant
 
 # ---------------------------------------------------------------------------
 # 连接（惰性；模块导入不触网）
 # ---------------------------------------------------------------------------
-OPENSEARCH_HOST = os.getenv("OPENSEARCH_HOST", "opensearch")
-OPENSEARCH_PORT = int(os.getenv("OPENSEARCH_PORT", "9200"))
-# 认证默认关闭；云上开安全插件时由环境变量打开，不设账号则保持原来的无认证行为。
-OPENSEARCH_SCHEME = os.getenv("OPENSEARCH_SCHEME", "http")
-OPENSEARCH_USER = os.getenv("OPENSEARCH_USER", "")
-OPENSEARCH_PASSWORD = os.getenv("OPENSEARCH_PASSWORD", "")
-OPENSEARCH_VERIFY_CERTS = os.getenv("OPENSEARCH_VERIFY_CERTS", "false").lower() == "true"
+# 检索入口统一由 es_client / es_gateway 解析（SEARCH_URL 优先，OPENSEARCH_* 兼容回退）。
 REDIS_HOST = os.getenv("REDIS_HOST", "redis")
 REDIS_PORT = int(os.getenv("REDIS_PORT", "6379"))
 # 云 Redis（阿里云 Tair/Redis、华为云 DCS）默认开访问密码；
@@ -65,18 +59,7 @@ FLUENTBIT_VERSION_HINT = os.getenv("FLUENTBIT_IMAGE_VERSION", "5.2.0")
 # 走集群内 service DNS；部署到集群外时用环境变量覆盖。
 AGENT_INGEST_URL = os.getenv("AGENT_INGEST_URL", "http://ingest-service:8000").rstrip("/")
 
-def _opensearch_kwargs():
-    kw = {
-        "hosts": [{"host": OPENSEARCH_HOST, "port": OPENSEARCH_PORT}],
-        "use_ssl": OPENSEARCH_SCHEME == "https",
-        "verify_certs": OPENSEARCH_VERIFY_CERTS,
-    }
-    if OPENSEARCH_USER and OPENSEARCH_PASSWORD:
-        kw["http_auth"] = (OPENSEARCH_USER, OPENSEARCH_PASSWORD)
-    return kw
-
-
-os_client = OpenSearch(**_opensearch_kwargs())
+os_client = EsClient.from_env()
 _redis_kw = dict(host=REDIS_HOST, port=REDIS_PORT, db=REDIS_DB, decode_responses=True,
                  socket_connect_timeout=2, socket_timeout=2)
 if REDIS_PASSWORD:
@@ -409,7 +392,7 @@ def redis_ok() -> bool:
 
 
 # ---------------------------------------------------------------------------
-# OpenSearch：字段角色自适应 + 真实采集速率 / 覆盖
+# Elasticsearch：字段角色自适应 + 真实采集速率 / 覆盖
 # ---------------------------------------------------------------------------
 _fields_cache: Dict[str, str] = {}
 _rate_cache: Dict[str, Dict[str, Any]] = {}
@@ -506,10 +489,10 @@ def log_stats(host_values: List[str], source_keys: List[str],
             "sources": {b["key"]: b["doc_count"] for b in aggr.get("sources", {}).get("buckets", [])},
             "timeField": tf, "hostField": hf, "sourceField": sf,
             "scope": "按 host/source 过滤" if (host_values or source_keys) else "当前采集端覆盖全部日志",
-            "note": "平台侧按 OpenSearch 近 5 分钟真实日志量 / 300s 反推，非 Agent 自报",
+            "note": "平台侧按 Elasticsearch 近 5 分钟真实日志量 / 300s 反推，非 Agent 自报",
         }
     except Exception as e:  # noqa: BLE001
-        data = dict(empty, note=f"OpenSearch 聚合失败：{str(e)[:160]}")
+        data = dict(empty, note=f"Elasticsearch 聚合失败：{str(e)[:160]}")
     _rate_cache[ck] = {"ts": now_ms(), "data": data}
     return data
 

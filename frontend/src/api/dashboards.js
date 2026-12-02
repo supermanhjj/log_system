@@ -1,6 +1,6 @@
 // 仪表盘配置与图表取数（nginx /api/dashboards/ → dashboard-service:8000/）
 //
-// 配置存 PG，图表数据按 widget 维度配置实时聚合 OpenSearch(logs-*)：
+// 配置存 PG，图表数据按 widget 维度配置实时聚合 Elasticsearch(logs-*)：
 // 列表/详情/新建/保存/删除走 /dashboards*；取数走 POST /query；字典走 /dashboards/meta。
 import axios from 'axios'
 import { attachAuth } from './http'

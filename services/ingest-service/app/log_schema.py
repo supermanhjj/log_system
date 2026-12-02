@@ -182,7 +182,7 @@ def sanitize_text(text: str) -> str:
 # 整合
 # ---------------------------------------------------------------------------
 def extract_attrs(doc: Dict[str, Any]) -> Dict[str, str]:
-    """把类型特有字段收进 attrs（OpenSearch 用 flat_object，ClickHouse 存 JSON 串）。"""
+    """把类型特有字段收进 attrs（Elasticsearch 用 flat_object，ClickHouse 存 JSON 串）。"""
     attrs: Dict[str, str] = {}
     for k in ATTR_KEYS:
         if k in doc and doc[k] not in (None, ""):

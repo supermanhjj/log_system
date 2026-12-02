@@ -6,7 +6,7 @@
 auth-service 只读不建，避免两个服务各写一份 DDL 互相冲突（详见
 docs/module-platform-admin.md）。
 
-租户编码与 OpenSearch 真实索引对齐：default / acme / gp，
+租户编码与 Elasticsearch 真实索引对齐：default / acme / gp，
 登录时选定的租户即前端 `app.tenant`，检索链路无需再做映射。
 """
 import os
@@ -309,7 +309,7 @@ def _init_db_once() -> bool:
             """
         )
         # 幂等迁移（2026-11-19）：双引擎保留期分开。
-        # retain_days 管 OpenSearch 明细（占空间大），aggregate_retain_days 管
+        # retain_days 管 Elasticsearch 明细（占空间大），aggregate_retain_days 管
         # ClickHouse 聚合（列存压缩 8~10 倍，可留更久）。合用一个值会牺牲
         # 「明细 7 天 + 趋势 90 天」这类最有价值的组合。
         pg_exec(

@@ -473,7 +473,7 @@ onBeforeUnmount(() => {
         </div>
       </div>
       <div class="board-foot" v-if="updatedAt">
-        数据截至 {{ fmtTime(updatedAt) }} · 每 60 秒可手动刷新 · 数据来自 OpenSearch 实时聚合
+        数据截至 {{ fmtTime(updatedAt) }} · 每 60 秒可手动刷新 · 数据来自 Elasticsearch 实时聚合
       </div>
     </template>
 

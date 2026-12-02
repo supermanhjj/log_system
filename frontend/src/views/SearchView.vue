@@ -194,7 +194,7 @@ const pplVisibleCols = computed(() => {
 })
 const pplHiddenCount = computed(() => pqlCols.value.length - pplVisibleCols.value.length)
 
-// 是否为 PPL 模式：输入含管道符 | 即走 OpenSearch /_plugins/_pql
+// 是否为 PPL 模式：输入含管道符 | 即由服务端把 PPL 翻译成 DSL 再查 Elasticsearch
 const isPql = computed(() => /\|/.test(splText.value))
 
 const CHIPS = [
@@ -334,7 +334,7 @@ function fmtLocalTime(d) {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} `
     + `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}.${p(d.getMilliseconds(), 3)}`
 }
-// OpenSearch 的 @timestamp 是 UTC 文本（形如 2026-11-22 07:33:07.451，不带时区）。
+// Elasticsearch 的 @timestamp 是 UTC 文本（形如 2026-11-22 07:33:07.451，不带时区）。
 // 直接 new Date() 会按浏览器本地时区解释，导致比原始日志少 8 小时；这里统一按 UTC 解析。
 function parsePplTimestamp(v) {
   if (typeof v === 'number') return v
@@ -355,7 +355,7 @@ function fmtPplValue(key, v) {
   if (typeof v === 'object') return JSON.stringify(v)
   return String(v)
 }
-// 表格单元格：@timestamp 统一按本地时区展示；OpenSearch 返回的是 UTC 文本，
+// 表格单元格：@timestamp 统一按本地时区展示；Elasticsearch 返回的是 UTC 文本，
 // 直接渲染会比时间选择器少 8 小时，看起来像超出了检索范围。
 function fmtPplCell(key, v) {
   if (v === null || v === undefined || v === '') return '—'

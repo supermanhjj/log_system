@@ -4,7 +4,7 @@
 与 dashboard / alarm 服务一致：**不做任何硬编码样例数据**，全部指标来自真实环境。
 
 设计要点（为「上线后接入形态很复杂」而做）：
-1. 事实层＝OpenSearch 里真实出现的日志来源。按索引真实 mapping 自动发现（terms 聚合），
+1. 事实层＝Elasticsearch 里真实出现的日志来源。按索引真实 mapping 自动发现（terms 聚合），
    新接一个业务系统会自然出现在列表里，无需先手工录入。
 2. 配置层＝PostgreSQL(data_sources)。只存「日志里没有、必须人工补充」的元数据：
    接入类型、接收地址、区域、解析规则、编码、采样率、字段角色映射、标签、扩展属性、
@@ -38,7 +38,7 @@ import psycopg2.extras
 from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
-from opensearchpy import OpenSearch, helpers
+from .es_client import EsClient, bulk as es_bulk
 from pydantic import BaseModel, Field
 
 from .authz import current_identity, is_admin, resolve_ingest_tenant, resolve_tenant
@@ -54,13 +54,11 @@ from . import pipeline_store
 # ---------------------------------------------------------------------------
 # 连接（惰性；模块导入不触网）
 # ---------------------------------------------------------------------------
-OPENSEARCH_HOST = os.getenv("OPENSEARCH_HOST", "opensearch")
-OPENSEARCH_PORT = int(os.getenv("OPENSEARCH_PORT", "9200"))
-# 认证默认关闭；云上开安全插件时由环境变量打开，不设账号则保持原来的无认证行为。
-OPENSEARCH_SCHEME = os.getenv("OPENSEARCH_SCHEME", "http")
-OPENSEARCH_USER = os.getenv("OPENSEARCH_USER", "")
-OPENSEARCH_PASSWORD = os.getenv("OPENSEARCH_PASSWORD", "")
-OPENSEARCH_VERIFY_CERTS = os.getenv("OPENSEARCH_VERIFY_CERTS", "false").lower() == "true"
+# 检索入口统一由 es_client / es_gateway 解析：SEARCH_URL 优先，OPENSEARCH_* 仅作旧配置回退。
+# 冷启动就绪门的等待上限：ES 冷启动通常 20~40s，留足余量。调 0 可关闭等待。
+SEARCH_READY_TIMEOUT = float(
+    os.getenv("SEARCH_READY_TIMEOUT") or os.getenv("OPENSEARCH_READY_TIMEOUT") or "60"
+)
 from .dbconf import build_dsn  # PolarDB 优先，POSTGRES_* 仅兼容
 from . import dbcompat  # 双方言访问层
 
@@ -68,19 +66,8 @@ PG_DSN = build_dsn("ingest-service", override="INGEST_PG_DSN")
 KAFKA_BROKER = os.getenv("KAFKA_BROKER", "kafka:9092")
 AGENT_SERVICE = os.getenv("AGENT_SERVICE_URL", "http://agent-service:8000")
 
-
-def _opensearch_kwargs():
-    kw = {
-        "hosts": [{"host": OPENSEARCH_HOST, "port": OPENSEARCH_PORT}],
-        "use_ssl": OPENSEARCH_SCHEME == "https",
-        "verify_certs": OPENSEARCH_VERIFY_CERTS,
-    }
-    if OPENSEARCH_USER and OPENSEARCH_PASSWORD:
-        kw["http_auth"] = (OPENSEARCH_USER, OPENSEARCH_PASSWORD)
-    return kw
-
-
-os_client = OpenSearch(**_opensearch_kwargs())
+# ES 7 / ES 8 统一客户端：连接参数（URL、账号、证书）由网关从 SEARCH_* 环境变量解析。
+os_client = EsClient.from_env()
 
 CST = timezone(timedelta(hours=8))
 INGEST_TYPES = ["Agent", "Syslog", "HTTP", "Kafka", "自定义"]
@@ -392,7 +379,7 @@ def row_to_config(r: Dict[str, Any]) -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# OpenSearch：真实 mapping 与字段角色自适应
+# Elasticsearch：真实 mapping 与字段角色自适应
 # ---------------------------------------------------------------------------
 def index_fields(idx: str) -> Dict[str, str]:
     """探测真实索引字段 → {字段名: 类型}（含 text 的 keyword 子字段）。"""
@@ -681,8 +668,70 @@ def merge_sources(tenant: str, settings: Dict[str, Any]) -> Dict[str, Any]:
     return result
 
 
-def capabilities() -> Dict[str, bool]:
-    out = {"opensearch": False, "postgres": False, "kafka": False, "agentService": False}
+def _tcp_reachable(host: str, port: int, timeout: float = 1.0) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _mq_capability() -> Dict[str, Any]:
+    """按 MQ_TYPE 探测当前真正使用的消息中间件，而不是固定探 Kafka。
+
+    返回的 mq.type / mq.label 会直接驱动数据源页的“组件连通”标签：
+    kafka → Kafka，rocketmq → RocketMQ，activemq → ActiveMQ。
+    """
+    backend = kafka_writer.backend()
+    label = {"kafka": "Kafka", "rocketmq": "RocketMQ", "activemq": "ActiveMQ"}.get(
+        backend, backend
+    )
+    try:
+        detail = kafka_writer.health()
+    except Exception as e:  # noqa: BLE001
+        return {
+            "type": backend,
+            "label": label,
+            "endpoint": "",
+            "ok": False,
+            "error": str(e),
+        }
+
+    if backend == "kafka":
+        broker = str(detail.get("broker") or KAFKA_BROKER)
+        host, _, port = broker.partition(":")
+        host = host or "kafka"
+        port = int(port or 9092)
+        endpoint = f"{host}:{port}"
+        ok = _tcp_reachable(host, port)
+    elif backend == "activemq":
+        endpoint = f"{detail.get('host') or 'activemq'}:{detail.get('port') or 61613}"
+        ok = bool(detail.get("ok"))
+    elif backend == "rocketmq":
+        endpoint = str(detail.get("namesrv") or "")
+        ok = bool(detail.get("ok"))
+    else:
+        endpoint = ""
+        ok = False
+
+    result: Dict[str, Any] = {
+        "type": backend,
+        "label": label,
+        "endpoint": endpoint,
+        "ok": ok,
+    }
+    if detail.get("error"):
+        result["error"] = detail["error"]
+    return result
+
+
+def capabilities() -> Dict[str, Any]:
+    out: Dict[str, Any] = {
+        "opensearch": False,
+        "postgres": False,
+        "mq": _mq_capability(),
+        "agentService": False,
+    }
     try:
         out["opensearch"] = bool(os_client.ping())
     except Exception:  # noqa: BLE001
@@ -690,12 +739,6 @@ def capabilities() -> Dict[str, bool]:
     try:
         pg_query("SELECT 1")
         out["postgres"] = True
-    except Exception:  # noqa: BLE001
-        pass
-    host, _, port = KAFKA_BROKER.partition(":")
-    try:
-        with socket.create_connection((host or "kafka", int(port or 9092)), timeout=1):
-            out["kafka"] = True
     except Exception:  # noqa: BLE001
         pass
     try:
@@ -846,7 +889,7 @@ _TIME_FORMATS = (
 
 
 def _iso_utc(dt: datetime) -> str:
-    """统一成 OpenSearch date 类型可直接吃的 UTC ISO8601（毫秒 + Z）。"""
+    """统一成 Elasticsearch date 类型可直接吃的 UTC ISO8601（毫秒 + Z）。"""
     if dt.tzinfo is None:
         # 无时区信息按接入侧本地时区解释（部署在 Asia/Shanghai，与来源主机一致）
         dt = dt.astimezone()
@@ -981,7 +1024,7 @@ def ingest(
         try:
             # 写别名始终指向当天索引；查询侧仍查 logs-<tenant> 读别名，代码不变。
             idx = index_manager.ensure_write_target(os_client, tenant)
-            helpers.bulk(os_client, [{"_index": idx, "_source": d} for d in docs])
+            es_bulk(os_client, [{"_index": idx, "_source": d} for d in docs])
             written["opensearch"] = True
         except Exception as e:  # noqa: BLE001
             errors.append(f"opensearch: {e}")
@@ -1009,15 +1052,15 @@ def ingest(
         "index": idx,
         "written": written,
         "storageMode": kafka_writer.mode(),
-        "message": ("已写入 " + idx) if written["opensearch"] else "已写入 MQ（由内置消费端/Flink 落 OS/CH）",
+        "message": ("已写入 " + idx) if written["opensearch"] else "已写入 MQ（由内置消费端/Flink 落 Elasticsearch/ClickHouse）",
     }
 
 
 def ensure_tenant_targets() -> None:
     """维护每个租户的当天索引与读/写别名。
 
-    kafka 稳态下 ingest 不再直写 OpenSearch，但别名仍必须由这里保证存在：
-    否则 Flink 首次写「logs-<tenant>-write」时，OpenSearch 会自动创建同名真实
+    kafka 稳态下 ingest 不再直写 Elasticsearch，但别名仍必须由这里保证存在：
+    否则 Flink 首次写「logs-<tenant>-write」时，Elasticsearch 会自动创建同名真实
     索引，查询侧读别名「logs-<tenant>」查不到数据，跨天滚动也会失效。
     启动时执行一次，之后每 10 分钟校正一次，成本是租户数量级的元数据调用。
     """
@@ -1040,11 +1083,50 @@ def _alias_refresh_loop() -> None:
         ensure_tenant_targets()
 
 
+def wait_opensearch_ready(timeout: Optional[float] = None) -> bool:
+    """等待 Elasticsearch 真正可用，再启动别名维护与内置消费端。
+
+    Docker Desktop / 节点重启后 ES 一般要 20~40s 才监听 HTTP 端口，这段窗口里
+    端口代理会「先接受连接、再立刻断开」，客户端表现就是 RemoteDisconnected。
+    若此时已经开跑，首条日志会被记成消费失败并写进 lastError，自监测的
+    「内置消费端」就长期停在 warn。先等就绪可以把这类冷启动噪音从源头消掉。
+    """
+    budget = SEARCH_READY_TIMEOUT if timeout is None else timeout
+    deadline = time.time() + budget
+    announced = False
+    while time.time() < deadline:
+        try:
+            os_client.info()
+            return True
+        except Exception as e:  # noqa: BLE001
+            # 401/403 是凭证错误，等再久也不会好，直接放弃等待并把原因打出来
+            if getattr(e, "status", None) in (401, 403):
+                print(f"[ingest] Elasticsearch 认证失败（HTTP {e.status}），检查 SEARCH_USER/SEARCH_PASSWORD",
+                      flush=True)
+                return False
+            if not announced:
+                print(f"[ingest] Elasticsearch 未就绪，等待启动完成（最多 {budget:g}s）: "
+                      f"{type(e).__name__}", flush=True)
+                announced = True
+            time.sleep(2)
+    print(f"[ingest] 等待 Elasticsearch 超时（{budget:g}s），先启动消费端；写入侧会持续重试",
+          flush=True)
+    return False
+
+
+def _bootstrap_downstream() -> None:
+    """就绪门之后的启动动作：别名校正 → 内置消费端。"""
+    wait_opensearch_ready()
+    ensure_tenant_targets()
+    mq_consumer.start()
+
+
 @app.on_event("startup")
 def _startup():
     init_db()
-    ensure_tenant_targets()
-    mq_consumer.start()
+    # 放后台线程：/health 立刻可用，就绪门不影响探针；就绪后再拉起下游。
+    threading.Thread(target=_bootstrap_downstream, daemon=True,
+                     name="ingest-bootstrap").start()
     threading.Thread(target=_alias_refresh_loop, daemon=True).start()
 
 
@@ -1262,7 +1344,7 @@ def update_source(source_key: str, payload: SourceIn,
 @app.delete("/sources/{source_key}")
 def delete_source(source_key: str, tenant: Optional[str] = Query(None),
                   identity: Dict[str, Any] = Depends(current_identity)):
-    """仅删除平台侧登记配置；不会、也不能删除已写入 OpenSearch 的真实日志。"""
+    """仅删除平台侧登记配置；不会、也不能删除已写入 Elasticsearch 的真实日志。"""
     tenant = resolve_tenant(identity, tenant)
     pg_exec("DELETE FROM data_sources WHERE tenant=%s AND source_key=%s", (tenant, source_key))
     _cache.clear()
@@ -1360,7 +1442,7 @@ def source_detail(source_key: str, tenant: Optional[str] = Query(None),
          "source": h["_source"]}
         for h in resp.get("hits", {}).get("hits", [])
     ]
-    detail["note"] = "全部指标来自 OpenSearch 真实聚合（近 24 小时）"
+    detail["note"] = "全部指标来自 Elasticsearch 真实聚合（近 24 小时）"
     return detail
 
 
@@ -1412,7 +1494,7 @@ def test_connectivity(req: TestReq):
         try:
             r = os_client.search(index=idx, body=body)
         except Exception as e:  # noqa: BLE001
-            return done(False, f"OpenSearch 查询失败：{e}")
+            return done(False, f"Elasticsearch 查询失败：{e}")
         cnt = r.get("hits", {}).get("total", {})
         n = cnt.get("value", 0) if isinstance(cnt, dict) else cnt or 0
         result["evidence"] = {
@@ -1500,7 +1582,7 @@ def export_config(tenant: Optional[str] = Query(None),
             for x in data["items"] if x["registered"]
         ],
         "discovered": [x["sourceKey"] for x in data["items"] if x["discovered"] and not x["registered"]],
-        "note": "由 ingest-service 从 OpenSearch 与 PostgreSQL 实时导出，非静态样例",
+        "note": "由 ingest-service 从 Elasticsearch 与 PostgreSQL 实时导出，非静态样例",
     }
     content = json.dumps(payload, ensure_ascii=False, indent=2)
     fname = f"data-sources-{tenant}-{datetime.now(tz=CST).strftime('%Y%m%d-%H%M%S')}.json"
@@ -1516,6 +1598,9 @@ def export_config(tenant: Optional[str] = Query(None),
 # 采集器是受信基础设施，允许每条记录带不同租户（一个采集器可跨多租户）；
 # 应用直报则必须用绑定租户的 API Key，不允许自报租户。
 COLLECTOR_KEYS = os.getenv("INGEST_COLLECTOR_KEYS", "")
+# 环境变量凭证属于待迁移状态：提示只在每个进程打一次，避免采集端每秒上报时刷屏。
+_legacy_warned = False
+_legacy_warn_lock = threading.Lock()
 
 
 def collector_authorized(key: Optional[str]) -> Optional[Dict[str, Any]]:
@@ -1548,7 +1633,13 @@ def collector_authorized(key: Optional[str]) -> Optional[Dict[str, Any]]:
         return r
     for k in COLLECTOR_KEYS.split(","):
         if k.strip() and secrets.compare_digest(k.strip(), key.strip()):
-            print("[ingest] 仍在使用环境变量采集器凭证，请迁移到采集器台账", flush=True)
+            global _legacy_warned
+            if not _legacy_warned:
+                with _legacy_warn_lock:
+                    if not _legacy_warned:
+                        _legacy_warned = True
+                        print("[ingest] 采集端仍在使用环境变量凭证（本进程仅提示一次），"
+                              "请迁移到采集器台账", flush=True)
             return {"code": "env-legacy", "name": "环境变量凭证",
                     "tenant_allow": [], "legacy": True}
     return None
@@ -1805,7 +1896,7 @@ def ingest_collector(
             if kafka_writer.use_opensearch():
                 try:
                     idx = index_manager.ensure_write_target(os_client, tenant)
-                    helpers.bulk(os_client, [{"_index": idx, "_source": d} for d in part])
+                    es_bulk(os_client, [{"_index": idx, "_source": d} for d in part])
                     os_ok += len(part)
                 except Exception as e:  # noqa: BLE001
                     errors.append(f"opensearch[{kafka_tenant}]: {e}")

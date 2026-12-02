@@ -1,6 +1,6 @@
 // 日志空间管理（真实数据，无演示值）
 // nginx /api/system/storage/* → system-service
-// 后端取数：OpenSearch _cat/indices（体积/文档数/health/创建时间）、
+// 后端取数：Elasticsearch _cat/indices（体积/文档数/health/创建时间）、
 //            _cluster/stats（节点卷容量）、date_histogram（趋势）、delete_by_query（清理），
 //            PostgreSQL storage_config / tenant_quotas / storage_snapshots。
 import axios from 'axios'

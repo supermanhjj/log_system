@@ -240,25 +240,24 @@ const topoLayout = computed(() => {
   groups.forEach((g, idx) => {
     const x = groups.length === 1 ? W / 2 : left + idx * ((right - left) / span)
     g.items.sort((a, b) => a.label.localeCompare(b.label, 'zh-CN'))
-    // 灰色可选节点（未部署/待机）统一放在该列最上方，像 ClickHouse 一样
-    // 与其它灰色节点平行展示；正在使用的节点不占用这条上部带。
-    const isOptional = (n) => n.status === 'unknown' && n.meta?.active === false && !hasEdge(n.id)
+    // 未参与当前链路的组件（未部署/未启用/待机，界面上是灰色）统一压在
+    // 该列最上方的一条"可选能力"带里，活动节点从它下方开始排；
+    // 这样主链路始终从顶部干净地往下走，不会被灰节点插在中间打断。
+    const isOptional = (n) => n.meta?.active === false && !hasEdge(n.id)
     const optional = g.items.filter(isOptional)
     const active = g.items.filter((n) => !optional.includes(n))
+    const optionalY = (i) => 62 + i * 46
+    const activeTop = optional.length ? 62 + optional.length * 46 + 52 : 62
+    const activeBottom = H - 46
     g.items.forEach((n) => {
       let y
       if (optional.includes(n)) {
-        y = 62 + optional.indexOf(n) * 40
-      } else if (g.key === 'compute' && optional.length && active.length === 1) {
-        // 计算列有“内置计算 + 可选 Flink”时，活动计算放在中部，
-        // 避开 Agent→Redis 的底部横向连线。
-        y = H * 0.62
-      } else if (optional.length && active.length) {
-        const i = active.indexOf(n)
-        y = active.length === 1 ? H * 0.62 : 140 + (i * (H - 210)) / (active.length - 1)
+        y = optionalY(optional.indexOf(n))
       } else {
         const i = active.indexOf(n)
-        y = active.length === 1 ? H / 2 : 62 + (i * (H - 96)) / (active.length - 1)
+        y = active.length === 1
+          ? (activeTop + activeBottom) / 2
+          : activeTop + (i * (activeBottom - activeTop)) / (active.length - 1)
       }
       const r = n.layer === 'web' ? 24 : (n.layer === 'storage' ? 20 : (n.layer === 'collector' ? 14 : 17))
       nodes.push({

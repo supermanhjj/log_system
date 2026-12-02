@@ -435,7 +435,7 @@ onBeforeUnmount(() => {
 {{ storageCapacity.scopeText }}索引 {{ storageCapacity.indexCount }} 个 ·
             文档 {{ storageCapacity.docs.toLocaleString() }} 条 · {{ storageCapSource }}
           </template>
-          <template v-else>容量数据暂不可用（OpenSearch 未连通或当前角色无存储查看权限）</template>
+          <template v-else>容量数据暂不可用（Elasticsearch 未连通或当前角色无存储查看权限）</template>
         </p>
       </el-card>
     </section>

@@ -10,10 +10,10 @@
 - 这里只管「管理面 CRUD」；登录、JWT 签发在 auth-service。两者共用 JWT_SECRET，
   本服务在每个管理接口上自行校验 Token 并现查 permissions，做到改权限后实时生效。
 - 不伪造数据：用户列表、角色成员数、审计日志全部来自 PostgreSQL 真实记录；
-  日志空间容量/索引/配额来自 OpenSearch 与 PostgreSQL 真实取数（见 storage.py）。
+  日志空间容量/索引/配额来自 Elasticsearch 与 PostgreSQL 真实取数（见 storage.py）。
   密码只存 bcrypt 哈希，任何接口都不返回哈希值。
 - 系统参数目前是「登记 + 校验」层能力，日志保留天数已与日志空间配置联动，
-  其余参数（检索上限等）尚未反向驱动 OpenSearch 与检索网关，属后续接入项。
+  其余参数（检索上限等）尚未反向驱动 Elasticsearch 与检索网关，属后续接入项。
 """
 import csv
 import io
@@ -482,7 +482,7 @@ def reset_password(
 # 商用口径要点：
 # 1. tenants 表是**全系统租户的唯一真源**：前端下拉、各查询服务路由、采集端归属
 #    都以它为准；新增租户不再改代码，只需在本页登记。
-# 2. 租户编码（code）直接决定 OpenSearch 索引名 logs-<code>，是隔离边界，
+# 2. 租户编码（code）直接决定 Elasticsearch 索引名 logs-<code>，是隔离边界，
 #    创建后不可修改（改名只改 display name）。
 # 3. 保护性约束：编码唯一且不可用保留字；有用户/有日志数据的租户不可删除；
 #    不允许停用或删除当前登录租户（避免把自己锁在门外）。
@@ -725,7 +725,7 @@ def create_tenant(
                           request.client.host if request.client else ""))
     return {"ok": True, "code": code, "index": f"logs-{code}",
             "message": f"租户「{name}」已创建，日志索引 logs-{code} 已就绪" if index_ok
-                       else f"租户「{name}」已创建，但索引 logs-{code} 创建失败，请检查 OpenSearch"}
+                       else f"租户「{name}」已创建，但索引 logs-{code} 创建失败，请检查 Elasticsearch"}
 
 
 @app.put("/tenants/{code}")
@@ -1117,7 +1117,7 @@ def export_audit(
 def _index_rollover_loop() -> None:
     """跨天索引滚动后台任务（每 5 分钟）。
 
-    为什么必须独立存在：稳态切换后 ingest 只写 Kafka，不再触达 OpenSearch，
+    为什么必须独立存在：稳态切换后 ingest 只写 Kafka，不再触达 Elasticsearch，
     写别名就没人维护了。若不滚动，写别名一直指向昨天的索引，ISM 一到保留期
     把昨天索引删掉，Flink 写入立即全部失败且日志无处可去。
     幂等，重跑无副作用；失败只打印，不影响管理服务正常运行。
@@ -1135,8 +1135,31 @@ def _index_rollover_loop() -> None:
         time.sleep(300)
 
 
+def _retention_bootstrap_loop() -> None:
+    """启动后把保留策略绑到存量日期索引，成功一次即退出。
+
+    为什么重试：冷启动时 Elasticsearch 可能还没就绪，一次失败就放弃会让
+    存量索引永远不被 ILM 托管——界面上保留期已配置，数据却一条都不删。
+    """
+    from .storage import apply_detail_retention, read_config
+
+    time.sleep(5)  # 等 init_db() 建完 storage_config
+    while True:
+        try:
+            cfg = read_config()
+            applied = apply_detail_retention(int(cfg["retainDays"]))
+            print(f"[retention] ILM 已生效：{applied}", flush=True)
+            return
+        except Exception as e:  # noqa: BLE001
+            print(f"[retention] 保留策略绑定失败，60s 后重试："
+                  f"{type(e).__name__}: {str(e)[:160]}", flush=True)
+            time.sleep(60)
+
+
 @app.on_event("startup")
 def on_startup() -> None:
     init_db()
     threading.Thread(target=_index_rollover_loop, name="index-rollover",
+                     daemon=True).start()
+    threading.Thread(target=_retention_bootstrap_loop, name="retention-bootstrap",
                      daemon=True).start()

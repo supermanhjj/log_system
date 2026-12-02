@@ -1,8 +1,7 @@
-"""PPL → Elasticsearch DSL 转译层（ES 双引擎改造）。
+"""PPL → Elasticsearch DSL 转译层（ES 7 / ES 8 唯一检索路径）。
 
-背景：RuiLog 原生检索走 OpenSearch 的 PPL 插件（/_plugins/_ppl）。阿里云 ES、
-以及多数云上 Elasticsearch 7/8 没有该插件，检索框的 PPL 语句必须由应用层翻译成
-ES DSL 才能跨云执行。
+背景：检索框与智能检索产出的是 PPL 语句，而 Elasticsearch 7/8 都没有 PPL 插件，
+统一由本模块翻译成 DSL 再走 _search，保证同一套语句在两代引擎上行为一致。
 
 支持的命令子集（与 ChatPPL 规则白名单一致）：
     source / where / fields / stats / sort / head
@@ -12,7 +11,7 @@ ES DSL 才能跨云执行。
 设计约束：
 1. 只读：本模块不生成任何写请求，索引名由调用方按租户强制指定。
 2. 语义对齐：时间字段 @timestamp 一律按 date range 处理，字面量保持 ISO8601。
-3. 结果形态与 OpenSearch PPL 一致（schema/datarows/total），前端无需改动。
+3. 结果形态与 Elasticsearch PPL 一致（schema/datarows/total），前端无需改动。
 """
 
 from __future__ import annotations
@@ -239,7 +238,7 @@ class _WhereParser:
         if val_tok[0] == "id" and self._next_is_lparen():
             # 时间/日期字面量：timestamp('2026-11-26T17:33:06+08:00') / date('...')
             # 告警关联查询按 ISO（带本地偏移）生成，这里取括号内字符串原样交给 range 查询，
-            # ES 与 OpenSearch 都能按绝对时刻解析。
+            # ES 与 Elasticsearch 都能按绝对时刻解析。
             if val_tok[1].lower() not in {"timestamp", "date", "datetime"}:
                 raise PPLSyntaxError(f"不支持的函数 {val_tok[1]!r}")
             self.take()                       # (
@@ -468,7 +467,7 @@ def _parse_stats(body: str) -> Dict[str, Any]:
 
     # 时间粒度：span(@timestamp, 5m) → date_histogram。
     # 只支持「span 单独作为维度」：混着普通字段分组需要嵌套聚合，
-    # 语义容易和 OpenSearch PPL 产生偏差，宁可明确拒绝也不给错结果。
+    # 语义容易和 Elasticsearch PPL 产生偏差，宁可明确拒绝也不给错结果。
     span = None
     for d in dims:
         m_span = _SPAN_RE.fullmatch(d)
@@ -555,7 +554,7 @@ def _split_top(text: str, sep: str) -> List[str]:
 
 
 # ---------------------------------------------------------------------------
-# 4. 结果还原：ES 响应 → OpenSearch PPL 形态
+# 4. 结果还原：ES 响应 → Elasticsearch PPL 形态
 # ---------------------------------------------------------------------------
 _FIELD_TYPE_MAP = {
     "@timestamp": "timestamp",

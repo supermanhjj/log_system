@@ -24,15 +24,19 @@ class _FakeResponse:
 def pql_harness(monkeypatch):
     monkeypatch.setattr(main, "tenant_directory", lambda: DIRECTORY)
 
-    def fake_post(url, json=None, timeout=None):
-        SENT["stmt"] = json["query"]
-        return _FakeResponse({
+    # ES 7/8 都没有 PPL 插件，/pql 统一走 _pql_via_es（PPL→DSL）。
+    # 这里在翻译前拦一层，只校验服务端强制重写后的语句；DSL 翻译由 ppl_es 自己的用例覆盖。
+    def fake_via_es(stmt, index, tenant, directory):
+        SENT["stmt"] = stmt
+        return main.localize_tenant_columns({
             "schema": [{"name": "tenant_id"}, {"name": "count"}],
             "datarows": [["i6000", 3]],
             "total": 1,
-        })
+            "tenant": tenant,
+            "index": index,
+        }, directory)
 
-    monkeypatch.setattr(main.httpx, "post", fake_post)
+    monkeypatch.setattr(main, "_pql_via_es", fake_via_es)
     return SENT
 
 

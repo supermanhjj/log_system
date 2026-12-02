@@ -133,7 +133,7 @@ def test_collect_health_summary_and_group_order(monkeypatch):
     monkeypatch.setattr(monitor, "SERVICES", [])
     fake = {
         "_check_pg": lambda: monitor._data_item("pg", "PostgreSQL", "数据层", "fail", "挂了", 1.0),
-        "_check_os": lambda: monitor._data_item("os", "OpenSearch", "数据层", "ok", "正常", 1.0),
+        "_check_os": lambda: monitor._data_item("es", "Elasticsearch", "数据层", "ok", "正常", 1.0),
         "_check_mq": lambda: monitor._data_item("mq", "Kafka", "数据层", "ok", "可达", 1.0),
         "_check_ch": lambda: monitor._data_item("ch", "ClickHouse", "数据层", "warn", "慢", 1.0),
         "_check_redis": lambda: monitor._data_item("redis", "Redis", "数据层", "ok", "可达", 1.0),
@@ -149,7 +149,7 @@ def test_collect_health_summary_and_group_order(monkeypatch):
     assert [i["group"] for i in out["items"]][-1] == "计算层"
 
 
-# ---------- OpenSearch 状态映射 ----------
+# ---------- Elasticsearch 状态映射 ----------
 
 def test_os_yellow_is_warn_with_replica_reason(monkeypatch):
     payload = {"status": "yellow", "number_of_nodes": 1, "active_primary_shards": 14, "unassigned_shards": 2}
@@ -215,13 +215,17 @@ def test_clickhouse_when_agg_engine_os_is_standby_not_ok(monkeypatch):
     assert item["standby"] is True and item["deployed"] is True
 
 
-def test_clickhouse_not_probed_as_deployed_when_agg_engine_os_and_unreachable(monkeypatch):
+def test_clickhouse_unreachable_when_agg_engine_os_is_gray_not_deployed(monkeypatch):
     monkeypatch.setattr(monitor, "CH_ACTIVE", False)
     monkeypatch.setattr(monitor, "AGG_ENGINE", "os")
     monkeypatch.setattr(monitor, "_http_json", lambda *a, **k: _probe(ok=False, error="ConnectError"))
     item = monitor._check_ch()
     assert item["enabled"] is False
-    assert item.get("standby") is None
+    assert item["status"] == "unknown"
+    assert item["statusText"] == "未部署（未启用）"
+    assert item.get("standby") is True
+    assert item.get("deployed") is False
+    assert item.get("optional") is True
 
 
 def test_topology_uses_kafka_chain_when_ingest_reports_kafka(monkeypatch):
@@ -234,7 +238,7 @@ def test_topology_uses_kafka_chain_when_ingest_reports_kafka(monkeypatch):
          "detail": "可达", "reason": "", "latencyMs": 1, "kind": "data"},
         {"id": "flink", "name": "Flink", "status": "ok", "statusText": "正常",
          "detail": "1", "reason": "", "latencyMs": 1, "kind": "data"},
-        {"id": "os", "name": "OpenSearch", "status": "ok", "statusText": "正常",
+        {"id": "es", "name": "Elasticsearch", "status": "ok", "statusText": "正常",
          "detail": "green", "reason": "", "latencyMs": 1, "kind": "data"},
     ])
     _topology(lambda: health, [], [], {"total": 42, "hosts": {}, "tenants": {}, "windowMinutes": 15},
@@ -243,8 +247,8 @@ def test_topology_uses_kafka_chain_when_ingest_reports_kafka(monkeypatch):
     labels = {(e["source"], e["target"], e["label"]) for e in topo["edges"]}
     assert ("ingest", "mq", "写入缓冲") in labels
     assert ("mq", "flink", "流式解析") in labels
-    assert ("flink", "os", "写入索引") in labels
-    assert ("ingest", "os", "直接写入") not in labels
+    assert ("flink", "es", "写入索引") in labels
+    assert ("ingest", "es", "直接写入") not in labels
 
 
 def test_topology_uses_direct_chain_when_ingest_reports_direct(monkeypatch):
@@ -254,7 +258,7 @@ def test_topology_uses_direct_chain_when_ingest_reports_direct(monkeypatch):
         {"id": "compute", "name": "内置计算", "status": "ok", "statusText": "正常",
          "detail": "解析管线 active，规则 2 条，累计处理 7 条", "reason": "", "latencyMs": 1,
          "kind": "data", "mode": "active", "rules": 2, "processed": 7, "matched": 7},
-        {"id": "os", "name": "OpenSearch", "status": "ok", "statusText": "正常",
+        {"id": "es", "name": "Elasticsearch", "status": "ok", "statusText": "正常",
          "detail": "green", "reason": "", "latencyMs": 1, "kind": "data"},
     ])
     _topology(lambda: health, [], [], {"total": 7, "hosts": {}, "tenants": {}, "windowMinutes": 15},
@@ -264,8 +268,8 @@ def test_topology_uses_direct_chain_when_ingest_reports_direct(monkeypatch):
     pairs = {(e["source"], e["target"], e["label"]) for e in topo["edges"]}
     assert "compute" in ids
     assert ("ingest", "compute", "解析/归一") in pairs
-    assert ("compute", "os", "明细直写") in pairs
-    assert ("ingest", "os", "明细直写") not in pairs
+    assert ("compute", "es", "明细直写") in pairs
+    assert ("ingest", "es", "明细直写") not in pairs
     assert ("ingest", "kafka") not in pairs
     by_id = {n["id"]: n for n in topo["nodes"]}
     assert by_id["flink"]["status"] == "unknown"
@@ -285,7 +289,7 @@ def test_topology_keeps_flink_as_gray_optional_node_without_jobmanager(monkeypat
         {"id": "flink", "name": "Flink 解析", "status": "unknown", "statusText": "未部署（未启用）",
          "detail": "未部署（未启用）", "reason": "", "latencyMs": 0, "kind": "data",
          "enabled": False, "standby": True, "deployed": False, "optional": True},
-        {"id": "os", "name": "OpenSearch", "status": "ok", "statusText": "正常",
+        {"id": "es", "name": "Elasticsearch", "status": "ok", "statusText": "正常",
          "detail": "green", "reason": "", "latencyMs": 1, "kind": "data"},
     ])
     _topology(lambda: health, [], [], {"total": 7, "hosts": {}, "tenants": {}, "windowMinutes": 15},
@@ -299,24 +303,34 @@ def test_topology_keeps_flink_as_gray_optional_node_without_jobmanager(monkeypat
     assert flinks[0]["meta"]["deployed"] is False
 
 
-def test_topology_omits_clickhouse_when_aggregation_runs_on_es(monkeypatch):
+def test_topology_keeps_clickhouse_as_gray_optional_node_when_not_deployed(monkeypatch):
     monkeypatch.setattr(monitor, "INGEST_STORAGE_MODE", "direct")
     monkeypatch.setattr(monitor, "FLINK_JOBMANAGER", "")
     monkeypatch.setattr(monitor, "CH_ACTIVE", False)
     health = _health_map([
         {"id": "ingest", "name": "接入网关", "status": "ok", "statusText": "正常",
          "detail": "服务运行中；写入模式 direct", "reason": "", "latencyMs": 1, "kind": "service"},
-        {"id": "os", "name": "OpenSearch", "status": "ok", "statusText": "正常",
+        {"id": "es", "name": "Elasticsearch", "status": "ok", "statusText": "正常",
          "detail": "green", "reason": "", "latencyMs": 1, "kind": "data"},
+        {"id": "ch", "name": "ClickHouse", "status": "unknown", "statusText": "未部署（未启用）",
+         "detail": "未部署（AGG_ENGINE=os，聚合走 ES）", "reason": "", "latencyMs": 0,
+         "kind": "data", "enabled": False, "standby": True, "deployed": False, "optional": True},
     ])
     _topology(lambda: health, [], [], {"total": 7, "hosts": {}, "tenants": {}, "windowMinutes": 15},
               {"exists": True, "rows": []})
     topo = monitor.build_topology("all")
-    ids = {n["id"] for n in topo["nodes"]}
-    assert "ch" not in ids
-    assert "flink" in ids
-    assert "consumer" not in ids
-    assert not any(e["target"] == "ch" for e in topo["edges"])
+    by_id = {n["id"]: n for n in topo["nodes"]}
+    assert "ch" in by_id
+    ch = by_id["ch"]
+    assert ch["layer"] == "storage"
+    assert ch["status"] == "unknown"
+    assert ch["label"] == "ClickHouse（未部署）"
+    assert ch["meta"]["active"] is False
+    assert ch["meta"]["deployed"] is False
+    assert ch["meta"]["optional"] is True
+    assert "flink" in by_id
+    assert "consumer" not in by_id
+    assert not any(e["source"] == "ch" or e["target"] == "ch" for e in topo["edges"])
 
 
 def test_topology_keeps_unhealthy_flink_visible_instead_of_fallback_consumer(monkeypatch):
@@ -330,7 +344,7 @@ def test_topology_keeps_unhealthy_flink_visible_instead_of_fallback_consumer(mon
          "detail": "可达", "reason": "", "latencyMs": 1, "kind": "data"},
         {"id": "flink", "name": "Flink JobManager", "status": "warn", "statusText": "警告",
          "detail": "探活失败", "reason": "连接拒绝", "latencyMs": 1, "kind": "data"},
-        {"id": "os", "name": "OpenSearch", "status": "ok", "statusText": "正常",
+        {"id": "es", "name": "Elasticsearch", "status": "ok", "statusText": "正常",
          "detail": "green", "reason": "", "latencyMs": 1, "kind": "data"},
     ])
     _topology(lambda: health, [], [], {"total": 7, "hosts": {}, "tenants": {}, "windowMinutes": 15},
@@ -374,7 +388,7 @@ def _diagnose_env(monkeypatch, agents, recent=None, creds=1, ns=("i6000-01",), h
          "detail": "服务运行中；写入模式 kafka", "reason": "", "latencyMs": 1, "kind": "service"},
         {"id": "kafka", "name": "Kafka", "status": "ok", "statusText": "正常",
          "detail": "可达", "reason": "", "latencyMs": 1, "kind": "data"},
-        {"id": "os", "name": "OpenSearch", "status": "ok", "statusText": "正常",
+        {"id": "es", "name": "Elasticsearch", "status": "ok", "statusText": "正常",
          "detail": "green", "reason": "", "latencyMs": 1, "kind": "data"},
         {"id": "web", "name": "Web", "status": "ok", "statusText": "正常",
          "detail": "运行中", "reason": "", "latencyMs": 1, "kind": "service"},
