@@ -91,6 +91,7 @@ const ROLE_HINTS = {
 const regionOptions = computed(() => [...new Set(tableData.value.map((x) => x.region).filter((r) => r && r !== '—'))])
 const typeOptions = computed(() => ['自动发现', ...INGEST_TYPES])
 const CAP_LABELS = {
+  elasticsearch: 'Elasticsearch',
   opensearch: 'Elasticsearch',
   postgres: 'PostgreSQL',
   agentService: '管控服务',
@@ -102,7 +103,7 @@ const capItems = computed(() => {
   const raw = meta.value.capabilities || {}
   const items = []
 
-  for (const key of ['opensearch', 'postgres']) {
+  for (const key of ['elasticsearch', 'postgres']) {
     if (key in raw) items.push({ key, label: CAP_LABELS[key], ok: !!raw[key], endpoint: '' })
   }
 

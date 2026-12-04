@@ -148,7 +148,7 @@ async function saveConfig() {
         shrinkAgg ? cfgForm.aggregateRetainDays : old.aggregateRetainDays,
       )
       const impact = await getRetentionImpact(target)
-      const os = impact.opensearch || {}
+      const os = impact.elasticsearch || impact.opensearch || {}
       const ch = impact.clickhouse || {}
       const num = (v) => (v == null ? '不可得' : Number(v).toLocaleString('zh-CN'))
       const size = (v) => (v == null ? '不可得' : (v / 1024 ** 3).toFixed(1) + ' GB')

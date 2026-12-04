@@ -88,7 +88,8 @@ def init_db() -> None:
                 """
             )
     except Exception as e:  # noqa: BLE001
-        print(f"[search-service] init_db skipped: {e}", flush=True)
+        log.warning(f"数据库初始化跳过（表可能已存在或数据库暂不可用）：{type(e).__name__}: {e}",
+            extra={"event": "search.init_db.skipped", "status": 500})
 
 
 @app.on_event("startup")
@@ -159,7 +160,8 @@ def _ensure_metrics_index(idx: str) -> None:
                   timeout=5, verify=SEARCH_VERIFY_CERTS)
     # 400 = 已存在；其他错误交给写入阶段暴露，但不再重复建索引
     if r.status_code >= 400 and "already_exists" not in r.text:
-        print(f"[search-service] metrics index create failed: {r.status_code} {r.text[:200]}", flush=True)
+        log.warning(f"检索指标索引创建失败：HTTP {r.status_code}，{r.text[:200]}",
+            extra={"event": "search.metrics.index_failed", "status": r.status_code})
     _metrics_ready.add(idx)
 
 
@@ -184,7 +186,8 @@ def record_search_metric(tenant: str, indices: str, kind: str, latency_ms: float
             headers=_search_headers(), timeout=5, verify=SEARCH_VERIFY_CERTS,
         )
     except Exception as e:  # noqa: BLE001
-        print(f"[search-service] metrics write skipped: {e}", flush=True)
+        log.warning(f"检索指标写入跳过（不影响检索结果）：{type(e).__name__}: {e}",
+            extra={"event": "search.metrics.write_skipped", "status": 500})
 
 
 def to_local(ts):
@@ -503,7 +506,8 @@ def source_aliases(tenant: Optional[str]) -> Dict[str, str]:
                 )
             return {r["source_key"]: r["display_name"] for r in cur.fetchall()}
     except Exception as e:  # noqa: BLE001
-        print(f"[search-service] source_aliases skipped: {e}", flush=True)
+        log.warning(f"数据源别名加载跳过（使用内置映射）：{type(e).__name__}: {e}",
+            extra={"event": "search.aliases.skipped", "status": 500})
         return {}
 
 
@@ -604,11 +608,12 @@ def query(req: QueryReq, background: BackgroundTasks,
             total = _hit_total(resp)
         cost = round((time.perf_counter() - t0) * 1000, 1)
         background.add_task(record_search_metric, tenant, idx, "query", cost, True)
-        # 关键位置：查了哪个租户的哪个索引、命中多少条、花多久
+        # 检索留痕：谁在什么时间、用什么条件查了哪个租户，命中多少
+        q_desc = f"过滤={req.filters or '无'}，时间={req.timeRange or '默认'}"
         log_biz.info(
-            "search.query",
+            f"检索成功：租户 {tenant}，条件 {q_desc}，命中 {total} 条，耗时 {round(cost, 1)}ms",
             extra={"event": "search.query", "index": idx, "tenant": tenant,
-                   "hits": total, "duration_ms": cost},
+                   "status": 200, "hits": total, "duration_ms": cost},
         )
         code2name = {str(t.get("code")): str(t.get("name")) for t in tenant_directory()}
         aliases = source_aliases(tenant)
@@ -625,10 +630,10 @@ def query(req: QueryReq, background: BackgroundTasks,
         cost = round((time.perf_counter() - t0) * 1000, 1)
         background.add_task(record_search_metric, tenant, idx, "query", cost, False)
         log_biz.error(
-            "search.query.failed",
+            f"检索失败：租户 {tenant}，条件 过滤={req.filters or '无'}，原因 {type(e).__name__}: {e}",
             exc_info=e,
             extra={"event": "search.query.failed", "index": idx, "tenant": tenant,
-                   "duration_ms": cost, "reason": f"{type(e).__name__}: {e}"[:200]},
+                   "status": 502, "duration_ms": cost, "reason": f"{type(e).__name__}: {e}"[:200]},
         )
         raise HTTPException(status_code=502, detail=f"opensearch error: {e}")
 
@@ -684,8 +689,8 @@ def pql(req: PqlReq, background: BackgroundTasks,
     except Exception as e:  # noqa: BLE001
         background.add_task(record_search_metric, tenant, idx, "pql",
                             (time.perf_counter() - t0) * 1000, False)
-        log.error("search.ppl.failed", exc_info=e, extra={
-            "event": "search.ppl.failed", "index": idx,
+        log.error(f"检索失败：PPL 语句 {stmt[:120]}，原因 {type(e).__name__}: {e}", exc_info=e, extra={
+            "event": "search.ppl.failed", "index": idx, "status": 502,
             "duration_ms": round((time.perf_counter() - t0) * 1000, 1),
             "reason": f"{type(e).__name__}: {e}"[:200]})
         raise HTTPException(status_code=502, detail=f"ppl error: {e}")

@@ -15,6 +15,7 @@
 - 系统参数目前是「登记 + 校验」层能力，日志保留天数已与日志空间配置联动，
   其余参数（检索上限等）尚未反向驱动 Elasticsearch 与检索网关，属后续接入项。
 """
+import logging
 import csv
 import io
 import secrets
@@ -41,6 +42,7 @@ from .db import (
     to_cst_str,
 )
 from .security import (
+
     PWD_RULE,
     client_ip,
     current_user,
@@ -49,6 +51,8 @@ from .security import (
     perms_for_role,
     require,
 )
+
+log = logging.getLogger(__name__)
 from .monitor import router as monitor_router
 from . import platform_health
 from .storage import router as storage_router
@@ -547,7 +551,8 @@ def tenant_index_stats() -> Dict[str, Dict[str, int]]:
             cur["docs"] += int(ix.get("docs") or 0)
         return stats
     except Exception as e:  # noqa: BLE001
-        print(f"[system-service] tenant_index_stats skipped: {e}", flush=True)
+        log.warning(f"租户索引统计读取失败：{type(e).__name__}: {e}",
+            extra={"event": "system.tenant_index_stats.failed", "status": 500})
         return {}
 
 
@@ -1140,9 +1145,11 @@ def _index_rollover_loop() -> None:
         try:
             result = ensure_all_tenant_indices()
             if result["ok"] != result["total"]:
-                print(f"[index-rollover] 部分租户索引未就绪：{result}", flush=True)
+                log.warning(f"部分租户索引未就绪（{result}），5 分钟后重试",
+            extra={"event": "system.index_rollover.partial", "status": 503})
         except Exception as e:  # noqa: BLE001
-            print(f"[index-rollover] failed: {e}", flush=True)
+            log.warning(f"租户索引巡检失败，5 分钟后重试：{type(e).__name__}: {e}",
+            extra={"event": "system.index_rollover.failed", "status": 500})
         time.sleep(300)
 
 
@@ -1159,11 +1166,12 @@ def _retention_bootstrap_loop() -> None:
         try:
             cfg = read_config()
             applied = apply_detail_retention(int(cfg["retainDays"]))
-            print(f"[retention] ILM 已生效：{applied}", flush=True)
+            log.info(f"保留策略已绑定到存量索引：{applied}",
+            extra={"event": "system.retention.ok", "status": 200})
             return
         except Exception as e:  # noqa: BLE001
-            print(f"[retention] 保留策略绑定失败，60s 后重试："
-                  f"{type(e).__name__}: {str(e)[:160]}", flush=True)
+            log.warning(f"保留策略绑定失败，60 秒后重试：{type(e).__name__}: {str(e)[:160]}",
+                  extra={"event": "system.retention.failed", "status": 503})
             time.sleep(60)
 
 

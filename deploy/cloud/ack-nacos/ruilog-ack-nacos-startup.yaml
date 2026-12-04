@@ -546,7 +546,7 @@ spec:
           , \"require\")\nfor _ in range(120):\n    try:\n        c = pymysql.connect(**kwargs)\
           \ if is_mysql else psycopg2.connect(**kwargs)\n        cur = c.cursor();\
           \ cur.execute(\"SELECT 1 FROM namespace_tenant LIMIT 1\"); cur.fetchall()\n\
-          \        c.close(); print(\"tenant map ready\"); break\n    except Exception:\n\
+          \        c.close(); break\n    except Exception:\n\
           \        time.sleep(3)\nelse:\n    raise SystemExit(\"tenant map timeout\"\
           )\n"
 ---

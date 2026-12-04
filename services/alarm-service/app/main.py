@@ -61,8 +61,10 @@ import sys as _log_sys
 _LOG_SERVICES_DIR = _log_os.path.dirname(_log_os.path.dirname(_log_os.path.dirname(_log_os.path.abspath(__file__))))
 if _LOG_SERVICES_DIR not in _log_sys.path:
     _log_sys.path.insert(0, _LOG_SERVICES_DIR)
-from log_setup import setup_logging, install_http_logging  # noqa: E402
+from log_setup import setup_logging, install_http_logging, get_logger  # noqa: E402
 setup_logging("alarm-service")
+log_biz = get_logger("alarm.rule")
+_ANALYSIS_LOG_TS: Dict[str, float] = {}
 
 log = logging.getLogger(__name__)
 
@@ -251,7 +253,8 @@ def init_db() -> None:
         _cleanup_legacy_default_rules()
     except Exception as e:  # noqa: BLE001
         # 开发期 PG 暂不可用时降级：服务仍可启动，规则/事件接口会返回明确错误
-        print(f"[alarm-service] init_db skipped: {e}", flush=True)
+        log.warning(f"数据库初始化跳过（表可能已存在或数据库暂不可用）：{type(e).__name__}: {e}",
+            extra={"event": "alarm.init_db.skipped", "status": 500})
         traceback.print_exc()
 
 
@@ -387,7 +390,8 @@ def _seed_multiclass_rules() -> None:
                 params,
             )
         except Exception as e:  # noqa: BLE001
-            print(f"[alarm-service] seed multiclass template failed ({s['name']}): {e}", flush=True)
+            log.warning(f"分类告警模板初始化失败（{s['name']}）：{type(e).__name__}: {e}",
+            extra={"event": "alarm.seed.failed", "status": 500})
     # 定点迁移：早期「认证失败激增」把条件固定成 source_type=auth（旧采集端的
     # auth 分类）。上 K8s 后系统日志统一是 syslog，该分类不再存在，规则永不命中。
     # 只在条件仍是旧值时改，运营侧手工改过的不动。
@@ -399,7 +403,8 @@ def _seed_multiclass_rules() -> None:
                AND match_source_type = 'auth'
         """)
     except Exception as e:  # noqa: BLE001
-        print(f"[alarm-service] migrate auth template failed: {e}", flush=True)
+        log.warning(f"鉴权类告警模板迁移失败：{type(e).__name__}: {e}",
+            extra={"event": "alarm.migrate.auth_failed", "status": 500})
 
 
 # ---------------------------------------------------------------------------
@@ -445,7 +450,8 @@ def _migrate_platform_rules_to_templates() -> None:
     try:
         platform = pg_query("SELECT * FROM alarm_rules WHERE tenant='all' ORDER BY id")
     except Exception as e:  # noqa: BLE001
-        print(f"[alarm-service] migrate platform rules abort: {e}", flush=True)
+        log.error(f"平台告警规则迁移中止，旧规则保留待下次重试：{type(e).__name__}: {e}",
+            extra={"event": "alarm.migrate.abort", "status": 500})
         return
     if not platform:
         return
@@ -475,17 +481,19 @@ def _migrate_platform_rules_to_templates() -> None:
                 },
             )
         except Exception as e:  # noqa: BLE001
-            print(f"[alarm-service] migrate platform rule to template failed (id={r['id']}): {e}", flush=True)
+            log.warning(f"平台告警规则迁移失败（id={r['id']}）：{type(e).__name__}: {e}",
+            extra={"event": "alarm.migrate.rule_failed", "status": 500})
 
     try:
         tenants = [row["code"] for row in pg_query(
             "SELECT code FROM tenants WHERE enabled ORDER BY id"
         )]
     except Exception as e:  # noqa: BLE001
-        print(f"[alarm-service] copy platform rules skipped (tenants unavailable): {e}", flush=True)
+        log.warning(f"租户清单不可用，跳过平台规则复制：{type(e).__name__}: {e}",
+            extra={"event": "alarm.copy.skipped", "status": 503})
         return
     if not tenants:
-        print("[alarm-service] copy platform rules skipped: no enabled tenants", flush=True)
+        log.info("没有启用的租户，跳过平台告警规则复制", extra={"event": "alarm.copy.no_tenant", "status": 200})
         return
 
     failed = False
@@ -524,18 +532,19 @@ def _migrate_platform_rules_to_templates() -> None:
                 _rekey_event_states(tenant, r["id"], new_rule_id)
             except Exception as e:  # noqa: BLE001
                 failed = True
-                print(
-                    f"[alarm-service] copy platform rule failed "
-                    f"(tenant={tenant}, id={r['id']}): {e}",
-                    flush=True,
+                log.warning(
+                    f"平台告警规则复制失败（租户 {tenant}，规则 id {r['id']}）：{type(e).__name__}: {e}",
+                    extra={"event": "alarm.copy.rule_failed", "status": 500, "tenant": tenant},
                 )
     if failed:
         # 复制不完整时保留旧记录，下一次启动继续迁移，避免静默丢告警。
-        print("[alarm-service] platform rules kept because copy was incomplete", flush=True)
+        log.error("平台告警规则复制不完整，已保留旧规则待下次启动重试",
+            extra={"event": "alarm.copy.incomplete", "status": 500})
         return
     pg_exec("DELETE FROM alarm_rules WHERE tenant='all'")
     _EVAL_CACHE.clear()
-    print(f"[alarm-service] migrated {len(platform)} platform rules to templates", flush=True)
+    log.info(f"平台告警规则迁移完成，共 {len(platform)} 条",
+            extra={"event": "alarm.migrate.ok", "status": 200, "count": len(platform)})
 
 
 def _cleanup_legacy_default_rules() -> None:
@@ -549,9 +558,11 @@ def _cleanup_legacy_default_rules() -> None:
         rows = pg_query("DELETE FROM alarm_rules WHERE tenant='default' RETURNING id")
         if rows:
             _EVAL_CACHE.clear()
-            print(f"[alarm-service] removed {len(rows)} legacy default rules", flush=True)
+            log.info(f"清理历史默认告警规则 {len(rows)} 条",
+            extra={"event": "alarm.cleanup.ok", "status": 200})
     except Exception as e:  # noqa: BLE001
-        print(f"[alarm-service] cleanup legacy default rules skipped: {e}", flush=True)
+        log.warning(f"历史默认规则清理跳过：{type(e).__name__}: {e}",
+            extra={"event": "alarm.cleanup.failed", "status": 500})
 
 
 # ---------------------------------------------------------------------------
@@ -685,7 +696,7 @@ def evaluate_rule(rule: Dict[str, Any], idx: str, now: int) -> Optional[Dict[str
     try:
         cnt = int(os_client.count(index=idx, body={"query": query}).get("count", 0))
     except Exception as e:  # noqa: BLE001
-        log.error("alarm.rule.count_failed", exc_info=e, extra={
+        log.error(f"告警分析失败：规则「{rule.get('name')}」统计索引 {idx} 出错，原因 {type(e).__name__}: {e}", exc_info=e, extra={
             "event": "alarm.rule.count_failed", "rule_id": rule.get("id"),
             "index": idx, "reason": f"{type(e).__name__}: {e}"[:200]})
         raise HTTPException(status_code=502, detail=f"opensearch count error: {e}")
@@ -716,7 +727,7 @@ def evaluate_rule(rule: Dict[str, Any], idx: str, now: int) -> Optional[Dict[str
         agg = os_client.search(index=idx, body=body)
         sample = os_client.search(index=idx, body=sample_body)
     except Exception as e:  # noqa: BLE001
-        log.error("alarm.rule.query_failed", exc_info=e, extra={
+        log.error(f"告警分析失败：规则「{rule.get('name')}」取样例日志出错，原因 {type(e).__name__}: {e}", exc_info=e, extra={
             "event": "alarm.rule.query_failed", "rule_id": rule.get("id"),
             "index": idx, "reason": f"{type(e).__name__}: {e}"[:200]})
         raise HTTPException(status_code=502, detail=f"opensearch search error: {e}")
@@ -735,7 +746,7 @@ def evaluate_rule(rule: Dict[str, Any], idx: str, now: int) -> Optional[Dict[str
         scope = LOG_CLASS_LABELS.get(rule["match_log_class"], rule["match_log_class"])
         if rule.get("match_source_type"):
             scope = f"{scope} · {rule['match_source_type']}"
-    return {
+    alert = {
         "ruleId": rule["id"],
         "name": rule["name"],
         "level": rule["level"],
@@ -771,6 +782,13 @@ def evaluate_rule(rule: Dict[str, Any], idx: str, now: int) -> Optional[Dict[str
             "raw": src.get("raw") or src.get("log") or src.get("message") or "",
         },
     }
+    log_biz.info(
+        f"告警触发：按规则「{rule['name']}」在 {rule['window_minutes']} 分钟内命中 {cnt} 条"
+        f"（阈值 {rule['threshold']}），级别 {rule['level']}，范围 {scope}",
+        extra={"event": "alarm.fired", "rule_id": rule["id"], "count": cnt,
+               "level_name": rule["level"], "target": rule["name"]},
+    )
+    return alert
 
 
 # 事件判定结果按租户缓存（避免每次刷新都打满 Elasticsearch）
@@ -805,7 +823,8 @@ def source_aliases(tenant: str) -> Dict[str, str]:
             )
         return {r["source_key"]: r["display_name"] for r in rows}
     except Exception as e:  # noqa: BLE001
-        print(f"[alarm-service] source_aliases skipped: {e}", flush=True)
+        log.warning(f"数据源别名加载跳过（使用内置映射）：{type(e).__name__}: {e}",
+            extra={"event": "alarm.aliases.skipped", "status": 500})
         return {}
 
 
@@ -824,6 +843,7 @@ def _closed_event_has_new_hit(state: Dict[str, Any], ev: Dict[str, Any]) -> bool
 
 def build_events(tenant: str) -> List[Dict[str, Any]]:
     """按租户判定告警：只评估该租户自己的规则，平台模板不参与判定。"""
+    _t0 = time.time()
     cached = eval_cache_get(tenant)
     if cached is not None:
         return cached
@@ -844,7 +864,11 @@ def build_events(tenant: str) -> List[Dict[str, Any]]:
         except HTTPException:
             raise
         except Exception as e:  # noqa: BLE001
-            print(f"[alarm-service] rule {r.get('id')} eval error: {e}", flush=True)
+            log_biz.warning(
+                f"告警分析异常：规则「{r.get('name')}」评估失败，已跳过，原因 {type(e).__name__}: {e}",
+                extra={"event": "alarm.eval.failed", "rule_id": r.get("id"),
+                       "status": 500, "reason": f"{type(e).__name__}: {e}"[:200]},
+            )
             continue
         if not ev:
             continue
@@ -887,6 +911,16 @@ def build_events(tenant: str) -> List[Dict[str, Any]]:
         smp["sourceName"] = aliases.get(smp.get("source"), smp.get("source"))
     events.sort(key=lambda e: (e["firstSeenTs"] or 0), reverse=True)
     eval_cache_put(tenant, events)
+    now_s = time.time()
+    if now_s - _ANALYSIS_LOG_TS.get(tenant, 0) >= 60:
+        _ANALYSIS_LOG_TS[tenant] = now_s
+        fired = [e for e in events if e.get("eventType") == "log_rule"]
+        log_biz.info(
+            f"告警分析完成：租户 {tenant}，评估 {len(rules)} 条规则，命中 {len(fired)} 条，"
+            f"累计事件 {len(events)} 条，耗时 {round((time.time() - _t0) * 1000, 1)}ms",
+            extra={"event": "alarm.eval", "tenant": tenant, "count": len(fired),
+                   "status": 200, "rules": len(rules)},
+        )
     return events
 
 
@@ -933,7 +967,8 @@ def build_platform_events(tenant: str) -> List[Dict[str, Any]]:
         )
     except Exception as e:  # noqa: BLE001
         # 表尚未建立或 system-service 未启动时，不能拖垮日志告警列表。
-        print(f"[alarm-service] platform events skipped: {e}", flush=True)
+        log.warning(f"平台自监测事件写入跳过：{type(e).__name__}: {e}",
+            extra={"event": "alarm.platform_events.failed", "status": 500})
         return []
 
     events: List[Dict[str, Any]] = []
@@ -1036,7 +1071,8 @@ def _index_fields(idx: str) -> Dict[str, str]:
     try:
         raw = os_client.indices.get_mapping(index=idx)
     except Exception as e:  # noqa: BLE001
-        print(f"[alarm-service] get_mapping({idx}) failed: {e}", flush=True)
+        log.warning(f"索引字段映射获取失败（{idx}）：{type(e).__name__}: {e}",
+            extra={"event": "alarm.index.mapping_failed", "status": 500})
         return {}
     fields: Dict[str, str] = {}
     for _name, body in (raw or {}).items():
@@ -1682,6 +1718,13 @@ def close_events(req: CloseReq, tenant: Optional[str] = Query(None),
             continue
         set_event_state(tenant, eid, "已恢复", req.handler, req.reason)
         closed += 1
+    if closed:
+        log_biz.info(
+            f"告警消缺：用户 {req.handler or '未署名'} 关闭 {closed} 个告警事件"
+            f"（{'、'.join(req.ids[:10])}{'…' if len(req.ids) > 10 else ''}），原因：{req.reason or '未填写'}",
+            extra={"event": "alarm.closed", "count": closed, "user": req.handler or "-",
+                   "tenant": tenant, "reason": (req.reason or "-")[:200]},
+        )
     return {"ok": True, "closed": closed, "skipped": skipped}
 
 

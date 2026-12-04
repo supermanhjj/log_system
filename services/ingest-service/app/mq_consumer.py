@@ -31,6 +31,24 @@ from . import ch_writer
 from . import index_manager
 
 log = logging.getLogger(__name__)
+
+# 消费成功按分钟汇总成一条，避免每批一条把日志本身变成噪声（也会被采集回采）。
+_CONSUME_SUM = {"batches": 0, "docs": 0, "since": time.time()}
+_FAIL_LOG_TS = [0.0]
+
+
+def _note_consume(n: int) -> None:
+    _CONSUME_SUM["batches"] += 1
+    _CONSUME_SUM["docs"] += n
+    now = time.time()
+    if now - _CONSUME_SUM["since"] < 60:
+        return
+    batches, docs = _CONSUME_SUM["batches"], _CONSUME_SUM["docs"]
+    _CONSUME_SUM.update({"batches": 0, "docs": 0, "since": now})
+    log.info(
+        f"MQ 消费正常：近 60 秒消费 {batches} 批共 {docs} 条",
+        extra={"event": "mq.consume.ok", "status": 200, "count": docs},
+    )
 from . import mq_activemq
 from .es_client import bulk as es_bulk
 from . import mq_rocketmq
@@ -284,6 +302,7 @@ class _RocketConsumer:
                     _write_batch(docs)          # 失败抛异常 → 不提交位点
                     self._commit(broker, queue_id, nxt)
                     offset = nxt
+                    _note_consume(len(docs))
                 elif nxt != offset:
                     offset = nxt
                 else:
@@ -293,8 +312,15 @@ class _RocketConsumer:
                     STATS["failed"] += 1
                     STATS["lastError"] = f"{type(e).__name__}: {e}"[:200]
                     STATS["lastErrTs"] = int(time.time() * 1000)
-                log.error("mq.consume.failed", exc_info=e, extra={
-                    "event": "mq.consume.failed", "reason": f"{type(e).__name__}: {e}"[:200]})
+                now = time.time()
+                if now - _FAIL_LOG_TS[0] >= 30:   # 同因失败 3 秒一轮重试，30 秒记一次
+                    _FAIL_LOG_TS[0] = now
+                    log.error(
+                        f"MQ 消费失败：队列 {queue_id} 拉取/写库出错，将重连重试，原因 {type(e).__name__}: {e}",
+                        exc_info=e,
+                        extra={"event": "mq.consume.failed", "queue": str(queue_id),
+                               "reason": f"{type(e).__name__}: {e}"[:200]},
+                    )
                 self._drop()
                 broker = None
                 time.sleep(3)
@@ -365,13 +391,14 @@ def _start_kafka() -> None:
             try:
                 _write_batch(docs)
                 consumer.commit(asynchronous=False)
+                _note_consume(len(docs))
             except Exception as e:  # noqa: BLE001
                 with _stats_lock:
                     STATS["failed"] += 1
                     STATS["lastError"] = f"{type(e).__name__}: {e}"[:200]
                     STATS["lastErrTs"] = int(time.time() * 1000)
-                log.error("mq.write.failed", exc_info=e, extra={
-                    "event": "mq.write.failed", "count": len(docs),
+                log.error(f"MQ 消费失败：一批 {len(docs)} 条消息写入存储失败，将重试，原因 {type(e).__name__}: {e}", exc_info=e, extra={
+                    "event": "mq.consume.write.failed", "count": len(docs),
                     "reason": f"{type(e).__name__}: {e}"[:200]})
                 time.sleep(3)
     threading.Thread(target=loop, daemon=True, name="mq-consume-kafka").start()
@@ -395,14 +422,20 @@ def start() -> None:
             mq_activemq.ActiveMQConsumer(TOPIC, GROUP, BATCH).start()
         else:
             _start_kafka()
-        print(f"[mq-consumer] started type={MQ_TYPE} topic={TOPIC} group={GROUP}", flush=True)
+        log.info(
+            f"MQ 消费端已启动：类型 {MQ_TYPE}，主题 {TOPIC}，消费组 {GROUP}",
+            extra={"event": "mq.start.ok", "status": 200, "backend": MQ_TYPE},
+        )
     except Exception as e:  # noqa: BLE001  消费端起不来不阻塞接入网关
         with _stats_lock:
             STATS["lastError"] = f"{type(e).__name__}: {e}"[:200]
             STATS["lastErrTs"] = int(time.time() * 1000)
-        log.error("mq.start.failed", exc_info=e, extra={
-            "event": "mq.start.failed", "reason": f"{type(e).__name__}: {e}"[:200]})
-        print(f"[mq-consumer] start failed: {e}", flush=True)
+        log.error(
+            f"MQ 消费启动失败：{MQ_TYPE} 消费端未能启动，原因 {type(e).__name__}: {e}",
+            exc_info=e,
+            extra={"event": "mq.start.failed", "status": 503, "backend": MQ_TYPE,
+                   "reason": f"{type(e).__name__}: {e}"[:200]},
+        )
 
 
 def stop() -> None:

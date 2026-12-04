@@ -126,18 +126,6 @@ data:
         storage.type      filesystem
 
 
-    # web 容器的 nginx access 是纯文本，整行入库看不出任何东西。
-    # 单独一路用 nginx parser 拆字段，服务端再据此生成「GET /api/... → 200 · Chrome」的摘要。
-    [INPUT]
-        Name              tail
-        Path              /var/log/containers/*_ruilog-managed_web-*.log
-        Parser            cri
-        Tag               kube.ruilog-nginx
-        Path_Key          src_file
-        DB                /var/lib/ruilog/ruilog-nginx.db
-        Mem_Buf_Limit     32MB
-        Skip_Long_Lines   On
-        storage.type      filesystem
     [FILTER]
         Name          parser
         Match         kube.ruilog-managed
@@ -154,21 +142,6 @@ data:
         Rename        tenant_id req_tenant
 
 
-    [FILTER]
-        Name          parser
-        Match         kube.ruilog-nginx
-        Key_Name      log
-        Parser        ruilog_nginx_access
-        Reserve_Data  On
-        Preserve_Key  Off
-
-    [FILTER]
-        Name              record_modifier
-        Match             kube.ruilog-nginx
-        Record            log_class business
-        Record            source_type nginx
-        Record            cluster_id ruilog-managed
-        Record            service web
     [FILTER]
         Name              record_modifier
         Match             kube.ruilog-managed

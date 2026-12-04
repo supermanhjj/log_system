@@ -75,14 +75,6 @@ const pageSize = ref(20)
 function onPageSizeChange() { page.value = 1; doSearch() }
 
 const tableData = ref([])
-// 日常访问（2xx 且不慢的页面请求、心跳、探活）默认隐藏：它们能看趋势，
-// 但混在列表和上下文里只会把真正要定位的问题埋掉。
-const hideNoise = ref(true)
-const noiseHidden = ref(0)
-function screenNoise(list) {
-  const arr = list || []
-  return hideNoise.value ? arr.filter((r) => r.signal !== 'noise') : arr
-}
 const total = ref(0)
 const took = ref(0)
 const selectedRows = ref([])
@@ -283,8 +275,7 @@ async function runQuery() {
       searchQuery(payload),
       searchHistogram({ ...payload, interval: effectiveInterval.value }),
     ])
-    noiseHidden.value = (q.hits || []).filter((r) => r.signal === 'noise').length
-    tableData.value = screenNoise(q.hits)
+    tableData.value = q.hits || []
     total.value = q.total
     took.value = q.took_ms
     histogramBuckets.value = h.buckets
@@ -577,8 +568,8 @@ async function loadContext(row) {
     // 与「更多上下文日志」保持同一口径：默认跨来源，勾选「仅同来源」时按 source 过滤
     if (moreSameSource.value && row.source) req.source = row.source
     const res = await searchContext(req)
-    ctxBefore.value = screenNoise(res.before)
-    ctxAfter.value = screenNoise(res.after)
+    ctxBefore.value = res.before || []
+    ctxAfter.value = res.after || []
   } catch (e) {
     ElMessage.error('上下文加载失败：' + (e.response?.data?.detail || e.message))
   } finally {
@@ -985,11 +976,6 @@ watch(
 
         <!-- 关键字/过滤检索模式 -->
         <template v-else>
-          <div class="noise-bar">
-            <el-switch v-model="hideNoise" size="small" @change="runQuery" />
-            <span>隐藏日常访问</span>
-            <span v-if="hideNoise && noiseHidden" class="noise-hint">本页已隐藏 {{ noiseHidden }} 条 2xx 页面请求/心跳</span>
-          </div>
           <div class="batch-bar" v-if="selectedRows.length">
             <span>已选 <strong>{{ selectedRows.length }}</strong> 项</span>
             <span class="batch-actions">
@@ -1349,8 +1335,6 @@ watch(
 .ppl-detail-val { font-family: 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace; font-size: 12px; line-height: 1.6; white-space: pre-wrap; word-break: break-all; }
 
 /* 更多上下文日志框 */
-.noise-bar { display: flex; align-items: center; gap: 8px; margin: 6px 0 10px; font-size: 12px; color: var(--el-text-color-secondary); }
-.noise-hint { color: var(--el-text-color-placeholder); }
 .more-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 10px; }
 .more-toolbar-right { display: flex; align-items: center; gap: 10px; }
 .more-tip { font-size: 12px; color: var(--color-text-3); }

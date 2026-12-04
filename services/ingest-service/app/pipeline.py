@@ -18,6 +18,7 @@
 规则缓存 30 秒：改规则后最多 30 秒全集群生效，避免每条日志都查 PG。
 """
 import fnmatch
+import logging
 import os
 import threading
 import time
@@ -25,6 +26,8 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import log_schema, parsers
+
+log = logging.getLogger(__name__)
 
 MODE = os.getenv("PIPELINE_MODE", "active").strip().lower()
 if MODE not in ("off", "shadow", "active"):
@@ -214,7 +217,7 @@ def process(docs: List[Dict[str, Any]], tenant: str = "",
         rules, pmap = _load()
     except Exception as e:  # noqa: BLE001
         # 数据库不可用时不能让日志断流
-        print(f"[pipeline] 规则加载失败（本批跳过解析）: {e}", flush=True)
+        log.warning(f"解析规则加载失败，本批跳过解析：{type(e).__name__}: {e}", extra={"event": "ingest.rules.load_failed", "status": 503})
         return docs
     if not rules:
         return docs
@@ -223,7 +226,7 @@ def process(docs: List[Dict[str, Any]], tenant: str = "",
         try:
             result = execute_one(doc, rules, pmap)
         except Exception as e:  # noqa: BLE001
-            print(f"[pipeline] 解析异常（保留原记录）: {e}", flush=True)
+            log.warning(f"日志解析异常，已保留原始记录：{type(e).__name__}: {e}", extra={"event": "ingest.parse.failed", "status": 400})
             doc.setdefault("attrs", {})["__parse_error"] = str(e)[:120]
             with _stats_lock:
                 _stats["errors"] += 1

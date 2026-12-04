@@ -44,6 +44,7 @@ from pydantic import BaseModel, Field
 from .authz import current_identity, is_admin, resolve_ingest_tenant, resolve_tenant
 from . import api_pipelines
 from . import index_manager
+from . import source_health
 from . import ch_writer
 from . import mq_consumer
 from . import mq_writer as kafka_writer  # 双协议入口：MQ_TYPE=kafka|rocketmq，接口与旧 kafka_writer 一致
@@ -81,6 +82,8 @@ if _LOG_SERVICES_DIR not in _log_sys.path:
 from log_setup import setup_logging, install_http_logging, get_logger  # noqa: E402
 setup_logging("ingest-service")
 log_biz = get_logger("ingest.batch")
+log = get_logger("ingest.service")
+_MQ_FAIL_LOG_TS = [0.0]
 
 app = FastAPI(title="ingest-service", version="0.5.0")
 install_http_logging(app, "ingest-service")
@@ -182,8 +185,8 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "host_field": "",
     "tenant_field": "",
     "message_field": "",
-    "silence_warn_min": 5,
-    "silence_offline_min": 60,
+    "silence_warn_min": 15,
+    "silence_offline_min": 120,
     "discovery_enabled": True,
     "discovery_days": 30,
 }
@@ -310,7 +313,8 @@ def init_db() -> None:
         # 建表/播种失败不能让服务起不来，但**必须留下完整堆栈**：
         # 只打印 e 的 str（如 "tuple index out of range"）会让"哪条 SQL 挂了"
         # 完全无从定位——这个坑曾导致解析规则播种静默跳过，页面全是空值。
-        print(f"[ingest-service] init_db skipped: {e}", flush=True)
+        log.warning(f"数据库初始化跳过（表可能已存在或数据库暂不可用）：{type(e).__name__}: {e}",
+            extra={"event": "ingest.init_db.skipped", "status": 500})
         traceback.print_exc()
 
 
@@ -321,7 +325,8 @@ def load_settings() -> Dict[str, Any]:
         if rows and isinstance(rows[0]["value"], dict):
             s.update({k: v for k, v in rows[0]["value"].items() if k in DEFAULT_SETTINGS})
     except Exception as e:  # noqa: BLE001
-        print(f"[ingest-service] load_settings fallback: {e}", flush=True)
+        log.warning(f"运行配置读取失败，使用内置默认值：{type(e).__name__}: {e}",
+            extra={"event": "ingest.settings.fallback", "status": 500})
     return s
 
 
@@ -358,7 +363,8 @@ def load_configs(tenant: str) -> Dict[str, Dict[str, Any]]:
             rows = pg_query("SELECT * FROM data_sources WHERE tenant=%s OR tenant='all'", (tenant,))
         return {(r["tenant"], r["source_key"]): r for r in rows}
     except Exception as e:  # noqa: BLE001
-        print(f"[ingest-service] load_configs: {e}", flush=True)
+        log.warning(f"采集配置读取失败：{type(e).__name__}: {e}",
+            extra={"event": "ingest.configs.failed", "status": 500})
         return {}
 
 
@@ -397,7 +403,8 @@ def index_fields(idx: str) -> Dict[str, str]:
     try:
         raw = os_client.indices.get_mapping(index=idx)
     except Exception as e:  # noqa: BLE001
-        print(f"[ingest-service] get_mapping({idx}) failed: {e}", flush=True)
+        log.warning(f"索引字段映射获取失败（{idx}）：{type(e).__name__}: {e}",
+            extra={"event": "ingest.index.mapping_failed", "status": 500})
         return {}
     out: Dict[str, str] = {}
     for _name, body in (raw or {}).items():
@@ -589,13 +596,22 @@ def derive_status(stats: Optional[Dict[str, Any]], cfg: Dict[str, Any],
     if override:
         label = "维护中" if override == "维护中" else "离线"
         return {"status": label, "reason": f"人工置为「{override}」", "manual": True,
-                "health": health_of((stats or {}).get("last1hCount", 0), (stats or {}).get("last7dCount", 0))}
+                "health": health_of((stats or {}).get("last1hCount", 0), (stats or {}).get("last7dCount", 0)),
+                "gapMin": None, "warnMin": None, "offlineMin": None}
     if not stats:
         return {"status": "待接入", "reason": "已登记配置，但索引中尚未检测到该来源的日志",
-                "manual": False, "health": None}
+                "manual": False, "health": None,
+                "gapMin": None, "warnMin": None, "offlineMin": None}
     gap_min = (now_ms() - (stats.get("lastReceiveTs") or 0)) / 60000
     warn = cfg.get("silenceWarnMin") or settings["silence_warn_min"]
     offline = cfg.get("silenceOfflineMin") or settings["silence_offline_min"]
+    # 低频来源（近 7 天日均不足 20 条）按天级窗口判定：
+    # auth / ai / dashboard 这类只在关键动作时写日志，用分钟级阈值必然长期误报。
+    daily = (stats.get("last7dCount") or 0) / 7.0
+    low_freq = daily < 20
+    if low_freq:
+        warn = max(warn, 1440)      # 24 小时
+        offline = max(offline, 4320)  # 72 小时
     health = health_of(stats.get("last1hCount", 0), stats.get("last7dCount", 0))
     if gap_min <= warn:
         label, reason = "运行中", f"{max(0, round(gap_min, 1))} 分钟前有日志写入"
@@ -605,18 +621,22 @@ def derive_status(stats: Optional[Dict[str, Any]], cfg: Dict[str, Any],
         label, reason = "告警中", f"已静默 {round(gap_min, 1)} 分钟（告警阈值 {warn} 分钟）"
     else:
         label, reason = "异常", f"已静默 {round(gap_min, 1)} 分钟（异常阈值 {offline} 分钟）"
-    return {"status": label, "reason": reason, "manual": False, "health": health}
+    if low_freq and label != "运行中":
+        reason += f"；低频来源（近 7 天日均 {round(daily, 1)} 条，按天级阈值判定）"
+    return {"status": label, "reason": reason, "manual": False, "health": health,
+            "gapMin": round(gap_min, 1), "warnMin": warn, "offlineMin": offline}
 
 
-def merge_sources(tenant: str, settings: Dict[str, Any]) -> Dict[str, Any]:
+def merge_sources(tenant: str, settings: Dict[str, Any], use_cache: bool = True) -> Dict[str, Any]:
     """事实层（自动发现） + 配置层（PG）合并成列表项。"""
     idx = index_for(tenant)
     fields = fields_for(idx)
     roles = resolve_roles(fields, settings)
     ck = f"merge|{tenant}|{json.dumps(settings, sort_keys=True)}"
-    cached = cache_get(ck)
-    if cached:
-        return cached
+    if use_cache:
+        cached = cache_get(ck)
+        if cached:
+            return cached
 
     cfg_rows = load_configs(tenant)
     discovered, meta = ({}, {"error": "自动发现已关闭"})
@@ -650,6 +670,9 @@ def merge_sources(tenant: str, settings: Dict[str, Any]) -> Dict[str, Any]:
             "statusReason": st["reason"],
             "statusManual": st["manual"],
             "health": st["health"],
+            "gapMin": st.get("gapMin"),
+            "warnMin": st.get("warnMin"),
+            "offlineMin": st.get("offlineMin"),
             "lastReceive": (stats or {}).get("lastReceive"),
             "lastReceiveTs": (stats or {}).get("lastReceiveTs"),
             "todayCount": (stats or {}).get("todayCount", 0),
@@ -662,6 +685,10 @@ def merge_sources(tenant: str, settings: Dict[str, Any]) -> Dict[str, Any]:
             "tenants": (stats or {}).get("tenants", {}),
         }
         items.append(item)
+        # 静默告警与告警中心同源：把状态落成平台自监测事件（60 秒限流，失败不影响列表）
+        source_health.report(tenant, item,
+                             item.get("warnMin") or settings["silence_warn_min"],
+                             item.get("offlineMin") or settings["silence_offline_min"], pg_exec)
 
     items.sort(key=lambda x: (STATUS_RANK.get(x["status"], 9), -(x["lastReceiveTs"] or 0)))
     result = {
@@ -738,13 +765,16 @@ def _mq_capability() -> Dict[str, Any]:
 
 def capabilities() -> Dict[str, Any]:
     out: Dict[str, Any] = {
-        "opensearch": False,
+        "elasticsearch": False,
+        "opensearch": False,   # 历史别名，前端旧版本兼容
         "postgres": False,
         "mq": _mq_capability(),
         "agentService": False,
     }
     try:
-        out["opensearch"] = bool(os_client.ping())
+        es_ok = bool(os_client.ping())
+        out["elasticsearch"] = es_ok
+        out["opensearch"] = es_ok
     except Exception:  # noqa: BLE001
         pass
     try:
@@ -968,7 +998,8 @@ def normalize_record(rec: Dict[str, Any], tenant: str) -> Dict[str, Any]:
         doc = log_schema.normalize(doc)
     except Exception as e:  # noqa: BLE001
         # 归一化失败不能丢日志：保留原始形态入库，后续按 source_type 治理
-        print(f"[ingest] 日志归一化失败（保留原始记录）: {e}", flush=True)
+        log.warning(f"日志归一化失败，已保留原始记录：{type(e).__name__}: {e}",
+            extra={"event": "ingest.normalize.failed", "status": 400})
     # 服务端强制覆盖：正文里的 tenant 字段不可信，一律以入口判定结果为准。
     # tenant 为空说明调用方漏了入口校验——不写任何兜底值，让异常尽早暴露。
     if tenant:
@@ -1023,7 +1054,7 @@ def ingest(
         raise HTTPException(status_code=400, detail="records 中没有有效的日志对象")
     pipeline.process(docs, tenant)
 
-    written = {"opensearch": False, "kafka": False, "clickhouse": False}
+    written = {"elasticsearch": False, "opensearch": False, "kafka": False, "clickhouse": False}
     errors = []
     # kafka 模式下不落 OS，但响应里仍需给出稳定的写入目标名（写别名），
     # 否则返回体会因 idx 未定义直接 500——切换模式时最容易踩的坑。
@@ -1036,15 +1067,34 @@ def ingest(
             # 写别名始终指向当天索引；查询侧仍查 logs-<tenant> 读别名，代码不变。
             idx = index_manager.ensure_write_target(os_client, tenant)
             es_bulk(os_client, [{"_index": idx, "_source": d} for d in docs])
+            written["elasticsearch"] = True
             written["opensearch"] = True
         except Exception as e:  # noqa: BLE001
             errors.append(f"opensearch: {e}")
     if kafka_writer.use_kafka():
         try:
             kafka_writer.publish(docs, tenant)
-            written["kafka"] = True
+            written["mq"] = True
         except Exception as e:  # noqa: BLE001
-            errors.append(f"kafka: {e}")
+            backend = kafka_writer.backend()
+            errors.append(f"{backend}: {e}")
+            # MQ 组件不可用时：记一条中文异常，并降级直写 Elasticsearch。
+            # 不降级的话，连「MQ 不可用」这条日志本身都进不了库（采集端会一直 502 重试）。
+            now_ts = time.time()
+            if now_ts - _MQ_FAIL_LOG_TS[0] >= 30:
+                _MQ_FAIL_LOG_TS[0] = now_ts
+                log_biz.warning(
+                    f"MQ 写入失败：{backend} 不可用，已降级直写 Elasticsearch，原因 {type(e).__name__}: {e}",
+                    extra={"event": "mq.write.failed", "status": 503, "backend": backend,
+                           "reason": f"{type(e).__name__}: {e}"[:200]},
+                )
+            try:
+                idx = index_manager.ensure_write_target(os_client, tenant)
+                es_bulk(os_client, [{"_index": idx, "_source": d} for d in docs])
+                written["elasticsearch"] = True
+                written["opensearch"] = True
+            except Exception as e2:  # noqa: BLE001
+                errors.append(f"opensearch: {e2}")
     # 聚合引擎是 CH 时同步写一份：ES 负责检索，CH 负责聚合。
     # 但「仅 MQ」形态下 CH 由消费端统一回写，网关再直写会重复计两次。
     if ch_writer.enabled() and kafka_writer.mode() != "kafka":
@@ -1063,7 +1113,7 @@ def ingest(
         "index": idx,
         "written": written,
         "storageMode": kafka_writer.mode(),
-        "message": ("已写入 " + idx) if written["opensearch"] else "已写入 MQ（由内置消费端/Flink 落 Elasticsearch/ClickHouse）",
+        "message": ("已写入 " + idx) if written["elasticsearch"] else "已写入 MQ（由内置消费端/Flink 落 Elasticsearch/ClickHouse）",
     }
 
 
@@ -1078,14 +1128,16 @@ def ensure_tenant_targets() -> None:
     try:
         tenants = pg_query("SELECT code FROM tenants WHERE enabled ORDER BY id")
     except Exception as e:  # noqa: BLE001
-        print(f"[index_manager] 租户列表读取失败，跳过别名校正: {e}", flush=True)
+        log.warning(f"租户列表读取失败，跳过别名校正：{type(e).__name__}: {e}",
+            extra={"event": "ingest.alias.skip", "status": 500})
         return
     for row in tenants:
         code = row["code"]
         try:
             index_manager.ensure_write_target(os_client, code)
         except Exception as e:  # noqa: BLE001
-            print(f"[index_manager] 别名校正失败 tenant={code}: {e}", flush=True)
+            log.warning(f"租户 {code} 索引别名校正失败：{type(e).__name__}: {e}",
+            extra={"event": "ingest.alias.failed", "status": 500, "tenant": code})
 
 
 def _alias_refresh_loop() -> None:
@@ -1112,17 +1164,48 @@ def wait_opensearch_ready(timeout: Optional[float] = None) -> bool:
         except Exception as e:  # noqa: BLE001
             # 401/403 是凭证错误，等再久也不会好，直接放弃等待并把原因打出来
             if getattr(e, "status", None) in (401, 403):
-                print(f"[ingest] Elasticsearch 认证失败（HTTP {e.status}），检查 SEARCH_USER/SEARCH_PASSWORD",
-                      flush=True)
+                log.error(f"Elasticsearch 认证失败（HTTP {e.status}），请检查检索账号与密码配置",
+                      extra={"event": "ingest.es.auth_failed", "status": e.status})
                 return False
             if not announced:
-                print(f"[ingest] Elasticsearch 未就绪，等待启动完成（最多 {budget:g}s）: "
-                      f"{type(e).__name__}", flush=True)
+                log.warning(f"Elasticsearch 尚未就绪，继续等待（最多 {budget:g}s）：{type(e).__name__}",
+                      extra={"event": "ingest.es.waiting", "status": 503})
                 announced = True
             time.sleep(2)
-    print(f"[ingest] 等待 Elasticsearch 超时（{budget:g}s），先启动消费端；写入侧会持续重试",
-          flush=True)
+    log.error(f"等待 Elasticsearch 就绪超时（{budget:g}s），先启动消费端，写入侧继续重试",
+          extra={"event": "ingest.es.wait_timeout", "status": 503})
     return False
+
+
+SOURCE_HEALTH_INTERVAL_SEC = int(os.getenv("SOURCE_HEALTH_INTERVAL_SEC", "300"))
+
+
+def _source_health_loop() -> None:
+    """后台巡检：按固定间隔重算数据源状态并同步告警事件。
+
+    数据源状态与「日志静默告警」不能只靠页面请求触发，否则没人刷新就永远不动。
+    这里每 5 分钟对所有租户强制重算一次（跳过缓存），结果写回缓存供页面直接读。
+    """
+    time.sleep(30)
+    while True:
+        try:
+            rows = pg_query("SELECT code FROM tenants")
+            tenants = [r.get("code") for r in rows if r.get("code")]
+        except Exception as e:  # noqa: BLE001
+            log.warning(f"数据源巡检读取租户失败，仅巡检 log-system：{type(e).__name__}: {e}",
+                        extra={"event": "source.health.tenant_failed", "status": 503})
+            tenants = []
+        if not tenants:
+            tenants = ["log-system"]
+        settings = load_settings()
+        for t in tenants:
+            try:
+                merge_sources(t, settings, use_cache=False)
+            except Exception as e:  # noqa: BLE001
+                log.warning(f"数据源巡检失败（租户 {t}）：{type(e).__name__}: {e}",
+                            extra={"event": "source.health.sweep_failed", "status": 500,
+                                   "tenant": t})
+        time.sleep(SOURCE_HEALTH_INTERVAL_SEC)
 
 
 def _bootstrap_downstream() -> None:
@@ -1139,6 +1222,8 @@ def _startup():
     threading.Thread(target=_bootstrap_downstream, daemon=True,
                      name="ingest-bootstrap").start()
     threading.Thread(target=_alias_refresh_loop, daemon=True).start()
+    threading.Thread(target=_source_health_loop, daemon=True,
+                     name="source-health-sweep").start()
 
 
 @app.get("/meta")
@@ -1629,7 +1714,8 @@ def collector_authorized(key: Optional[str]) -> Optional[Dict[str, Any]]:
             (digest,),
         )
     except Exception as e:  # noqa: BLE001
-        print(f"[ingest] 采集器台账查询失败（沿用环境变量凭证）: {e}", flush=True)
+        log.warning(f"采集器凭证台账查询失败，沿用环境变量凭证：{type(e).__name__}: {e}",
+            extra={"event": "ingest.collector_auth.ledger_failed", "status": 503})
         rows = []
     if rows:
         r = rows[0]
@@ -1649,8 +1735,10 @@ def collector_authorized(key: Optional[str]) -> Optional[Dict[str, Any]]:
                 with _legacy_warn_lock:
                     if not _legacy_warned:
                         _legacy_warned = True
-                        print("[ingest] 采集端仍在使用环境变量凭证（本进程仅提示一次），"
-                              "请迁移到采集器台账", flush=True)
+                        log.warning(
+                            "采集端仍在使用环境变量凭证（仅提示一次），请尽快迁移到采集器台账",
+                            extra={"event": "ingest.collector_auth.legacy", "status": 200},
+                        )
             return {"code": "env-legacy", "name": "环境变量凭证",
                     "tenant_allow": [], "legacy": True}
     return None
@@ -1692,7 +1780,8 @@ def namespace_tenant_map() -> Dict[str, str]:
             _NS_CACHE["ts"] = now
         except Exception as e:  # noqa: BLE001
             # 查库失败不缓存空结果，避免一次抖动导致整批 K8s 日志落 unknown
-            print(f"[ingest] namespace_tenant 台账查询失败（沿用旧缓存）: {e}", flush=True)
+            log.warning(f"租户映射台账查询失败，沿用旧缓存：{type(e).__name__}: {e}",
+            extra={"event": "ingest.tenant_map.ledger_failed", "status": 503})
     return _NS_CACHE["map"]
 
 
@@ -1727,7 +1816,8 @@ def host_tenant_map() -> Dict[str, str]:
             _HOST_CACHE["map"] = {str(r["host"]): str(r["tenant"]) for r in rows}
             _HOST_CACHE["ts"] = now
         except Exception as e:  # noqa: BLE001
-            print(f"[ingest] hosts 台账查询失败（沿用旧缓存）: {e}", flush=True)
+            log.warning(f"主机台账查询失败，沿用旧缓存：{type(e).__name__}: {e}",
+            extra={"event": "ingest.hosts.ledger_failed", "status": 503})
     return _HOST_CACHE["map"]
 
 
@@ -1749,7 +1839,8 @@ def audit_tenant_decision(action: str, collector: Optional[Dict[str, Any]],
             ),
         )
     except Exception as e:  # noqa: BLE001
-        print(f"[ingest] 安全审计写入失败: {e}", flush=True)
+        log.warning(f"安全审计写入失败：{type(e).__name__}: {e}",
+            extra={"event": "ingest.audit.write_failed", "status": 500})
 
 
 def derive_tenant(rec: Dict[str, Any],
@@ -1916,7 +2007,25 @@ def ingest_collector(
                 try:
                     kafka_ok += kafka_writer.publish(part, kafka_tenant)
                 except Exception as e:  # noqa: BLE001
-                    errors.append(f"kafka[{kafka_tenant}]: {e}")
+                    backend = kafka_writer.backend()
+                    errors.append(f"{backend}[{kafka_tenant}]: {e}")
+                    # MQ 组件不可用：记中文异常 + 降级直写 Elasticsearch。
+                    # 否则「MQ 不可用」这条日志本身也会一直 502，永远进不了平台。
+                    now_ts = time.time()
+                    if now_ts - _MQ_FAIL_LOG_TS[0] >= 30:
+                        _MQ_FAIL_LOG_TS[0] = now_ts
+                        log_biz.warning(
+                            f"MQ 写入失败：{backend} 不可用，已降级直写 Elasticsearch，"
+                            f"原因 {type(e).__name__}: {e}",
+                            extra={"event": "mq.write.failed", "status": 503, "backend": backend,
+                                   "reason": f"{type(e).__name__}: {e}"[:200]},
+                        )
+                    try:
+                        idx = index_manager.ensure_write_target(os_client, kafka_tenant)
+                        es_bulk(os_client, [{"_index": idx, "_source": d} for d in part])
+                        os_ok += len(part)
+                    except Exception as e2:  # noqa: BLE001
+                        errors.append(f"opensearch[{kafka_tenant}]: {e2}")
             if ch_writer.enabled():
                 try:
                     ch_ok += ch_writer.publish(part, kafka_tenant)
@@ -1934,32 +2043,19 @@ def ingest_collector(
     # 正常吞吐看指标；日志只留给「拒收、空批、明显变慢」这三种要人看的情况。
     # 正常批次记 INFO 轨迹（吞吐、去向、耗时），异常批次升级为 WARN。
     # 采集端已过滤 event 前缀 ingest.batch.，这些日志不会再被采回，因此不会自激。
-    # 正常批次不写日志：ingest 的容器日志会被采集器回采，正常批次每批一条会形成
-    # 「上报 → 记日志 → 再被采 → 再上报」的无限循环。只记异常批次，循环自然收敛。
-    if rejected + unassigned > 0 or accepted == 0 or duration >= 1000:
-        log_biz.warning(
-            "ingest.batch.abnormal",
-            extra={
-                "event": "ingest.batch.abnormal",
-                "count": accepted,
-                "rejected": rejected + unassigned,
-                "tenant": ",".join(sorted(buckets.keys()))[:120] or "-",
-                "backend": kafka_writer.mode(),
-                "duration_ms": duration,
-            },
-        )
     if unassigned:
         detail = "；".join(f"{k}（{v} 条）" for k, v in list(reasons.items())[:3])
-        print(
-            f"[ingest-service] 采集器上报 {unassigned} 条无法归属已拒收，请补齐归属配置：{detail}",
-            flush=True,
+        log_biz.warning(
+            f"采集器上报 {unassigned} 条日志无法归属租户，已拒收，请补齐归属配置：{detail}",
+            extra={"event": "ingest.batch.unassigned", "status": 400, "count": unassigned},
         )
     return {
         "ok": os_ok > 0 or kafka_ok > 0 or ch_ok > 0,
         "accepted": accepted,
         "rejected": rejected + unassigned,
         "tenantMismatches": mismatches,
-        "written": {"opensearch": os_ok, "kafka": kafka_ok, "clickhouse": ch_ok},
+        "written": {"elasticsearch": os_ok, "opensearch": os_ok,
+                    "kafka": kafka_ok, "clickhouse": ch_ok},
         "storageMode": kafka_writer.mode(),
         "byTenant": {k: len(v) for k, v in buckets.items()},
         "unassigned": unassigned,

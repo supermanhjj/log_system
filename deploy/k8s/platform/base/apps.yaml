@@ -172,7 +172,7 @@ spec:
                   try:
                       c = pymysql.connect(**kwargs) if is_mysql else psycopg2.connect(**kwargs)
                       cur = c.cursor(); cur.execute("SELECT 1 FROM namespace_tenant LIMIT 1"); cur.fetchall()
-                      c.close(); print("tenant map ready"); break
+                      c.close(); break
                   except Exception:
                       time.sleep(3)
               else:

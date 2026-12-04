@@ -22,6 +22,7 @@
 别名维护失败时**不阻断写入**：返回当天日期索引名让 bulk 直接写死索引。
 日志丢失比索引名不规范严重得多；后续请求会重试别名维护，自愈。
 """
+import logging
 import os
 import threading
 import time
@@ -29,6 +30,8 @@ from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
 from .es_client import DETAIL_RETENTION_POLICY
+
+log = logging.getLogger(__name__)
 
 # tenant -> 已完成别名维护的 UTC 日期；命中后走极快路径，不每次请求都打 OS
 _ready: Dict[str, str] = {}
@@ -150,7 +153,7 @@ def ensure_write_target(client: Any, tenant: Optional[str]) -> str:
             try:
                 if client.indices.exists(index=wa) and not client.indices.exists_alias(name=wa):
                     client.indices.delete(index=wa, ignore_unavailable=True)
-                    print(f"[index_manager] removed stale real index {wa}", flush=True)
+                    log.info(f"清理了与写别名同名的残留索引：{wa}", extra={"event": "index.stale_removed", "status": 200})
             except Exception:  # noqa: BLE001
                 pass  # 删不掉就让它走到别名维护，失败则降级日期索引
 
@@ -188,7 +191,7 @@ def ensure_write_target(client: Any, tenant: Optional[str]) -> str:
             _ready[t] = date
             # 有过失败记录说明刚从故障中恢复，打一条收尾日志便于追溯。
             if _fail_log_at.pop(t, None) is not None:
-                print(f"[index_manager] alias recovered for {t} -> {wa}", flush=True)
+                log.info(f"租户 {t} 的索引别名已恢复，指向 {wa}", extra={"event": "index.alias.recovered", "status": 200, "tenant": t})
             return wa
         except Exception as e:  # noqa: BLE001
             # 降级：直接写日期索引。下次请求会重试别名维护，自愈。
@@ -198,8 +201,8 @@ def ensure_write_target(client: Any, tenant: Optional[str]) -> str:
             # 恢复时补一条 recovered，既不丢信号也不刷屏。
             if now - _fail_log_at.get(t, float("-inf")) >= _FAIL_LOG_INTERVAL:
                 _fail_log_at[t] = now
-                print(f"[index_manager] alias setup failed for {t}: {e}; "
-                      f"fallback to {idx}", flush=True)
+                log.warning(f"租户 {t} 索引别名维护失败，降级写日期索引 {idx}：{type(e).__name__}: {e}",
+                      extra={"event": "index.alias.failed", "status": 500, "tenant": t})
             return idx
 
 

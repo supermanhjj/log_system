@@ -95,6 +95,75 @@ class _ReceiptListener(stomp.ConnectionListener):
 
     def on_disconnected(self) -> None:
         self.disconnected = True
+        now_ts = time.time()
+        if now_ts - _WRITE_FAIL_LOG_TS[0] >= 30:
+            _WRITE_FAIL_LOG_TS[0] = now_ts
+            log.warning(
+                f"MQ 写入失败：与 ActiveMQ {HOST}:{PORT} 的连接已断开，写入将重试",
+                extra={"event": "mq.write.failed", "status": 503, "backend": "activemq",
+                       "reason": "ActiveMQ disconnected"},
+            )
+
+
+_WRITE_FAIL_LOG_TS = [0.0]
+_NO_ACK_LOG_TS = [0.0]
+
+
+def _log_no_ack(ack_header, message_id) -> None:
+    """消息缺少可用 ACK id：不 ACK，由 broker 重投；60 秒限流留一条中文告警。"""
+    now_ts = time.time()
+    if now_ts - _NO_ACK_LOG_TS[0] < 60:
+        return
+    _NO_ACK_LOG_TS[0] = now_ts
+    log.warning(
+        f"MQ 消费异常：队列 {QUEUE} 中一条消息缺少可用的 ACK 标识"
+        f"（ack={ack_header!r}，message-id={message_id!r}），"
+        "已正常入库但不发送 ACK，broker 会重投该消息",
+        extra={"event": "mq.activemq.ack.missing", "status": 500, "backend": "activemq",
+               "queue": QUEUE},
+    )
+
+
+def _valid_ack_id(value) -> str:
+    """ACK id 合法性校验：空 / None / "null" / "None" 一律视为无可用 id。
+
+    ActiveMQ 收到 id 为 null 的 ACK 会回 ProtocolException（Unexpected ACK received
+    for message-id [null]）并断开连接，宁可让 broker 重投，也不能发非法 ACK。
+    """
+    if not isinstance(value, str):
+        return ""
+    text = value.strip()
+    if not text or text.lower() in ("null", "none"):
+        return ""
+    return text
+_CONNECT_LOG_TS = [0.0]
+
+
+def _log_connect_ok() -> None:
+    """ActiveMQ 连上后留一条中文记录，60 秒限流（重连抖动时不刷屏）。"""
+    now_ts = time.time()
+    if now_ts - _CONNECT_LOG_TS[0] < 60:
+        return
+    _CONNECT_LOG_TS[0] = now_ts
+    log.info(
+        f"MQ 消费连接成功：已连上 ActiveMQ {HOST}:{PORT}，队列 {QUEUE}，开始消费",
+        extra={"event": "mq.connect.ok", "status": 200, "backend": "activemq",
+               "queue": QUEUE},
+    )
+
+
+def _log_consume_failure(detail: str) -> None:
+    """消费侧连不上/断开时留一条中文异常，30 秒限流。"""
+    from . import mq_consumer
+    now_ts = time.time()
+    if now_ts - mq_consumer._FAIL_LOG_TS[0] < 30:
+        return
+    mq_consumer._FAIL_LOG_TS[0] = now_ts
+    log.warning(
+        f"MQ 消费失败：{detail}，3 秒后重试",
+        extra={"event": "mq.consume.failed", "status": 503, "backend": "activemq",
+               "queue": QUEUE, "reason": detail[:200]},
+    )
 
 
 _producer_lock = threading.Lock()
@@ -196,11 +265,14 @@ class ActiveMQConsumer:
             self.owner._on_message(frame)
 
         def on_error(self, frame) -> None:
-            self.owner._on_error(str(getattr(frame, "body", "") or frame.headers)[:200])
+            detail = str(getattr(frame, "body", "") or frame.headers)[:200]
+            self.owner._on_error(detail)
+            _log_consume_failure(f"与 ActiveMQ {HOST}:{PORT} 通信出错（队列 {QUEUE}）：{detail}")
 
         def on_disconnected(self) -> None:
             # broker 重启 / 网络抖动：通知消费循环退出，由外层重新建连订阅。
             self.disconnected = True
+            _log_consume_failure(f"与 ActiveMQ {HOST}:{PORT} 的连接已断开（队列 {QUEUE}），将自动重连")
 
     def _on_error(self, msg: str) -> None:
         from . import mq_consumer
@@ -211,15 +283,17 @@ class ActiveMQConsumer:
     def _on_message(self, frame) -> None:
         from . import mq_consumer
         # STOMP 1.2 的 ACK id 在 ack 头里（message-id 是 broker 内部编号，不能拿来 ACK）
-        ack_id = frame.headers.get("ack") or frame.headers.get("message-id")
+        ack_id = _valid_ack_id(frame.headers.get("ack") or frame.headers.get("message-id"))
+        if not ack_id:
+            _log_no_ack(frame.headers.get("ack"), frame.headers.get("message-id"))
         try:
             # stomp.py 对 application/json 会自动解码成 str，二进制才是 bytes
             raw = frame.body
             text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw)
             doc = json.loads(text)
         except Exception as e:  # noqa: BLE001  坏消息直接 ACK 掉，不堵队列
-            log.warning("mq.activemq.decode.failed", exc_info=e, extra={
-                "event": "mq.activemq.decode.failed", "queue": QUEUE,
+            log.warning(f"MQ 消费失败：队列 {QUEUE} 中的消息无法解析，原因 {type(e).__name__}: {e}", exc_info=e, extra={
+                "event": "mq.activemq.decode.failed", "queue": QUEUE, "status": 400,
                 "reason": f"{type(e).__name__}: {e}"[:200]})
             with mq_consumer._stats_lock:
                 mq_consumer.STATS["failed"] += 1
@@ -238,12 +312,12 @@ class ActiveMQConsumer:
         if conn is None:
             return
         for mid in ids:
-            if mid:
+            if _valid_ack_id(mid):
                 try:
                     conn.ack(mid)
                 except Exception as e:  # noqa: BLE001  连接已断则交给 broker 重投
-                    log.warning("mq.activemq.ack.failed", exc_info=e, extra={
-                        "event": "mq.activemq.ack.failed",
+                    log.warning(f"MQ 消费失败：队列 {QUEUE} ACK 确认失败，消息将重投，原因 {type(e).__name__}: {e}", exc_info=e, extra={
+                        "event": "mq.activemq.ack.failed", "status": 503,
                         "reason": f"{type(e).__name__}: {e}"[:200]})
                     return
 
@@ -261,8 +335,8 @@ class ActiveMQConsumer:
             try:
                 mq_consumer._write_batch(docs)
             except Exception as e:  # noqa: BLE001  ES 抖动：不 ACK，退避后重写
-                log.error("mq.consume.write.failed", exc_info=e, extra={
-                    "event": "mq.consume.write.failed", "backend": "activemq",
+                log.error(f"MQ 消费失败：一 批 {len(docs)} 条消息写入存储失败，将重试，原因 {type(e).__name__}: {e}", exc_info=e, extra={
+                    "event": "mq.consume.write.failed", "backend": "activemq", "status": 503,
                     "count": len(docs), "reason": f"{type(e).__name__}: {e}"[:200]})
                 with mq_consumer._stats_lock:
                     mq_consumer.STATS["failed"] += 1
@@ -276,6 +350,7 @@ class ActiveMQConsumer:
             with mq_consumer._stats_lock:
                 # written/lastOkTs 由 mq_consumer._write_batch 统一累加，这里只记拉取条数
                 mq_consumer.STATS["consumed"] += len(docs)
+                mq_consumer._note_consume(len(docs))
             with self._lock:
                 self._last_flush = time.time()
 
@@ -318,10 +393,7 @@ class ActiveMQConsumer:
                     self._connect()
                     mq_consumer.STATS["queues"] = 1
                     mq_consumer.STATS["startedAt"] = int(time.time() * 1000)
-                    print(
-                        f"[mq-consumer] activemq connected {HOST}:{PORT} dest={destination(self.queue)}",
-                        flush=True,
-                    )
+                    _log_connect_ok()
                     self._loop()
                 except Exception as e:  # noqa: BLE001
                     with mq_consumer._stats_lock:
@@ -333,6 +405,7 @@ class ActiveMQConsumer:
                     except Exception:  # noqa: BLE001
                         pass
                     self.conn = None
+                    _log_consume_failure(f"连接 ActiveMQ {HOST}:{PORT} 失败（队列 {QUEUE}）：{type(e).__name__}: {e}")
                     # 未 ACK 的消息 broker 会重投；清掉本地 pending，避免新连接 ACK 旧 ack-id。
                     with self._lock:
                         self._pending.clear()

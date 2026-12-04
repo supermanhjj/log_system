@@ -20,6 +20,7 @@
 5. 清理分两种：`purge` 按保留天数删过期文档（默认，安全）；`drop` 删整个索引，
    且只允许对已转冷的索引执行，活动索引一律拒绝。
 """
+import logging
 import os
 import time
 from datetime import datetime, timedelta, timezone
@@ -32,6 +33,8 @@ from .audit import write_audit
 from .db import pg_exec, pg_query, pg_scalar, to_cst_str
 from .es_client import DETAIL_RETENTION_POLICY, EsClient
 from .security import client_ip, require, require_any
+
+log = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/storage", tags=["storage"])
 
@@ -249,7 +252,8 @@ def record_snapshot(scope: str, used_bytes: int, docs: int, index_count: int) ->
         )
     except Exception as e:  # noqa: BLE001
         # 快照只是趋势优化的副产品，写失败不影响本次容量查询
-        print(f"[system-service] snapshot write failed: {e}", flush=True)
+        log.warning(f"存储用量快照写入失败：{type(e).__name__}: {e}",
+            extra={"event": "system.snapshot.write_failed", "status": 500})
 
 
 def trend_unit(used_bytes: int) -> Tuple[str, float]:
@@ -997,7 +1001,8 @@ def ensure_tenant_index(code: str) -> bool:
         c.indices.update_aliases(body={"actions": actions})
         return True
     except Exception as e:  # noqa: BLE001
-        print(f"[system-service] ensure_tenant_index({code}) failed: {e}", flush=True)
+        log.warning(f"租户 {code} 索引创建失败：{type(e).__name__}: {e}",
+            extra={"event": "system.tenant_index.create_failed", "status": 500, "tenant": code})
         return False
 
 
@@ -1024,6 +1029,7 @@ def drop_tenant_index(code: str) -> bool:
             c.indices.delete(index=names)
         return True
     except Exception as e:  # noqa: BLE001
-        print(f"[system-service] drop_tenant_index({code}) failed: {e}", flush=True)
+        log.warning(f"租户 {code} 索引删除失败：{type(e).__name__}: {e}",
+            extra={"event": "system.tenant_index.drop_failed", "status": 500, "tenant": code})
         return False
 

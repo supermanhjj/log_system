@@ -106,6 +106,32 @@ class JsonFormatter(logging.Formatter):
         return json.dumps(payload, ensure_ascii=False, default=str)
 
 
+class _StompFrameNoiseFilter(logging.Filter):
+    """stomp 库发送数据帧失败时只打一行英文 root ERROR（异常被库吞掉，不抛给调用方），
+    这里拦截并转成一条中文业务日志，30 秒限流，避免重连瞬间刷屏。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._last_ts = 0.0
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            msg = record.getMessage()
+        except Exception:  # noqa: BLE001
+            return True
+        if msg.strip() != "error sending frame":
+            return True
+        now_ts = time.time()
+        if now_ts - self._last_ts >= 30:
+            self._last_ts = now_ts
+            logging.getLogger("mq.activemq").warning(
+                "MQ 消费失败：向 ActiveMQ 发送数据帧失败（连接已断开或正在重连），"
+                "未确认的消息将由 broker 重投",
+                extra={"event": "mq.consume.failed", "status": 503, "backend": "activemq"},
+            )
+        return False
+
+
 def setup_logging(service: str, level: Optional[str] = None) -> None:
     """初始化 root logger：stdout + JSON，并接管 uvicorn 的默认输出。"""
     log_level = (level or os.getenv("LOG_LEVEL") or "INFO").upper()
@@ -114,24 +140,40 @@ def setup_logging(service: str, level: Optional[str] = None) -> None:
         root.removeHandler(handler)
     handler = logging.StreamHandler(sys.stdout)
     handler.setFormatter(JsonFormatter(service))
+    handler.addFilter(_StompFrameNoiseFilter())
     root.addHandler(handler)
     root.setLevel(getattr(logging, log_level, logging.INFO))
 
-    # uvicorn 自带的 access/error logger 交给 root，避免出现两种格式；
-    # access 日志由 install_http_logging 的中间件替代（带 trace_id 与耗时）。
+    # uvicorn 自己的启动/关闭/异常输出（"Finished server process" 之类）没有定位价值，
+    # 直接静默；进程生命周期改由下面一条 app.startup 事件表达，异常走 http.unhandled。
     for name in ("uvicorn", "uvicorn.error"):
         lg = logging.getLogger(name)
         lg.handlers = []
-        lg.propagate = True
-        lg.setLevel(getattr(logging, log_level, logging.INFO))
+        lg.propagate = False
+        lg.setLevel(logging.WARNING)
     access = logging.getLogger("uvicorn.access")
     access.handlers = []
     access.propagate = False
     access.disabled = True
 
+    # 第三库的 Python warning（pydantic 模型字段提示等）直接丢弃：
+    # 它们多行输出、没有级别、进日志只会变成一堆 UNKNOWN 碎片。
+    import warnings
+    warnings.filterwarnings("ignore")
+
     # 第三方库降噪
-    for name in ("httpx", "httpcore", "urllib3", "elastic_transport"):
+    for name in ("httpx", "httpcore", "urllib3", "elastic_transport", "kafka", "pika"):
         logging.getLogger(name).setLevel(logging.WARNING)
+    # stomp 的连接失败会每 3 秒刷一行且不带业务语义，异常由 mq_activemq 记中文日志
+    for name in ("stomp", "stomp.py"):
+        logging.getLogger(name).setLevel(logging.ERROR)
+
+    # 进程生命周期：每个服务启动留一条，重启/发版时可据此对时间线。
+    logging.getLogger(f"{service}.boot").info(
+        f"服务启动：{service}",
+        extra={"event": "app.startup", "service_name": service,
+               "target": os.getenv("SERVICE_VERSION") or "-"},
+    )
 
     # 历史代码里仍有 print() 输出，直接打到 stdout 会混进非 JSON 行、破坏解析。
     # 统一捕获为 JSON 日志（logger=print），保证一行一条、字段完整。
@@ -141,7 +183,7 @@ def setup_logging(service: str, level: Optional[str] = None) -> None:
         if not getattr(builtins.print, "_ruilog_captured", False):
             def _print_to_log(*args, **kwargs):  # noqa: ANN001
                 text = " ".join(str(a) for a in args)
-                logging.getLogger("print").info(text, extra={"event": "app.print"})
+                logging.getLogger("print").debug(text, extra={"event": "app.print"})
 
             _print_to_log._ruilog_captured = True  # type: ignore[attr-defined]
             builtins.print = _print_to_log  # type: ignore[assignment]
@@ -196,33 +238,6 @@ def install_http_logging(app, service: str) -> None:
         duration = round((time.perf_counter() - started) * 1000, 1)
         status = getattr(response, "status_code", 200)
         response.headers["X-Trace-Id"] = trace_id
-        is_feedback = request.url.path.startswith(_FEEDBACK_PATHS)
-        if is_feedback and status < 400:
-            pass
-        elif is_feedback and not _feedback_should_log():
-            pass
-        elif not _is_noisy(request.url.path):
-            if status >= 500:
-                level = logging.ERROR
-            elif status >= 400:
-                level = logging.WARNING
-            else:
-                level = logging.INFO
-            log.log(
-                level,
-                "http.request",
-                extra={
-                    "event": "http.request",
-                    "path": request.url.path,
-                    "method": request.method,
-                    "status": status,
-                    "duration_ms": duration,
-                    # 「谁请求谁」靠这三项：来源 IP、客户端类型、来源页
-                    "remote_addr": (request.client.host if request.client else "")[:64],
-                    "user_agent": request.headers.get("user-agent", "")[:200],
-                    "referer": request.headers.get("referer", "")[:200],
-                },
-            )
         trace_id_var.reset(token_trace)
         tenant_var.reset(token_tenant)
         return response

@@ -10,6 +10,7 @@
 - 首次发生时写 first_seen，持续探测只更新 last_seen / detail；
 - 恢复时置为「已恢复」，不删除记录，供再次故障判断与后续审计；
 """
+import logging
 import threading
 import time
 import traceback
@@ -19,6 +20,8 @@ from typing import Any, Dict, List
 from .db import PG_DSN
 from . import dbcompat
 from .monitor import collect_health
+
+log = logging.getLogger(__name__)
 
 POLL_SECONDS = 10
 _CONN = None
@@ -142,6 +145,7 @@ def loop() -> None:
         try:
             record_health(collect_health().get("items") or [])
         except Exception as e:  # noqa: BLE001
-            print(f"[platform-health] record failed: {type(e).__name__}: {str(e)[:160]}", flush=True)
+            log.warning(f"平台健康自监测记录失败：{type(e).__name__}: {str(e)[:160]}",
+            extra={"event": "system.platform_health.failed", "status": 500})
             traceback.print_exc()
         time.sleep(POLL_SECONDS)

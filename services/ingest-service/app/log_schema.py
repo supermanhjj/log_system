@@ -324,6 +324,10 @@ def build_summary(doc: Dict[str, Any], attrs: Dict[str, Any]) -> str:
         return line[:300]
 
     ev = str(doc.get("event") or "").strip()
+    # 业务事件的中文正文本身就是全部信息：直接展示正文，不要再回显事件名
+    msg = str(doc.get("message") or "").strip()
+    if msg and msg != ev:
+        return msg[:200]
     if ev:
         bits = []
         for k in ("target", "queue", "topic", "index", "rule_id", "count"):

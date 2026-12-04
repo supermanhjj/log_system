@@ -85,8 +85,9 @@ import sys as _log_sys
 _LOG_SERVICES_DIR = _log_os.path.dirname(_log_os.path.dirname(_log_os.path.dirname(_log_os.path.abspath(__file__))))
 if _LOG_SERVICES_DIR not in _log_sys.path:
     _log_sys.path.insert(0, _LOG_SERVICES_DIR)
-from log_setup import setup_logging, install_http_logging  # noqa: E402
+from log_setup import setup_logging, install_http_logging, get_logger  # noqa: E402
 setup_logging("agent-service")
+log_biz = get_logger("agent.heartbeat")
 
 app = FastAPI(title="agent-service", version="0.5.0")
 install_http_logging(app, "agent-service")
@@ -236,7 +237,10 @@ def init_db() -> None:
         pg_exec("CREATE INDEX IF NOT EXISTS idx_agent_commands_tenant_status ON agent_commands(tenant_id, hostname, status)")
         pg_exec("CREATE INDEX IF NOT EXISTS idx_agent_upgrade_tasks_tenant ON agent_upgrade_tasks(tenant_id, id DESC)")
     except Exception as e:  # noqa: BLE001
-        print(f"[agent-service] init_db skipped: {e}", flush=True)
+        log_biz.warning(
+            f"数据库初始化跳过（表可能已存在或数据库暂不可用）：{type(e).__name__}: {e}",
+            extra={"event": "agent.init_db.skipped", "status": 500},
+        )
 
 
 def row_to_agent(r: Dict[str, Any]) -> Dict[str, Any]:
@@ -330,13 +334,19 @@ def register_host_ledger(host: str, tenant: str, authorization: Optional[str]) -
             timeout=4.0,
         )
     except Exception as e:  # noqa: BLE001
-        print(f"[agent-service] hosts 台账登记失败: {e}", flush=True)
+        log_biz.warning(
+            f"主机台账登记失败：{type(e).__name__}: {e}",
+            extra={"event": "agent.hosts.register_failed", "status": 500},
+        )
         return "failed"
     if r.status_code == 200:
         return "ok"
     if r.status_code == 403:
         return "not_admin"
-    print(f"[agent-service] hosts 台账登记被拒: {r.status_code} {r.text[:120]}", flush=True)
+    log_biz.warning(
+        f"主机台账登记被拒：HTTP {r.status_code}，{r.text[:120]}",
+        extra={"event": "agent.hosts.register_rejected", "status": r.status_code},
+    )
     return "failed"
 
 
@@ -421,7 +431,10 @@ def index_fields() -> Dict[str, str]:
                         if (smeta or {}).get("type"):
                             _fields_cache.setdefault(f"{f}.{sub}", smeta["type"])
         except Exception as e:  # noqa: BLE001
-            print(f"[agent-service] get_mapping failed: {e}", flush=True)
+            log_biz.warning(
+                f"索引字段映射获取失败：{type(e).__name__}: {e}",
+                extra={"event": "agent.index.mapping_failed", "status": 500},
+            )
     return _fields_cache
 
 
@@ -782,6 +795,18 @@ async def heartbeat(req: Request):
     except Exception as e:  # noqa: BLE001
         degraded.append(f"commands: {str(e)[:120]}")
 
+    if degraded:
+        log_biz.warning(
+            f"心跳处理异常：主机 {hostname}（租户 {tenant}）部分步骤降级：{'; '.join(degraded)[:200]}",
+            extra={"event": "agent.heartbeat.failed", "host": hostname, "tenant": tenant,
+                   "status": 500, "reason": "; ".join(degraded)[:200]},
+        )
+    else:
+        log_biz.info(
+            f"心跳成功：主机 {hostname}（租户 {tenant}），下发指令 {len(commands)} 条",
+            extra={"event": "agent.heartbeat.ok", "host": hostname, "tenant": tenant,
+                   "status": 200, "count": len(commands)},
+        )
     return {
         "ok": True, "hostname": hostname, "tenant": tenant,
         "serverTime": to_local(server_ts), "serverTs": server_ts,

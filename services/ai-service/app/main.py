@@ -45,8 +45,9 @@ import sys as _log_sys
 _LOG_SERVICES_DIR = _log_os.path.dirname(_log_os.path.dirname(_log_os.path.dirname(_log_os.path.abspath(__file__))))
 if _LOG_SERVICES_DIR not in _log_sys.path:
     _log_sys.path.insert(0, _LOG_SERVICES_DIR)
-from log_setup import setup_logging, install_http_logging  # noqa: E402
+from log_setup import setup_logging, install_http_logging, get_logger  # noqa: E402
 setup_logging("ai-service")
+log_biz = get_logger("ai.service")
 
 app = FastAPI(title="ai-service", version="0.1.0")
 install_http_logging(app, "ai-service")
@@ -309,9 +310,11 @@ def init_db() -> None:
                        ON CONFLICT (tenant_id, category, rule_key) DO NOTHING""",
                     (category, key, value, note),
                 )
-        print("[ai-service] init_db done", flush=True)
     except Exception as e:  # noqa: BLE001
-        print(f"[ai-service] init_db skipped: {e}", flush=True)
+        log_biz.warning(
+            f"数据库初始化跳过（表可能已存在或数据库暂不可用）：{type(e).__name__}: {e}",
+            extra={"event": "ai.init_db.skipped", "status": 500},
+        )
 
 
 @app.on_event("startup")
@@ -653,6 +656,19 @@ def test_provider(
         "ok": ok, "kind": rows[0]["kind"], "provider": rows[0]["provider"],
         "detail": detail, "elapsedMs": elapsed, "checkedAt": now_str(), **extra,
     }
+    model_label = f"{rows[0].get('provider')}/{rows[0].get('name') or rows[0].get('model') or '-'}"
+    if ok:
+        log_biz.info(
+            f"模型测试成功：{model_label}（类型 {rows[0].get('kind')}），耗时 {elapsed}ms，返回：{snippet(detail, 80)}",
+            extra={"event": "ai.model.test.ok", "target": model_label, "status": 200,
+                   "duration_ms": elapsed},
+        )
+    else:
+        log_biz.warning(
+            f"模型测试失败：{model_label}（类型 {rows[0].get('kind')}），耗时 {elapsed}ms，原因：{snippet(detail, 120)}",
+            extra={"event": "ai.model.test.failed", "target": model_label, "status": 502,
+                   "duration_ms": elapsed, "reason": snippet(detail, 200)},
+        )
     recent = {"ok": ok, "detail": snippet(detail, 200), "elapsedMs": elapsed, "checkedAt": result["checkedAt"]}
     try:
         merged_extra = dict(rows[0].get("extra") or {})
@@ -662,7 +678,10 @@ def test_provider(
             (dbcompat.json_param(merged_extra), pid),
         )
     except Exception as e:  # noqa: BLE001
-        print(f"[ai-service] save probe failed: {e}", flush=True)
+        log_biz.warning(
+            f"模型探针结果保存失败：{type(e).__name__}: {e}",
+            extra={"event": "ai.probe.save_failed", "status": 500},
+        )
     return result
 
 
@@ -910,11 +929,25 @@ def nl_to_ppl(
         tenants = pg_query("SELECT code, name FROM tenants WHERE enabled ORDER BY id")
     except Exception:  # noqa: BLE001
         tenants = []
-    return nl2ppl.generate(
+    model_label = f"{rows[0].get('provider')}/{rows[0].get('name') or rows[0].get('model') or '-'}"
+    result = nl2ppl.generate(
         q, rows[0], rules, tenant=effective,
         model_name=req.model_name, include_prompt=req.include_prompt,
         tenants=tenants,
     )
+    if result.get("ok"):
+        log_biz.info(
+            f"智能检索生成成功：模型 {model_label}，问句「{q[:100]}」，生成语句 {str(result.get('ppl') or '')[:160]}",
+            extra={"event": "ai.nl2ppl.ok", "target": model_label, "tenant": effective, "status": 200},
+        )
+    else:
+        log_biz.warning(
+            f"智能检索生成失败：模型 {model_label}，阶段 {result.get('stage')}，问句「{q[:100]}」，原因 {result.get('error')}",
+            extra={"event": "ai.nl2ppl.failed", "target": model_label, "tenant": effective,
+                   "status": 502, "stage": str(result.get("stage") or "-"),
+                   "reason": str(result.get("error") or "")[:200]},
+        )
+    return result
 
 
 @app.put("/grammar/{rid:int}")

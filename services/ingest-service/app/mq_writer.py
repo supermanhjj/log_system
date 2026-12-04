@@ -99,14 +99,7 @@ def publish(docs: List[Dict[str, Any]], tenant: str) -> int:
             return mq_activemq.send_batch(ACTIVEMQ_QUEUE, enriched, tenant)
         return _kw().publish(docs, tenant)
     except Exception as e:  # noqa: BLE001
-        log.error("mq.publish.failed", exc_info=e, extra={
-            "event": "mq.publish.failed",
-            "backend": name,
-            "target": target,
-            "count": len(docs),
-            "tenant": tenant or "-",
-            "reason": f"{type(e).__name__}: {e}"[:200],
-        })
+        raise
         raise
 
 

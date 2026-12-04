@@ -22,6 +22,7 @@
 """
 import os
 import json
+import logging
 import math
 import time
 from datetime import datetime, timezone, timedelta
@@ -36,6 +37,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from .es_client import EsClient
 from .authz import current_identity, resolve_tenant
 from . import ch_client
+
+log_svc = logging.getLogger("dashboard.service")
 
 ALARM_SERVICE_URL = os.getenv("ALARM_SERVICE_URL", "http://alarm-service:8000")
 # 检索耗时数据源：
@@ -108,7 +111,7 @@ def source_aliases(tenant: Optional[str]) -> Dict[str, str]:
                 for r in cur.fetchall()
             }
     except Exception as e:  # noqa: BLE001
-        print(f"[dashboard] source_aliases skipped: {e}", flush=True)
+        log_svc.warning(f"数据源别名加载跳过（使用内置映射）：{type(e).__name__}: {e}", extra={"event": "dashboard.aliases.skipped", "status": 500})
         return {}
 
 # ---------------------------------------------------------------------------
@@ -223,7 +226,7 @@ def count_docs(idx: str, gte: int, lte: int, extra_must: Optional[List[Dict]] = 
                 extra_sql = " AND ".join(parts) if parts else None
             return ch_client.count_docs(_tenant_of(idx), gte, lte, extra_sql)
         except Exception as ce:  # noqa: BLE001
-            print(f"[dashboard] CH count failed, fallback OS: {ce}", flush=True)
+            log_svc.warning(f"ClickHouse 计数失败，已回退 Elasticsearch：{type(ce).__name__}: {ce}", extra={"event": "dashboard.ch.fallback", "status": 503})
     must = [_time_must(gte, lte)]
     if extra_must:
         must.extend(extra_must)
@@ -248,7 +251,7 @@ def terms_on(idx: str, field: str, gte: int, lte: int, size: int = 50) -> Dict[s
         try:
             return ch_client.terms_on(_tenant_of(idx), field, gte, lte, size)
         except Exception as ce:  # noqa: BLE001
-            print(f"[dashboard] CH terms_on failed, fallback OS: {ce}", flush=True)
+            log_svc.warning(f"ClickHouse 聚合查询失败，已回退 Elasticsearch：{type(ce).__name__}: {ce}", extra={"event": "dashboard.ch.fallback", "status": 503})
     body = {
         "size": 0,
         "query": {"bool": {"must": [_time_must(gte, lte)]}},
@@ -418,7 +421,7 @@ def p95_target() -> int:
             if P95_TARGET_MIN <= n <= P95_TARGET_MAX:
                 value = n
     except Exception as e:  # noqa: BLE001
-        print(f"[dashboard-service] read search_p95_target failed: {e}", flush=True)
+        log_svc.warning(f"读取检索 P95 目标失败，使用默认值：{type(e).__name__}: {e}", extra={"event": "dashboard.p95_target.failed", "status": 500})
     if value is None:
         value = DEFAULT_P95_TARGET
     _PARAM_CACHE.update(ts=now, value=value)
@@ -491,7 +494,7 @@ def recent_alarm_events(tenant: str, authorization: Optional[str]) -> List[Dict[
             items = (resp.json() or {}).get("items") or []
     except Exception as e:  # noqa: BLE001
         # 告警服务暂时不可用时，概览卡片返回空，不用原始 WARN 日志伪造告警事件。
-        print(f"[dashboard-service] recent alarms skipped: {e}", flush=True)
+        log_svc.warning(f"概览读取告警失败（告警服务可能不可用）：{type(e).__name__}: {e}", extra={"event": "dashboard.alarms.failed", "status": 503})
         return []
 
     rows: List[Dict[str, Any]] = []
@@ -573,7 +576,7 @@ def overview(
                 {"t": ms_to_label(p["ts"], fmt), "v": p["count"]} for p in ch_hist
             ]
         except Exception as ce:  # noqa: BLE001
-            print(f"[dashboard] CH histogram failed, fallback OS: {ce}", flush=True)
+            log_svc.warning(f"ClickHouse 直方图统计失败，已回退 Elasticsearch：{type(ce).__name__}: {ce}", extra={"event": "dashboard.ch.fallback", "status": 503})
     if write_points is None:
         hist_body = {
             "size": 0,
@@ -871,7 +874,7 @@ def init_dashboard_table() -> None:
                          d["status"], d["default_range"], json.dumps(d["widgets"], ensure_ascii=False)),
                     )
     except Exception as e:  # noqa: BLE001
-        print(f"[dashboard-service] init dashboards table failed: {e}", flush=True)
+        log_svc.error(f"概览看板表初始化失败：{type(e).__name__}: {e}", extra={"event": "dashboard.init_table.failed", "status": 500})
 
 
 def _seed_dashboards() -> List[Dict[str, Any]]:
@@ -983,7 +986,7 @@ def dashboard_meta(tenant: Optional[str] = Query(None),
     try:
         seen = terms_on(index_for(tenant), "source_type", now - 7 * 86400 * 1000, now, size=50)
     except Exception as e:  # noqa: BLE001
-        print(f"[dashboard] source_type meta skipped: {e}", flush=True)
+        log_svc.warning(f"数据源类型元信息读取失败：{type(e).__name__}: {e}", extra={"event": "dashboard.source_type.failed", "status": 500})
         seen = {}
     source_types = sorted(k for k in seen if k)
     return {

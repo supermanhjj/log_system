@@ -3,10 +3,13 @@
 抽成独立模块是为了避免 storage.py 反向 import main.py 造成循环依赖。
 行为与原 main.write_audit 完全一致：失败不阻断业务，只留痕到服务日志。
 """
+import logging
 import json
 from typing import Any, Dict, Optional
 
 from .db import pg_exec
+
+log = logging.getLogger(__name__)
 
 
 def write_audit(user: Dict[str, Any], action: str, target: str = "",
@@ -22,4 +25,5 @@ def write_audit(user: Dict[str, Any], action: str, target: str = "",
              json.dumps(detail or {}, ensure_ascii=False), ip, result),
         )
     except Exception as e:  # noqa: BLE001
-        print(f"[system-service] audit write failed: {e}", flush=True)
+        log.warning(f"审计日志写入失败：{type(e).__name__}: {e}",
+            extra={"event": "system.audit.write_failed", "status": 500})

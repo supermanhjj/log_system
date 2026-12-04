@@ -9,6 +9,7 @@ docs/module-platform-admin.md）。
 租户编码与 Elasticsearch 真实索引对齐：default / acme / gp，
 登录时选定的租户即前端 `app.tenant`，检索链路无需再做映射。
 """
+import logging
 import os
 import threading
 import time
@@ -34,6 +35,8 @@ _reinit_at = 0.0
 
 from .dbconf import build_dsn  # PolarDB 优先，POSTGRES_* 仅兼容
 from . import dbcompat  # 双方言访问层
+
+log = logging.getLogger(__name__)
 
 PG_DSN = build_dsn("system-service", override="SYSTEM_PG_DSN")
 CST = timezone(timedelta(hours=8))
@@ -458,14 +461,14 @@ def _init_db_once() -> bool:
                    ON CONFLICT (tenant_code) DO NOTHING""",
                 (t["code"],),
             )
-        print("[system-service] init_db done", flush=True)
         INIT_DB_ERROR = None
         return True
     except Exception as e:  # noqa: BLE001
         # 建表/种子失败不阻塞启动（其他微服务可以先起来），但不能静默：
         # 把原因记进 INIT_DB_ERROR，/health 会带出来，日志里也留完整堆栈。
         INIT_DB_ERROR = f"{type(e).__name__}: {e}"
-        print(f"[system-service] init_db FAILED: {INIT_DB_ERROR}", flush=True)
+        log.error(f"数据库初始化失败：{INIT_DB_ERROR}",
+            extra={"event": "system.init_db.failed", "status": 500})
         traceback.print_exc()
         return False
 
@@ -478,7 +481,8 @@ def init_db(retry_delays: Tuple[float, ...] = _INIT_RETRY_DELAYS) -> bool:
     if _init_db_once():
         return True
     for delay in retry_delays:
-        print(f"[system-service] init_db 将在 {delay}s 后重试", flush=True)
+        log.warning(f"数据库初始化失败，将在 {delay} 秒后重试：{INIT_DB_ERROR}",
+            extra={"event": "system.init_db.retry", "status": 503})
         time.sleep(delay)
         if _init_db_once():
             return True

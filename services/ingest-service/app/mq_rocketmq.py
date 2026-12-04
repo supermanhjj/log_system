@@ -68,8 +68,6 @@ def _loads_tolerant(text: str) -> Any:
     try:
         return json.loads(text)
     except json.JSONDecodeError:
-        log.debug("rocketmq.json.compat", extra={
-            "event": "rocketmq.json.compat", "size": len(text)})
         return json.loads(_BARE_INT_KEY.sub(r'\1"\2":', text))
 
 
@@ -208,9 +206,6 @@ class _Client:
                 header, _ = self._request(addr, CODE_SEND_MESSAGE, ext, body)
             except Exception as e:  # noqa: BLE001
                 last_err = e
-                log.warning("rocketmq.send.broker_failed", extra={
-                    "event": "rocketmq.send.broker_failed", "target": f"{addr[0]}:{addr[1]}",
-                    "reason": f"{type(e).__name__}: {e}"[:200]})
                 continue
             if header.get("code") == 0:
                 return str((header.get("extFields") or {}).get("msgId", ""))
@@ -299,8 +294,8 @@ def decode_pull_body(body: bytes) -> List[Dict[str, Any]]:
                 "msgId": props.get("UNIQ_KEY") or props.get("KEYS") or "",
             })
         except Exception as e:  # noqa: BLE001
-            log.warning("rocketmq.consume.decode_failed", exc_info=e, extra={
-                "event": "rocketmq.consume.decode_failed",
+            log.warning(f"MQ 消费失败：队列 {queue_id} 偏移 {queue_offset} 的消息解析失败，已跳过 {total} 字节，原因 {type(e).__name__}: {e}", exc_info=e, extra={
+                "event": "rocketmq.consume.decode_failed", "status": 400,
                 "queue": str(queue_id), "offset": str(queue_offset),
                 "size": total, "reason": f"{type(e).__name__}: {e}"[:200]})
             pos = start + total

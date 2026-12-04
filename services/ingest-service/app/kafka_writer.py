@@ -112,8 +112,8 @@ def _get_producer() -> Optional[Producer]:
             _last_error = None
         except Exception as e:  # noqa: BLE001
             _last_error = f"{type(e).__name__}: {e}"
-            log.error("writer.kafka.failed", exc_info=e, extra={
-                "event": "writer.kafka.failed", "reason": _last_error[:200]})
+            # 生产者创建失败由调用方按消费/发送异常处理，这里不单独记日志
+
             _producer = None
     return _producer
 

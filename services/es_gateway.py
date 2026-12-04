@@ -21,12 +21,15 @@
 """
 import base64
 import json
+import logging
 import os
 import threading
 import time
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import httpx
+
+log_es = logging.getLogger("es.gateway")
 
 # 明细日志保留策略名：写入侧建索引、管理侧改配置都绑这一个策略。
 # 单独放在这里，避免 ingest / system 两个服务各写一份字符串（名字不一致会出现"策略在、索引没绑"）。
@@ -323,12 +326,18 @@ class EsClient:
                 except Exception as e:  # noqa: BLE001
                     # 探测失败不能假装是 7：认证错/未就绪时如实标 unknown，让日志一眼看出问题
                     self._version = "unknown"
-                    print(f"[es] 版本探测失败（{type(e).__name__}）: {str(e)[:160]}", flush=True)
+                    log_es.warning(
+                        f"Elasticsearch 版本探测失败：{type(e).__name__}: {str(e)[:160]}",
+                        extra={"event": "es.version.probe_failed", "status": 503},
+                    )
             if not self._announced:
                 self._announced = True
-                print(f"[es] engine=elasticsearch version={self._version} url={self.url} "
-                      f"auth={'apikey' if self._api_key else ('basic' if self._basic else 'none')}",
-                      flush=True)
+                log_es.info(
+                    f"已连接 Elasticsearch：版本 {self._version}，地址 {self.url}，"
+                    f"认证 {'apikey' if self._api_key else ('basic' if self._basic else 'none')}",
+                    extra={"event": "es.connect.ok", "status": 200,
+                           "version": self._version, "endpoint": self.url},
+                )
             return self._version
 
 
