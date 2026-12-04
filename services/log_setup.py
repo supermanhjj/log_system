@@ -50,6 +50,7 @@ _NOISY_PATHS = ("/health", "/healthz", "/metrics", "/ready", "/live")
 _EXTRA_FIELDS = (
     "event", "duration_ms", "path", "method", "status", "tenant", "count",
     "target", "reason", "queue", "index", "rule_id", "consumer", "retry",
+    "backend", "service_name", "topic", "stage",
 )
 
 

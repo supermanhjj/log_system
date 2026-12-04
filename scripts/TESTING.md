@@ -6,8 +6,9 @@
 
 ## 硬性约定
 
-1. **测试注入用独立 `cluster_id`**：统一写 `sgcc-test-ci`，不要复用真实环境的 `sgcc-test`。
-   数据源自动发现按 `cluster_id` 是否存在做过滤，用独立值可以从源头把测试数据与实际台账分开。
+1. **测试注入用固定 src_file 路径**：统一写 `/var/log/containers/ruilog-test/<case>.log`。
+   清理脚本按这个路径前缀识别测试数据，和真实容器日志区分开。
+   （`cluster_id` 目前不在索引 mapping 里、不会被索引，不能作为过滤条件使用。）
 
 2. **测试消息统一加前缀**：`REGRESSION-`、`NOCH-`、`SMOKE-`。
    清理脚本按前缀精确匹配，不依赖时间窗口。
@@ -19,7 +20,7 @@
    ./scripts/cleanup-test-data.sh             # 执行删除
    ```
 
-   脚本会按 `cluster_id=sgcc-test-ci` 或消息前缀删除，并在删除后回显剩余来源分布，
+   脚本会按 `src_file` 含 `ruilog-test` 或消息前缀删除，并在删除后回显剩余来源分布，
    确认清单里只剩正式登记的来源。
 
 4. **不要只在页面上点「停用」**：停用只是状态覆盖，测试数据仍在索引里，

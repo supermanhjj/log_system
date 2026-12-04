@@ -21,6 +21,7 @@ STOMP（纯 TCP + 文本帧）而不是 OpenWire（Java JMS 私有协议，Pytho
     ACTIVEMQ_RECEIPT_TIMEOUT  生产端等 broker 回执的秒数，默认 8
 """
 import json
+import logging
 import os
 import threading
 import time
@@ -28,6 +29,8 @@ import uuid
 from typing import Any, Dict, List, Optional
 
 import stomp
+
+log = logging.getLogger(__name__)
 
 HOST = os.getenv("ACTIVEMQ_HOST", "activemq")
 PORT = int(os.getenv("ACTIVEMQ_PORT", "61613"))
@@ -214,7 +217,10 @@ class ActiveMQConsumer:
             raw = frame.body
             text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw)
             doc = json.loads(text)
-        except Exception:  # noqa: BLE001  坏消息直接 ACK 掉，不堵队列
+        except Exception as e:  # noqa: BLE001  坏消息直接 ACK 掉，不堵队列
+            log.warning("mq.activemq.decode.failed", exc_info=e, extra={
+                "event": "mq.activemq.decode.failed", "queue": QUEUE,
+                "reason": f"{type(e).__name__}: {e}"[:200]})
             with mq_consumer._stats_lock:
                 mq_consumer.STATS["failed"] += 1
             self._ack([ack_id])
@@ -235,7 +241,10 @@ class ActiveMQConsumer:
             if mid:
                 try:
                     conn.ack(mid)
-                except Exception:  # noqa: BLE001  连接已断则交给 broker 重投
+                except Exception as e:  # noqa: BLE001  连接已断则交给 broker 重投
+                    log.warning("mq.activemq.ack.failed", exc_info=e, extra={
+                        "event": "mq.activemq.ack.failed",
+                        "reason": f"{type(e).__name__}: {e}"[:200]})
                     return
 
     def _flush(self) -> None:
@@ -252,6 +261,9 @@ class ActiveMQConsumer:
             try:
                 mq_consumer._write_batch(docs)
             except Exception as e:  # noqa: BLE001  ES 抖动：不 ACK，退避后重写
+                log.error("mq.consume.write.failed", exc_info=e, extra={
+                    "event": "mq.consume.write.failed", "backend": "activemq",
+                    "count": len(docs), "reason": f"{type(e).__name__}: {e}"[:200]})
                 with mq_consumer._stats_lock:
                     mq_consumer.STATS["failed"] += 1
                     mq_consumer.STATS["lastError"] = f"{type(e).__name__}: {e}"[:200]

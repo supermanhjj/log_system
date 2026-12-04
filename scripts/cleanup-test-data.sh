@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # 清理单元/回归/冒烟测试注入的数据，避免污染数据源台账与链路统计。
 #
-# 约定：所有测试注入统一使用 cluster_id=sgcc-test-ci（不要复用真实环境的 sgcc-test），
+# 约定：测试注入统一把 src_file 指向 /var/log/containers/ruilog-test/<case>.log，
 #       message 统一带 REGRESSION- / NOCH- / SMOKE- 前缀，便于精确清理。
+#       注意：cluster_id 目前不在索引 mapping 里（不会被索引），不能用它做过滤条件。
 #
 # 用法：
 #   ./scripts/cleanup-test-data.sh --dry-run   # 只统计命中条数，不删除
@@ -33,7 +34,7 @@ AUTH=(-s -u "${ES_USER}:${ES_PASS}" --noproxy '*')
 COUNT_URL="${ES_URL}/${IDX}/_count"
 
 echo "目标索引: ${IDX}"
-echo "匹配条件: cluster_id=${TEST_CLUSTER} 或 message 前缀 REGRESSION- / NOCH- / SMOKE-"
+echo "匹配条件: src_file 含 ruilog-test 或 message 含 REGRESSION- / NOCH- / SMOKE-"
 
 HIT=$(curl "${AUTH[@]}" -H 'Content-Type: application/json' -X POST "$COUNT_URL" -d "$BODY" \
   | python3 -c 'import json,sys; print(json.load(sys.stdin).get("count", 0))')

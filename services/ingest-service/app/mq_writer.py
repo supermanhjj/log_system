@@ -20,6 +20,7 @@
     ACTIVEMQ_HOST/PORT  仅 activemq 用，默认 activemq:61613（STOMP）
     ACTIVEMQ_QUEUE      不填时用 KAFKA_TOPIC_RAW 原名
 """
+import logging
 import os
 from typing import Any, Dict, List
 
@@ -33,6 +34,9 @@ ROCKETMQ_TOPIC = os.getenv(
     "ROCKETMQ_TOPIC",
     mq_rocketmq.normalize_topic(os.getenv("KAFKA_TOPIC_RAW", "ruilog.logs.raw")),
 )
+
+log = logging.getLogger(__name__)
+
 ACTIVEMQ_QUEUE = os.getenv("ACTIVEMQ_QUEUE") or os.getenv("KAFKA_TOPIC_RAW", "ruilog.logs.raw")
 
 
@@ -63,25 +67,47 @@ def backend() -> str:
 
 
 def publish(docs: List[Dict[str, Any]], tenant: str) -> int:
-    """把一批归一化日志写进 MQ，返回成功条数。"""
-    if backend() == "rocketmq":
-        # RocketMQ 消息体与 Kafka 保持同一份 schema：补 event_id 作为下游写入的幂等键
-        enriched = []
-        for seq, d in enumerate(docs):
-            payload = dict(d)
-            payload.setdefault("event_id", _kw()._event_id(d, seq))
-            enriched.append(payload)
-        return mq_rocketmq.send_batch(
-            ROCKETMQ_NAMESRV, ROCKETMQ_TOPIC, enriched, tenant, group=ROCKETMQ_GROUP
-        )
-    if backend() == "activemq":
-        enriched = []
-        for seq, d in enumerate(docs):
-            payload = dict(d)
-            payload.setdefault("event_id", _kw()._event_id(d, seq))
-            enriched.append(payload)
-        return mq_activemq.send_batch(ACTIVEMQ_QUEUE, enriched, tenant)
-    return _kw().publish(docs, tenant)
+    """把一批归一化日志写进 MQ，返回成功条数。
+
+    埋点说明：现场会按部署形态切换 Kafka / RocketMQ / ActiveMQ，
+    因此失败日志统一记 mq.publish.failed，backend 字段取当前真实组件，
+    便于在不同形态下用同一条检索语句定位（event:mq.publish.failed）。
+    """
+    name = backend()
+    target = {
+        "kafka": os.getenv("KAFKA_BROKER", "kafka:9092"),
+        "rocketmq": ROCKETMQ_NAMESRV,
+        "activemq": f"{os.getenv('ACTIVEMQ_HOST', 'activemq')}:{os.getenv('ACTIVEMQ_PORT', '61613')}",
+    }.get(name, "-")
+    try:
+        if name == "rocketmq":
+            # RocketMQ 消息体与 Kafka 保持同一份 schema：补 event_id 作为下游写入的幂等键
+            enriched = []
+            for seq, d in enumerate(docs):
+                payload = dict(d)
+                payload.setdefault("event_id", _kw()._event_id(d, seq))
+                enriched.append(payload)
+            return mq_rocketmq.send_batch(
+                ROCKETMQ_NAMESRV, ROCKETMQ_TOPIC, enriched, tenant, group=ROCKETMQ_GROUP
+            )
+        if name == "activemq":
+            enriched = []
+            for seq, d in enumerate(docs):
+                payload = dict(d)
+                payload.setdefault("event_id", _kw()._event_id(d, seq))
+                enriched.append(payload)
+            return mq_activemq.send_batch(ACTIVEMQ_QUEUE, enriched, tenant)
+        return _kw().publish(docs, tenant)
+    except Exception as e:  # noqa: BLE001
+        log.error("mq.publish.failed", exc_info=e, extra={
+            "event": "mq.publish.failed",
+            "backend": name,
+            "target": target,
+            "count": len(docs),
+            "tenant": tenant or "-",
+            "reason": f"{type(e).__name__}: {e}"[:200],
+        })
+        raise
 
 
 def health() -> Dict[str, Any]:
