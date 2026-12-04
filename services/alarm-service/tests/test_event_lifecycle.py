@@ -94,6 +94,8 @@ def _build_env(monkeypatch, state_rows, new_hit_ts=None):
     monkeypatch.setattr(main, "now_ms", lambda: 1763900000000)
 
     def query(sql, params=()):
+        if "FROM platform_health_events" in sql:
+            return []
         if "FROM alarm_rules" in sql:
             return [_rule()]
         return state_rows
@@ -135,3 +137,32 @@ def test_state_change_invalidates_eval_cache(monkeypatch):
     monkeypatch.setattr(main, "pg_exec", lambda sql, params=(): None)
     main.set_event_state("i6000", "rule:7", "已恢复", "陈立", "误报")
     assert "i6000" not in main._EVAL_CACHE
+
+
+def test_platform_health_event_is_merged_without_log_rule_fields(monkeypatch):
+    main._EVAL_CACHE.clear()
+    monkeypatch.setattr(main, "index_for", lambda tenant: "logs-i6000")
+    monkeypatch.setattr(main, "source_aliases", lambda tenant: {})
+    monkeypatch.setattr(main, "now_ms", lambda: 1763900000000)
+    row = {
+        "event_id": "health:mq", "name": "ActiveMQ 不可达", "level": "严重",
+        "source": "平台自监测 / 数据层", "component": "mq", "group_name": "数据层",
+        "health_status": "fail", "detail": "host.docker.internal:61613（STOMP）不可达",
+        "status": "告警中", "first_seen": _ts(5), "last_seen": _ts(0),
+    }
+
+    def query(sql, params=()):
+        if "FROM platform_health_events" in sql:
+            return [row]
+        return []
+
+    monkeypatch.setattr(main, "pg_query", query)
+    events = main.build_events("i6000")
+    assert len(events) == 1
+    ev = events[0]
+    assert ev["id"] == "health:mq"
+    assert ev["eventType"] == "platform_health"
+    assert ev["sourceName"] == "平台自监测"
+    assert ev["count"] is None
+    assert ev["sample"] is None
+    assert ev["healthStatus"] == "fail"

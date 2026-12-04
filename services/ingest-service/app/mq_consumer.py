@@ -37,11 +37,22 @@ MQ_TYPE = (os.getenv("MQ_TYPE", "kafka") or "kafka").strip().lower()
 NAMESRV = os.getenv("ROCKETMQ_NAMESRV", "")
 KAFKA_BROKER = os.getenv("KAFKA_BROKER", "kafka:9092")
 ACTIVEMQ_QUEUE = os.getenv("ACTIVEMQ_QUEUE") or os.getenv("KAFKA_TOPIC_RAW", "ruilog.logs.raw")
-TOPIC = (
-    ACTIVEMQ_QUEUE if MQ_TYPE == "activemq"
-    else os.getenv("ROCKETMQ_TOPIC") or mq_rocketmq.normalize_topic(
-        os.getenv("KAFKA_TOPIC_RAW", "ruilog.logs.raw"))
-)
+_RAW_TOPIC = os.getenv("KAFKA_TOPIC_RAW", "ruilog.logs.raw")
+
+
+def resolve_topic(mq_type: str, raw_topic: str, activemq_queue: str,
+                  rocketmq_topic: str = "") -> str:
+    """按 MQ 类型选择消费 Topic；只有 RocketMQ 需要把点号归一化成连字符。"""
+    mq_type = (mq_type or "kafka").strip().lower()
+    if mq_type == "activemq":
+        return activemq_queue
+    if mq_type == "rocketmq":
+        return rocketmq_topic or mq_rocketmq.normalize_topic(raw_topic)
+    return raw_topic
+
+
+TOPIC = resolve_topic(MQ_TYPE, _RAW_TOPIC, ACTIVEMQ_QUEUE,
+                      os.getenv("ROCKETMQ_TOPIC", ""))
 GROUP = os.getenv("MQ_CONSUMER_GROUP") or os.getenv("ROCKETMQ_GROUP", "ruilog-ingest")
 START_FROM = (os.getenv("MQ_CONSUMER_START", "latest") or "latest").strip().lower()
 BATCH = int(os.getenv("MQ_CONSUMER_BATCH", "64"))
@@ -310,6 +321,11 @@ def _start_kafka() -> None:
         "enable.auto.commit": False,
         "auto.offset.reset": "earliest" if START_FROM == "earliest" else "latest",
     }
+    family = os.getenv("KAFKA_BROKER_ADDRESS_FAMILY", "").strip()
+    if family:
+        # 双栈环境里 librdkafka 可能先走 IPv6，而 broker 只有 IPv4；
+        # 现场网络不支持 IPv6 时显式指定 v4，避免一直连不上。
+        conf["broker.address.family"] = family
     proto = os.getenv("KAFKA_SECURITY_PROTOCOL", "").strip().upper()
     if proto:
         conf["security.protocol"] = proto

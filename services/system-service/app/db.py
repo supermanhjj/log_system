@@ -294,6 +294,27 @@ def _init_db_once() -> bool:
             )
             """
         )
+        # 平台组件自监测事件：告警中心与自监测总览共用的持久化事件。
+        # 与日志规则事件分型展示，字段刻意不包含命中文档/样例日志等日志侧概念。
+        pg_exec(
+            """
+            CREATE TABLE IF NOT EXISTS platform_health_events (
+                event_id VARCHAR(128) PRIMARY KEY,
+                name TEXT NOT NULL,
+                level VARCHAR(16) NOT NULL,
+                source VARCHAR(128) NOT NULL,
+                component VARCHAR(64) NOT NULL,
+                group_name VARCHAR(32) NOT NULL DEFAULT '',
+                health_status VARCHAR(16) NOT NULL,
+                detail TEXT,
+                status VARCHAR(16) NOT NULL,
+                first_seen TIMESTAMP NOT NULL,
+                last_seen TIMESTAMP NOT NULL,
+                recovered_at TIMESTAMP NULL,
+                updated_at TIMESTAMP NOT NULL
+            )
+            """
+        )
         # ---- 日志空间管理（2026-11-16）：存储配置、租户配额、每日容量快照 ----
         # storage_config 是单行表：id 恒为 1 且 CHECK 约束挡住第二行，避免出现多份配置。
         pg_exec(

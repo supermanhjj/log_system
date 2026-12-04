@@ -5,6 +5,8 @@
 """
 import types
 
+import pytest
+
 from app import mq_activemq, mq_consumer, mq_writer
 
 
@@ -78,3 +80,22 @@ def test_activemq_destination_type(monkeypatch):
     assert mq_activemq.destination("ruilog.logs.raw") == "/topic/ruilog.logs.raw"
     monkeypatch.setattr(mq_activemq, "DEST_TYPE", "queue")
     assert mq_activemq.destination("ruilog.logs.raw") == "/queue/ruilog.logs.raw"
+
+
+def test_active_consumer_loop_raises_when_connection_is_down():
+    """broker 重启后连接断开，_loop 必须抛错让外层 start() 进入重连，不能原地 sleep。"""
+    consumer = mq_activemq.ActiveMQConsumer("ruilog.logs.raw", "ruilog-ingest", 16)
+    consumer.conn = types.SimpleNamespace(is_connected=lambda: False)
+
+    with pytest.raises(ConnectionError, match="准备重连"):
+        consumer._loop()
+
+
+def test_active_consumer_loop_raises_when_listener_reports_disconnect():
+    """STOMP 已断开但 is_connected() 仍为 True 时，也要按监听器标志触发重连。"""
+    consumer = mq_activemq.ActiveMQConsumer("ruilog.logs.raw", "ruilog-ingest", 16)
+    consumer.conn = types.SimpleNamespace(is_connected=lambda: True)
+    consumer._listener = types.SimpleNamespace(disconnected=True)
+
+    with pytest.raises(ConnectionError, match="准备重连"):
+        consumer._loop()

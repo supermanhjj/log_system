@@ -23,7 +23,7 @@ const selectedHost = ref('')
 const diagVisible = ref(false)
 const diagTenant = ref('')
 const topoEl = ref(null)
-const topoBox = ref({ W: 1100, H: 420 })
+const topoBox = ref({ W: 1200, H: 520 })
 let topoRO = null
 const refreshInFlight = ref(false)
 const selectedNodeId = ref(null)
@@ -178,9 +178,10 @@ async function openDiagnose() {
 
 function syncTopoBox() {
   const cw = topoEl.value?.clientWidth || 0
-  const ch = topoEl.value?.clientHeight || 360
+  const ch = topoEl.value?.clientHeight || 540
   if (!cw || !ch) return
-  topoBox.value = { W: Math.max(700, Math.round((420 * cw) / ch)), H: 420 }
+  const H = 540
+  topoBox.value = { W: Math.max(960, Math.round((H * cw) / ch)), H }
 }
 
 watch(diagTenant, async () => {
@@ -210,97 +211,266 @@ onBeforeUnmount(() => {
   topoRO = null
 })
 
-// 层不是固定模板：只渲染后端当前实际返回的节点所在的层，
-// 直写形态没有缓冲/计算节点时，拓扑不再出现空白「计算」列。
-const topoLayerGroups = [
-  { key: 'collector', title: '采集器', layers: ['collector'] },
-  { key: 'access', title: '接入/管控', layers: ['gateway', 'control'] },
+// 拓扑不是固定模板：后端按实际部署返回节点，前端只负责把它们排成
+// 「日志源 → 采集 → 接入 → 缓冲 → 计算 → 存储/索引 → 查询 → Web」。
+// 租户不再作为串行节点，改为泳道；业务系统节点承担租户标签。
+const topoStageDefs = [
+  { key: 'source', title: '日志源', layers: ['source'] },
+  { key: 'collector', title: '采集', layers: ['collector'] },
+  { key: 'access', title: '接入 / 管控', layers: ['gateway', 'control'] },
   { key: 'buffer', title: '缓冲', layers: ['buffer'] },
   { key: 'compute', title: '计算', layers: ['compute'] },
-  { key: 'storage', title: '存储', layers: ['storage'] },
-  { key: 'tenant', title: '租户', layers: ['tenant'] },
-  { key: 'index', title: '索引', layers: ['index'] },
-  { key: 'query', title: '查询/平台', layers: ['query', 'platform'] },
+  { key: 'storage', title: '存储 / 索引', layers: ['storage', 'index'] },
+  { key: 'query', title: '查询 / 平台', layers: ['query', 'platform'] },
   { key: 'web', title: 'Web 展示', layers: ['web'] },
 ]
-const topoColor = { ok: '#1f9d55', warn: '#d69e2e', fail: '#c53030', unknown: '#a0aec0' }
+const topoColor = { ok: '#03857e', warn: '#d69e2e', fail: '#c53030', unknown: '#a0aec0' }
+const topoQueryOrder = ['alarm', 'search', 'dashboard', 'system', 'auth', 'ai']
+const topoAccessOrder = ['ingest', 'agent']
+// 存储 / 索引竖排顺序：检索与索引相邻（同一类文本检索能力）→ 数据库 → 缓存
+const topoStorageGroups = [
+  ['es'],
+  ['index'],
+  ['pg', 'gauss', 'gaussdb', 'mysql', 'oracle', 'db', 'ch', 'clickhouse'],
+  ['redis', 'cache'],
+]
+const topoStorageRank = (id) => {
+  const s = String(id || '').toLowerCase()
+  const i = topoStorageGroups.findIndex((keys) => keys.some((k) => s === k || s.startsWith(`${k}:`) || s.startsWith(`${k}-`) || s.startsWith(`${k}_`)))
+  return i < 0 ? 99 : i
+}
+
+function topoBusinessLabel(label) {
+  const raw = String(label || '').trim()
+  if (!raw) return '业务系统'
+  if (raw.endsWith('系统') && !raw.includes('业务')) return raw.replace(/系统$/, '业务系统')
+  return raw
+}
+
+function topoNodeSub(n) {
+  if (n.layer === 'source') return '业务系统 · 日志源'
+  if (n.layer === 'collector') return n.meta?.version ? `v${n.meta.version}` : '采集器'
+  if (n.layer === 'gateway') return '鉴权 · 租户绑定'
+  if (n.layer === 'control') return '注册 · 心跳 · 配置下发'
+  if (n.layer === 'buffer') return n.label === 'ActiveMQ' ? 'STOMP 61613' : '消息缓冲'
+  if (n.layer === 'compute') return n.id === 'consumer' ? 'MQ 消费 → ES' : '解析 · 归一 · 富化'
+  if (n.layer === 'storage') {
+    if (n.id === 'es') return '明细存储'
+    if (n.id === 'pg') return '租户 · 配置 · 元数据'
+    if (n.id === 'redis') return '缓存 · 会话'
+    return n.meta?.active === false ? '可选能力 · 未部署' : '存储'
+  }
+  if (n.layer === 'index') return '索引 · 按天滚动'
+  if (n.layer === 'web') return '页面 · API 聚合'
+  if (n.layer === 'query' || n.layer === 'platform') {
+    return {
+      alarm: '规则 · 事件',
+      search: 'PQL · 上下文',
+      dashboard: '总览 · 趋势',
+      system: '租户 · 存储 · 配额',
+      auth: '登录 · RBAC',
+      ai: 'NL2PQL · 诊断',
+    }[n.id] || n.category
+  }
+  return n.statusText || ''
+}
+
+function topoNodeRadius(n) {
+  if (n.layer === 'source') return 25
+  if (n.layer === 'web') return 24
+  if (n.layer === 'storage' || n.layer === 'index') return 19
+  if (n.layer === 'collector' || n.layer === 'gateway') return 18
+  return 17
+}
 
 const topoLayout = computed(() => {
   if (!topology.value) return null
-  const W = topoBox.value.W
-  const H = topoBox.value.H
-  const left = 110
-  const right = W - 110
-  const hasEdge = (id) => (topology.value.edges || []).some((e) => e.source === id || e.target === id)
-  const groups = topoLayerGroups
-    .map((g) => ({ ...g, items: topology.value.nodes.filter((n) => g.layers.includes(n.layer)) }))
+  const W = topoBox.value.W || 1200
+  const H = 540
+  const left = 76
+  const right = W - 76
+  const allNodes = topology.value.nodes || []
+  const tenantNodes = allNodes.filter((n) => n.layer === 'tenant')
+  const sourceNodes = tenantNodes.map((n) => {
+    const code = n.meta?.tenant || String(n.id || '').split(':')[1] || ''
+    return {
+      ...n,
+      id: `source:${code}`,
+      sourceCode: code,
+      layer: 'source',
+      label: topoBusinessLabel(n.label),
+      category: '业务系统',
+      meta: { ...(n.meta || {}), tenant: code },
+      chip: code ? `租户 ${code}` : '',
+    }
+  })
+  if (!sourceNodes.length && app.tenant && app.tenant !== 'all') {
+    sourceNodes.push({
+      id: `source:${app.tenant}`,
+      sourceCode: app.tenant,
+      layer: 'source',
+      label: topoBusinessLabel(tenantLabel.value),
+      category: '业务系统',
+      status: 'unknown',
+      statusText: '未获取到租户状态',
+      meta: { tenant: app.tenant },
+      chip: `租户 ${app.tenant}`,
+    })
+  }
+
+  // 未部署的组件（meta.active === false）只在「组件健康」里展示，
+  // 不进入全链路图：链路只画当前真正参与部署的节点。
+  const baseNodes = allNodes.filter((n) => n.layer !== 'tenant' && n.meta?.active !== false)
+  const rawNodes = [...sourceNodes, ...baseNodes]
+  const baseEdges = (topology.value.edges || []).filter((e) => {
+    const s = String(e.source || '')
+    const t = String(e.target || '')
+    return !s.startsWith('tenant:') && !t.startsWith('tenant:') && !s.startsWith('source:') && !t.startsWith('source:')
+  })
+  const edgesRaw = [...baseEdges]
+
+  // 业务系统到采集器：原来后端画的是「采集器 → 租户（归属）」，
+  // 语义上应改为「业务系统 → 采集器（日志采集）」，租户只作为节点标签。
+  sourceNodes.forEach((s) => {
+    const code = s.sourceCode
+    const collectors = baseNodes.filter((n) => n.layer === 'collector' && (n.meta?.tenant || '') === code)
+    const metric = `近15分钟 ${s.meta?.recent15m ?? 0} 条`
+    if (collectors.length) {
+      collectors.forEach((c) => {
+        edgesRaw.push({ source: s.id, target: c.id, label: '日志采集', status: s.status, metric })
+      })
+    } else if (baseNodes.some((n) => n.id === 'ingest')) {
+      edgesRaw.push({ source: s.id, target: 'ingest', label: '日志采集', status: s.status, metric })
+    }
+  })
+
+  const hasEdge = (id) => edgesRaw.some((e) => e.source === id || e.target === id)
+  const groups = topoStageDefs
+    .map((g) => ({
+      ...g,
+      items: rawNodes.filter((n) => g.layers.includes(n.layer)),
+    }))
     .filter((g) => g.items.length)
   const span = Math.max(1, groups.length - 1)
-  const nodes = []
   groups.forEach((g, idx) => {
-    const x = groups.length === 1 ? W / 2 : left + idx * ((right - left) / span)
-    g.items.sort((a, b) => a.label.localeCompare(b.label, 'zh-CN'))
-    // 未参与当前链路的组件（未部署/未启用/待机，界面上是灰色）统一压在
-    // 该列最上方的一条"可选能力"带里，活动节点从它下方开始排；
-    // 这样主链路始终从顶部干净地往下走，不会被灰节点插在中间打断。
-    const isOptional = (n) => n.meta?.active === false && !hasEdge(n.id)
-    const optional = g.items.filter(isOptional)
+    g.x = groups.length === 1 ? W / 2 : left + idx * ((right - left) / span)
+    if (g.key === 'query') {
+      g.items.sort((a, b) => {
+        const ai = topoQueryOrder.indexOf(a.id)
+        const bi = topoQueryOrder.indexOf(b.id)
+        return (ai < 0 ? 99 : ai) - (bi < 0 ? 99 : bi)
+      })
+    } else if (g.key === 'access') {
+      g.items.sort((a, b) => topoAccessOrder.indexOf(a.id) - topoAccessOrder.indexOf(b.id))
+    } else if (g.key === 'storage') {
+      g.items.sort((a, b) => topoStorageRank(a.id) - topoStorageRank(b.id))
+    } else {
+      g.items.sort((a, b) => String(a.label).localeCompare(String(b.label), 'zh-CN'))
+    }
+  })
+
+  const nodes = []
+  // 坐标按层内「实际部署的节点数」动态均分：停用/新增组件只改变数量，
+  // 不再依赖写死的固定 y，避免未部署节点与在用节点挤在一起。
+  const spreadY = (count, top, bottom) =>
+    count <= 1
+      ? [(top + bottom) / 2]
+      : Array.from({ length: count }, (_, i) => top + ((bottom - top) * i) / (count - 1))
+  groups.forEach((g) => {
+    const optional = g.items.filter((n) => n.meta?.active === false && !hasEdge(n.id))
     const active = g.items.filter((n) => !optional.includes(n))
-    const optionalY = (i) => 62 + i * 46
-    const activeTop = optional.length ? 62 + optional.length * 46 + 52 : 62
-    const activeBottom = H - 46
+    // 存储 / 索引层与查询层一致：单列竖排，不再拆主副两列。
+    const mainItems = g.key === 'access' ? active.filter((n) => n.layer === 'gateway') : active
+    const controlItems = g.key === 'access' ? active.filter((n) => n.layer === 'control') : []
+    // 去掉未部署节点后画布上下都空出来了，重新划分布区：
+    // 118–462 为完整可用高度（节点半径 + 标签都在区间内），接入层上半给网关、下半给管控。
+    // 只有查询层用更宽的纵向区间；其余层维持原有 114–430，避免标签越出泳道
+    const TOP = g.key === 'query' ? 90 : 114
+    const BOTTOM = g.key === 'query' ? 476 : 430
+    const mainYs = spreadY(mainItems.length, TOP, g.key === 'access' ? 246 : BOTTOM)
+    const controlYs = spreadY(controlItems.length, 300, BOTTOM)
+    const optYs = spreadY(optional.length, TOP, TOP + 40)
     g.items.forEach((n) => {
-      let y
-      if (optional.includes(n)) {
-        y = optionalY(optional.indexOf(n))
+      let x = g.x
+      let y = 272
+      const isOptional = optional.includes(n)
+      if (isOptional) {
+        y = optYs[optional.indexOf(n)]
+      } else if (g.key === 'access') {
+        if (n.layer === 'control') {
+          y = controlYs[controlItems.indexOf(n)]
+        } else {
+          y = mainYs[mainItems.indexOf(n)]
+        }
       } else {
-        const i = active.indexOf(n)
-        y = active.length === 1
-          ? (activeTop + activeBottom) / 2
-          : activeTop + (i * (activeBottom - activeTop)) / (active.length - 1)
+        y = mainYs[active.indexOf(n)] ?? 272
       }
-      const r = n.layer === 'web' ? 24 : (n.layer === 'storage' ? 20 : (n.layer === 'collector' ? 14 : 17))
+
+      // 查询层节点多，半径略收，标签改为右置，避免上下排布时压到下一个节点
+      const r = topoNodeRadius(n) * (g.key === 'query' ? 0.7 : 1)
+      const code = n.sourceCode || sourceNodes[0]?.sourceCode || (app.tenant !== 'all' ? app.tenant : '')
+      const chip = n.layer === 'source'
+        ? (n.chip || (code ? `租户 ${code}` : ''))
+        : (n.layer === 'gateway' && code ? `tenant=${code}` : '')
+      const subLabel = topoNodeSub(n)
+      const color = isOptional ? topoColor.unknown : (topoColor[n.status] || topoColor.unknown)
       nodes.push({
-        ...n, x, y, r,
-        color: topoColor[n.status] || topoColor.unknown,
-        title: `${n.label} · ${statusMeta[n.status]?.text || n.statusText}${Object.entries(n.meta || {})
+        ...n, x, y, r, color, chip,
+        chipWidth: chip ? Math.max(56, Math.round(chip.length * 6.8 + 18)) : 0,
+        subLabel,
+        labelY: g.key === 'query' ? 13 : 16,
+        subY: chip ? r + 50 : (g.key === 'query' ? r + 24 : r + 30),
+        isOptional,
+        title: `${n.label} · ${statusMeta[n.status]?.text || n.statusText || n.status}${Object.entries(n.meta || {})
           .filter(([, v]) => v !== null && v !== undefined && v !== '')
           .map(([k, v]) => ` · ${k}: ${v}`).join('')}`,
       })
     })
   })
+
   const nodeMap = Object.fromEntries(nodes.map((n) => [n.id, n]))
-  const edges = topology.value.edges.map((e) => {
+  const edges = edgesRaw.map((e) => {
     const from = nodeMap[e.source]
     const to = nodeMap[e.target]
     if (!from || !to) return null
     const dx = to.x - from.x
     const dy = to.y - from.y
     const len = Math.hypot(dx, dy) || 1
-    // 反向边（如 redis→agent）与正向边端点相同，会完全重叠成一条线；
-    // 沿法线方向平移 6px，让「写入」「回读」两条依赖都能看见箭头。
+    // 反向边（如 redis→agent）沿法线偏移，避免与正向边完全重叠。
     const back = to.x < from.x
-    const ox = back ? (-dy / len) * 6 : 0
-    const oy = back ? (dx / len) * 6 : 0
+    const ox = back ? (-dy / len) * 7 : 0
+    const oy = back ? (dx / len) * 7 : 0
+    const x1 = from.x + (dx / len) * (from.r + 2) + ox
+    const y1 = from.y + (dy / len) * (from.r + 2) + oy
+    const x2 = to.x - (dx / len) * (to.r + 4) + ox
+    const y2 = to.y - (dy / len) * (to.r + 4) + oy
     return {
       ...e,
       key: `${e.source}->${e.target}`,
       forward: to.x >= from.x,
       flowDelay: `${((Math.min(from.x, to.x) / W) * 1.8).toFixed(2)}s`,
-      x1: from.x + (dx / len) * from.r + ox,
-      y1: from.y + (dy / len) * from.r + oy,
-      x2: to.x - (dx / len) * (to.r + 3) + ox,
-      y2: to.y - (dy / len) * (to.r + 3) + oy,
+      x1, y1, x2, y2,
+      d: `M ${x1} ${y1} C ${x1 + dx * .42} ${y1}, ${x2 - dx * .42} ${y2}, ${x2} ${y2}`,
       color: topoColor[e.status] || topoColor.unknown,
       title: `${from.label} → ${to.label} · ${e.label || ''}${e.metric ? ' · ' + e.metric : ''}`,
     }
   }).filter(Boolean)
+
+  const tenantCode = sourceNodes[0]?.sourceCode || (app.tenant !== 'all' ? app.tenant : '')
+  const lane = {
+    x: left - 26,
+    y: 64,
+    w: right - left + 52,
+    h: H - 92,
+    label: app.tenant === 'all' ? '多租户视图' : `租户 ${tenantCode || tenantLabel.value} 泳道`,
+    sub: '采集 → 查询全链路',
+    tabWidth: 204,
+  }
+  const stagePath = groups.map((g) => g.title).join(' → ')
   return {
-    W, H, nodes, edges,
-    guides: groups.map((g, idx) => ({
-      title: g.title,
-      x: groups.length === 1 ? W / 2 : left + idx * ((right - left) / span),
-    })),
+    W, H, nodes, edges, lane, stagePath,
+    guides: groups.map((g) => ({ title: g.title, x: g.x })),
+    boundaries: groups.slice(0, -1).map((g, i) => ({ x: (g.x + groups[i + 1].x) / 2 })),
   }
 })
 
@@ -311,7 +481,7 @@ const relatedNodeIds = computed(() => {
   const ids = new Set()
   if (!selectedNodeId.value) return ids
   ids.add(selectedNodeId.value)
-  ;(topology.value?.edges || []).forEach((e) => {
+  ;(topoLayout.value?.edges || []).forEach((e) => {
     if (e.source === selectedNodeId.value) ids.add(e.target)
     if (e.target === selectedNodeId.value) ids.add(e.source)
   })
@@ -320,9 +490,9 @@ const relatedNodeIds = computed(() => {
 const relatedEdgeKeys = computed(() => {
   const keys = new Set()
   if (!selectedNodeId.value) return keys
-  ;(topology.value?.edges || []).forEach((e) => {
+  ;(topoLayout.value?.edges || []).forEach((e) => {
     if (e.source === selectedNodeId.value || e.target === selectedNodeId.value) {
-      keys.add(`${e.source}->${e.target}`)
+      keys.add(e.key || `${e.source}->${e.target}`)
     }
   })
   return keys
@@ -378,10 +548,10 @@ const selectedNeighborCount = computed(() => Math.max(0, relatedNodeIds.value.si
       <div class="stat-card">
         <div class="stat-label">链路节点</div>
         <div class="stat-value">
-          <b class="stat-num">{{ topology?.summary?.nodes || 0 }}</b>
+          <b class="stat-num">{{ topoLayout?.nodes?.length ?? topology?.summary?.nodes ?? 0 }}</b>
           <span class="stat-unit">个</span>
         </div>
-        <div class="stat-foot">连接 {{ topology?.summary?.edges || 0 }} 条</div>
+        <div class="stat-foot">连接 {{ topoLayout?.edges?.length ?? topology?.summary?.edges ?? 0 }} 条</div>
       </div>
     </div>
 
@@ -421,34 +591,51 @@ const selectedNeighborCount = computed(() => Math.max(0, relatedNodeIds.value.si
       <div v-if="topoLayout" ref="topoEl" class="topo-scroll">
         <svg class="topo-svg" :viewBox="`0 0 ${topoLayout.W} ${topoLayout.H}`" preserveAspectRatio="xMidYMid meet" @click="selectedNodeId = null">
           <defs>
-            <marker id="topo-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
-              <path d="M 0 0 L 10 5 L 0 10 z" fill="#7d97ae" opacity="0.8" />
+            <marker id="topo-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto">
+              <path d="M 0 0 L 10 5 L 0 10 z" fill="#7fcabc" opacity="0.9" />
             </marker>
           </defs>
-          <g class="topo-guides">
-            <line v-for="g in topoLayout.guides" :key="g.title" :x1="g.x" :x2="g.x" y1="44" :y2="topoLayout.H - 14" />
-            <text v-for="g in topoLayout.guides" :key="`t-${g.title}`" :x="g.x" y="26" text-anchor="middle">{{ g.title }}</text>
+
+          <rect v-if="topoLayout.lane" class="tenant-lane"
+                :x="topoLayout.lane.x" :y="topoLayout.lane.y"
+                :width="topoLayout.lane.w" :height="topoLayout.lane.h" rx="16" />
+          <g v-if="topoLayout.lane" class="tenant-tab" :transform="`translate(${topoLayout.lane.x + 18}, ${topoLayout.lane.y})`">
+            <rect x="0" y="-13" :width="topoLayout.lane.tabWidth" height="26" rx="13" />
+            <text x="13" y="4" class="tenant-tab-text">
+              {{ topoLayout.lane.label }} <tspan class="tenant-tab-sub">{{ topoLayout.lane.sub }}</tspan>
+            </text>
           </g>
+
+          <g class="topo-guides">
+            <line v-for="(b, i) in topoLayout.boundaries" :key="`b-${i}`" :x1="b.x" :x2="b.x" y1="78" :y2="topoLayout.H - 28" />
+            <text v-for="g in topoLayout.guides" :key="g.title" :x="g.x" y="38" text-anchor="middle">{{ g.title }}</text>
+          </g>
+
           <g class="topo-edges">
-            <line v-for="(e, i) in topoLayout.edges" :key="`${e.source}-${e.target}-${i}`"
-                  :x1="e.x1" :y1="e.y1" :x2="e.x2" :y2="e.y2"
-                  :stroke="e.color" marker-end="url(#topo-arrow)" class="edge"
+            <path v-for="(e, i) in topoLayout.edges" :key="`${e.source}-${e.target}-${i}`"
+                  :d="e.d" :stroke="e.color" marker-end="url(#topo-arrow)" class="edge"
                   :class="{ 'is-focus': selectedNodeId && relatedEdgeKeys.has(e.key), 'is-muted': selectedNodeId && !relatedEdgeKeys.has(e.key) }">
               <title>{{ e.title }}</title>
-            </line>
-            <line v-for="(e, i) in topoLayout.edges" v-show="e.forward && (!selectedNodeId || relatedEdgeKeys.has(e.key))"
-                  :key="`flow-${e.source}-${e.target}-${i}`"
-                  :x1="e.x1" :y1="e.y1" :x2="e.x2" :y2="e.y2"
+            </path>
+            <path v-for="(e, i) in topoLayout.edges" v-show="e.forward && (!selectedNodeId || relatedEdgeKeys.has(e.key))"
+                  :key="`flow-${e.source}-${e.target}-${i}`" :d="e.d"
                   pathLength="100" class="flow-line"
                   :style="{ '--flow-delay': e.flowDelay, '--flow-color': e.color }" />
           </g>
+
           <g class="topo-nodes">
             <g v-for="n in topoLayout.nodes" :key="n.id" :transform="`translate(${n.x}, ${n.y})`" class="node"
-               :class="{ 'is-active': selectedNodeId === n.id, 'is-related': selectedNodeId && selectedNodeId !== n.id && relatedNodeIds.has(n.id), 'is-dimmed': selectedNodeId && !relatedNodeIds.has(n.id) }"
+               :class="{ 'is-active': selectedNodeId === n.id, 'is-related': selectedNodeId && selectedNodeId !== n.id && relatedNodeIds.has(n.id), 'is-dimmed': selectedNodeId && !relatedNodeIds.has(n.id), 'is-optional': n.isOptional, 'is-source': n.layer === 'source' }"
                @click.stop="selectedNodeId = selectedNodeId === n.id ? null : n.id">
               <circle v-if="selectedNodeId === n.id" class="node-halo" :r="n.r + 7" fill="none" stroke="#03857E" stroke-width="2" />
-              <circle :r="n.r" :fill="n.color" />
-              <text :y="n.r + 14" text-anchor="middle">{{ n.label }}</text>
+              <circle class="node-ring" :r="n.r + 5" fill="none" :stroke="n.color" stroke-width="5" />
+              <circle :r="n.r" :fill="n.color" :stroke-dasharray="n.layer === 'source' ? '4 4' : null" />
+              <text :y="n.r + n.labelY" text-anchor="middle" class="node-label">{{ n.label }}</text>
+              <g v-if="n.chip" class="node-chip" :transform="`translate(0, ${n.r + 30})`">
+                <rect :x="-n.chipWidth / 2" y="-9" :width="n.chipWidth" height="18" rx="9" />
+                <text y="4" text-anchor="middle" class="node-chip-text">{{ n.chip }}</text>
+              </g>
+              <text v-if="n.subLabel" :y="n.subY" text-anchor="middle" class="node-sub">{{ n.subLabel }}</text>
               <title>{{ n.title }}</title>
             </g>
           </g>
@@ -456,8 +643,8 @@ const selectedNeighborCount = computed(() => Math.max(0, relatedNodeIds.value.si
       </div>
       <el-empty v-else description="拓扑数据加载中" :image-size="60" />
       <div class="chart-foot">
-        <span>链路：按当前实际部署自动生成（{{ topoLayout?.guides?.map((g) => g.title).join(' → ') || '—' }}）</span>
-        <span>{{ tenantLabel }}</span>
+        <span>链路：{{ topoLayout?.stagePath || '—' }} · 按当前实际部署自动生成</span>
+        <span>{{ app.tenant === 'all' ? '多租户视图' : `租户 ${app.tenant}` }}</span>
       </div>
     </el-card>
 
@@ -486,7 +673,7 @@ const selectedNeighborCount = computed(() => Math.max(0, relatedNodeIds.value.si
                 <div class="health-name">
                   <span class="state-dot" :class="it.status" />{{ it.name }}
                 </div>
-                <div class="health-detail">{{ it.detail }}</div>
+                <div class="health-detail">{{ it.id === 'ingest' && it.status === 'ok' ? 'ok' : it.detail }}</div>
                 <div v-if="it.status !== 'ok' && it.reason" class="health-reason">原因：{{ it.reason }}</div>
               </div>
               <div class="health-right">
@@ -601,17 +788,22 @@ const selectedNeighborCount = computed(() => Math.max(0, relatedNodeIds.value.si
 .legend-dot.warn { background: #d69e2e; }
 .legend-dot.fail { background: #c53030; }
 .legend-dot.unknown { background: #a0aec0; }
-.topo-scroll { width: 100%; background: #F7F9FB; border: 1px solid var(--color-border-1); border-radius: 4px; overflow: hidden; }
-.topo-svg { display: block; width: 100%; height: 360px; }
-.topo-guides line { stroke: #BCCBDA; stroke-width: 1.2; stroke-dasharray: 5 5; }
-.topo-guides text { fill: #6F8499; font-size: 11px; }
-.edge { stroke-width: 1.5; opacity: .58; transition: opacity .18s ease, stroke-width .18s ease; }
+.topo-scroll { width: 100%; background: #FBFDFD; border: 1px solid var(--color-border-1); border-radius: 8px; overflow: hidden; }
+.topo-svg { display: block; width: 100%; height: 540px; }
+.tenant-lane { fill: rgba(3, 133, 126, .035); stroke: rgba(3, 133, 126, .30); stroke-width: 1; stroke-dasharray: 6 5; }
+.tenant-tab rect { fill: #fff; stroke: rgba(3, 133, 126, .34); stroke-width: 1; filter: drop-shadow(0 2px 4px rgba(3, 133, 126, .08)); }
+.tenant-tab-text { fill: #08766f; font-size: 10px; font-weight: 700; }
+.tenant-tab-sub { fill: #7a8a9a; font-size: 9px; font-weight: 500; }
+.topo-guides line { stroke: #D9E1E8; stroke-width: 1; stroke-dasharray: 4 5; }
+.topo-guides text { fill: #8493A3; font-size: 10px; letter-spacing: .04em; }
+.edge { fill: none; stroke-width: 1.8; opacity: .68; transition: opacity .18s ease, stroke-width .18s ease; }
 .edge:hover { opacity: 1; stroke-width: 3; }
 .edge.is-focus { opacity: 1; stroke-width: 2.6; }
-.edge.is-muted { opacity: .08; stroke-width: 1; }
+.edge.is-muted { opacity: .07; stroke-width: 1; }
 .flow-line {
+  fill: none;
   stroke: rgba(255, 255, 255, .98);
-  stroke-width: 3;
+  stroke-width: 2.6;
   stroke-dasharray: 10 90;
   stroke-dashoffset: 0;
   stroke-linecap: round;
@@ -628,15 +820,28 @@ const selectedNeighborCount = computed(() => Math.max(0, relatedNodeIds.value.si
   54%, 100% { stroke-dashoffset: -100; opacity: 0; }
 }
 .node { cursor: pointer; transition: opacity .18s ease; }
-.node circle { stroke: #fff; stroke-width: 2.5; filter: drop-shadow(0 3px 4px rgba(15, 42, 74, .18)); transition: stroke .18s ease, stroke-width .18s ease, filter .18s ease; }
-.node:hover circle { stroke: #0B3B66; stroke-width: 3; }
-.node text { fill: #25435F; font-size: 10px; pointer-events: none; transition: fill .18s ease, font-weight .18s ease; }
+.node > circle:not(.node-ring):not(.node-halo) {
+  stroke: #fff;
+  stroke-width: 2.5;
+  filter: drop-shadow(0 3px 4px rgba(15, 42, 74, .18));
+  transition: stroke .18s ease, stroke-width .18s ease, filter .18s ease;
+}
+.node .node-ring { opacity: .10; filter: none; pointer-events: none; }
+.node:hover > circle:not(.node-ring):not(.node-halo) { stroke: #0B3B66; stroke-width: 3; }
+.node-label { fill: #263442; font-size: 10px; font-weight: 600; pointer-events: none; transition: fill .18s ease, font-weight .18s ease; }
+.node-sub { fill: #8A98A8; font-size: 9px; pointer-events: none; }
+.node-chip rect { fill: #EEFAF8; stroke: #CCE9E4; stroke-width: 1; }
+.node-chip-text { fill: #0A7D74; font-size: 8.5px; font-weight: 700; pointer-events: none; }
+.node.is-optional { opacity: .72; }
+.node.is-optional .node-label { fill: #8B98A6; font-weight: 500; }
+.node.is-optional .node-ring { opacity: .06; }
+.node.is-source .node-label { fill: #145A56; font-weight: 700; }
 .node.is-dimmed { opacity: .2; }
 .node.is-related { opacity: 1; }
-.node.is-related circle { stroke: #0B5E63; filter: drop-shadow(0 0 7px rgba(3, 133, 126, .4)); }
+.node.is-related > circle:not(.node-ring):not(.node-halo) { stroke: #0B5E63; filter: drop-shadow(0 0 7px rgba(3, 133, 126, .4)); }
 .node.is-active { opacity: 1; }
-.node.is-active circle { stroke: #03857E; stroke-width: 3; filter: drop-shadow(0 0 10px rgba(3, 133, 126, .6)); }
-.node.is-active text { fill: #0B3B66; font-weight: 600; }
+.node.is-active > circle:not(.node-ring):not(.node-halo) { stroke: #03857E; stroke-width: 3; filter: drop-shadow(0 0 10px rgba(3, 133, 126, .6)); }
+.node.is-active .node-label { fill: #0B3B66; font-weight: 700; }
 .node .node-halo { stroke: #03857E; stroke-width: 2; filter: none; animation: haloPulse 1.6s ease-in-out infinite; }
 @keyframes haloPulse {
   0%, 100% { opacity: .3; }
@@ -711,6 +916,6 @@ const selectedNeighborCount = computed(() => Math.max(0, relatedNodeIds.value.si
   .head-bar { align-items: flex-start; }
   .card-meta { gap: 8px; }
   .stat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .topo-svg { height: 300px; }
+  .topo-svg { height: 420px; }
 }
 </style>

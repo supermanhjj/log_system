@@ -13,6 +13,8 @@ import {
   REAL_SOURCES,
   LEVELS,
   STATUS_OPTIONS,
+  EVENT_TYPES,
+  eventTypeLabel,
 } from '../api/alarms'
 
 const app = useAppStore()
@@ -28,6 +30,7 @@ const filters = reactive({
   keyword: '',
   level: '',
   status: '',
+  eventType: '',
   source: '',
   date: '',
 })
@@ -46,6 +49,7 @@ const updatedAtText = computed(() => fmt(updatedAt.value))
 const descText = computed(() => `数据每 60 秒自动刷新，最新更新 ${updatedAtText.value}`)
 const sourceOptions = computed(() => [
   { value: '', label: '全部来源' },
+  { value: '平台自监测', label: '平台自监测' },
   { value: '全部数据源', label: '全部数据源' },
   ...REAL_SOURCES.map((s) => ({ value: s, label: s })),
 ])
@@ -72,6 +76,14 @@ function levelTagType(level) {
   if (level === '警告') return 'warning'
   return 'info'
 }
+function eventTypeTagType(type) {
+  return type === 'platform_health' ? 'warning' : 'info'
+}
+function healthStatusLabel(status) {
+  if (status === 'fail') return '不可达'
+  if (status === 'warn') return '异常'
+  return status || '—'
+}
 function statusTagType(status) {
   if (status === '告警中') return 'warning'
   if (status === '已恢复') return 'success'
@@ -88,6 +100,7 @@ async function loadEvents(showTip = false) {
       keyword: filters.keyword,
       level: filters.level,
       status: filters.status,
+      eventType: filters.eventType,
       source: filters.source,
       date: filters.date,
       page: page.value,
@@ -113,6 +126,7 @@ function onReset() {
   filters.keyword = ''
   filters.level = ''
   filters.status = ''
+  filters.eventType = ''
   filters.source = ''
   filters.date = ''
   page.value = 1
@@ -245,6 +259,7 @@ async function onExport() {
       keyword: filters.keyword,
       level: filters.level,
       status: filters.status,
+      eventType: filters.eventType,
       source: filters.source,
       date: filters.date,
       page: 1,
@@ -338,6 +353,12 @@ onBeforeUnmount(() => stopAutoRefresh())
           </el-select>
         </div>
         <div class="filter-item">
+          <label>事件类型</label>
+          <el-select v-model="filters.eventType" placeholder="全部类型" clearable>
+            <el-option v-for="t in EVENT_TYPES" :key="t.value || 'all'" :label="t.label" :value="t.value" />
+          </el-select>
+        </div>
+        <div class="filter-item">
           <label>处理状态</label>
           <el-select v-model="filters.status" placeholder="全部状态" clearable>
             <el-option v-for="s in STATUS_OPTIONS" :key="s" :label="s" :value="s" />
@@ -386,6 +407,13 @@ onBeforeUnmount(() => stopAutoRefresh())
       >
         <el-table-column type="selection" width="44" align="center" header-align="center" />
         <el-table-column prop="name" label="告警名称" min-width="200" show-overflow-tooltip align="left" header-align="left" />
+        <el-table-column label="类型" width="100" align="center" header-align="center">
+          <template #default="{ row }">
+            <el-tag :type="eventTypeTagType(row.eventType)" size="small" effect="light">
+              {{ eventTypeLabel(row.eventType) }}
+            </el-tag>
+          </template>
+        </el-table-column>
         <el-table-column label="级别" width="90" align="center" header-align="center">
           <template #default="{ row }">
             <el-tag :type="levelTagType(row.level)" size="small" effect="light">{{ row.level }}</el-tag>
@@ -398,7 +426,7 @@ onBeforeUnmount(() => stopAutoRefresh())
         </el-table-column>
         <el-table-column label="命中次数" width="90" align="center" header-align="center">
           <template #default="{ row }">
-            <span class="count">{{ row.count }}</span>
+            <span class="count">{{ row.eventType === 'platform_health' ? '—' : row.count }}</span>
           </template>
         </el-table-column>
         <el-table-column label="状态" width="110" align="center" header-align="center">
@@ -451,13 +479,20 @@ onBeforeUnmount(() => stopAutoRefresh())
       <template v-if="currentEvent">
         <el-descriptions :column="1" border>
           <el-descriptions-item label="告警名称">{{ currentEvent.name }}</el-descriptions-item>
+          <el-descriptions-item label="事件类型">
+            <el-tag :type="eventTypeTagType(currentEvent.eventType)" size="small" effect="light">
+              {{ eventTypeLabel(currentEvent.eventType) }}
+            </el-tag>
+          </el-descriptions-item>
           <el-descriptions-item label="级别">
             <el-tag :type="levelTagType(currentEvent.level)" size="small" effect="light">{{ currentEvent.level }}</el-tag>
           </el-descriptions-item>
           <el-descriptions-item label="告警来源">{{ currentEvent.source }}</el-descriptions-item>
           <el-descriptions-item label="首次发生">{{ currentEvent.firstSeen }}</el-descriptions-item>
           <el-descriptions-item label="持续时长">{{ fmtDuration(currentEvent.durationSec) }}</el-descriptions-item>
-          <el-descriptions-item label="命中次数">{{ currentEvent.count }} 条（近 {{ currentEvent.windowMinutes }} 分钟）</el-descriptions-item>
+          <el-descriptions-item v-if="currentEvent.eventType === 'log_rule'" label="命中次数">{{ currentEvent.count }} 条（近 {{ currentEvent.windowMinutes }} 分钟）</el-descriptions-item>
+          <el-descriptions-item v-if="currentEvent.eventType === 'platform_health'" label="探测详情">{{ currentEvent.detail || '—' }}</el-descriptions-item>
+          <el-descriptions-item v-if="currentEvent.eventType === 'platform_health'" label="组件状态">{{ healthStatusLabel(currentEvent.healthStatus) }}</el-descriptions-item>
           <el-descriptions-item label="状态">
             <el-tag :type="statusTagType(currentEvent.status)" size="small" effect="light">{{ currentEvent.status }}</el-tag>
             <span v-if="currentEvent.closeReason" class="muted"> · {{ currentEvent.closeReason }}</span>
@@ -465,16 +500,16 @@ onBeforeUnmount(() => stopAutoRefresh())
           <el-descriptions-item v-if="currentEvent.handler" label="处理人">{{ currentEvent.handler }}</el-descriptions-item>
         </el-descriptions>
 
-        <div v-if="currentEvent.matchedSources && currentEvent.matchedSources.length" class="mini-block">
+        <div v-if="currentEvent.eventType === 'log_rule' && currentEvent.matchedSources && currentEvent.matchedSources.length" class="mini-block">
           <div class="mini-title">命中来源分布</div>
           <el-tag v-for="(s, i) in (currentEvent.matchedSourceNames || currentEvent.matchedSources)" :key="i" size="small" effect="plain" class="mini-tag">{{ s }}</el-tag>
         </div>
-        <div v-if="currentEvent.matchedHosts && currentEvent.matchedHosts.length" class="mini-block">
+        <div v-if="currentEvent.eventType === 'log_rule' && currentEvent.matchedHosts && currentEvent.matchedHosts.length" class="mini-block">
           <div class="mini-title">命中主机分布</div>
           <el-tag v-for="h in currentEvent.matchedHosts" :key="h" size="small" effect="plain" class="mini-tag">{{ h }}</el-tag>
         </div>
 
-        <div class="raw-section">
+        <div v-if="currentEvent.eventType === 'log_rule'" class="raw-section">
           <div class="raw-title">最近一条原始日志</div>
           <pre class="raw-block">{{ currentEvent.sample?.raw || currentEvent.sample?.message || '（无原始日志）' }}</pre>
         </div>
@@ -482,7 +517,7 @@ onBeforeUnmount(() => stopAutoRefresh())
 
       <template #footer>
         <el-button @click="drawerVisible = false">关闭</el-button>
-        <el-button @click="viewRelatedLog">查看关联日志</el-button>
+        <el-button v-if="currentEvent?.eventType === 'log_rule'" @click="viewRelatedLog">查看关联日志</el-button>
         <el-button
           v-if="currentEvent && currentEvent.status !== '已恢复'"
           type="primary"

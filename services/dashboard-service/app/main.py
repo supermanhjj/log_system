@@ -487,6 +487,7 @@ def recent_alarm_events(tenant: str, authorization: Optional[str]) -> List[Dict[
     rows: List[Dict[str, Any]] = []
     for ev in items:
         rows.append({
+            "eventType": ev.get("eventType") or "log_rule",
             "name": ev.get("name") or "—",
             "level": ev.get("level") or "—",
             "source": ev.get("source") or "—",

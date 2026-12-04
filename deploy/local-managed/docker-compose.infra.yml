@@ -106,6 +106,9 @@ services:
 
   # —— 聚合存储位：模拟云 ClickHouse / 云数据仓库 ——
   clickhouse:
+    # 模拟华为云测试环境不部署 ClickHouse，聚合走 ES。
+    # 需要时单独拉起：docker compose --profile aggregation up -d clickhouse
+    profiles: ["aggregation"]
     image: clickhouse/clickhouse-server:24.3
     container_name: ruilog-clickhouse
     environment:

@@ -22,10 +22,10 @@ resources:
 images:
   - name: ruilog-backend
     newName: ruilog-backend
-    newTag: k8s
+    newTag: v1203
   - name: ruilog-web
     newName: ruilog-web
-    newTag: k8s
+    newTag: topo13
 
 configMapGenerator:
   - name: ruilog-env

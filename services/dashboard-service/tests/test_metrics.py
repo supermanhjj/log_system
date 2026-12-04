@@ -68,6 +68,7 @@ def test_recent_alarm_events_uses_alarm_service(monkeypatch):
             return {
                 "items": [
                     {
+                        "eventType": "log_rule",
                         "name": "系统认证失败激增（authpriv）",
                         "level": "警告",
                         "source": "系统日志",
@@ -102,6 +103,7 @@ def test_recent_alarm_events_uses_alarm_service(monkeypatch):
     assert captured["params"] == {"tenant": "log-system", "page": 1, "pageSize": 5}
     assert captured["headers"] == {"Authorization": "Bearer test-token"}
     assert rows == [{
+        "eventType": "log_rule",
         "name": "系统认证失败激增（authpriv）",
         "level": "警告",
         "source": "系统日志",

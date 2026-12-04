@@ -6,9 +6,9 @@ resources:
 # 因此 tag 不用 latest（避免默认 Always），也不需要镜像仓库。
 images:
   - name: ruilog-backend
-    newTag: k8s
+    newTag: v1203
   - name: ruilog-web
-    newTag: k8s
+    newTag: topo13
   - name: ruilog-flink-job
     newTag: k8s
 patches:

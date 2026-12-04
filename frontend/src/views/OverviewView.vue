@@ -6,6 +6,7 @@ import { Refresh, Download } from '@element-plus/icons-vue'
 import { useAppStore } from '../stores/app'
 import { getOverview, RANGE_OPTIONS } from '../api/overview'
 import { getCapacity } from '../api/storage'
+import { eventTypeLabel } from '../api/alarms'
 
 const app = useAppStore()
 
@@ -576,6 +577,13 @@ onBeforeUnmount(() => {
       </template>
       <el-table :data="overview.recentAlarms" stripe size="small">
         <el-table-column prop="name" label="告警名称" min-width="220" show-overflow-tooltip />
+        <el-table-column label="类型" width="100">
+          <template #default="{ row }">
+            <el-tag :type="row.eventType === 'platform_health' ? 'warning' : 'info'" size="small" effect="light">
+              {{ eventTypeLabel(row.eventType) }}
+            </el-tag>
+          </template>
+        </el-table-column>
         <el-table-column label="级别" width="100">
           <template #default="{ row }">
             <el-tag :type="levelTagType(row.level)" size="small" effect="light">{{ row.level }}</el-tag>

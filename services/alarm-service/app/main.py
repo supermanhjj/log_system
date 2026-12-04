@@ -2,7 +2,8 @@
 
 对应原型 ALM-0401 / ALM-0402。设计原则与 dashboard-service / search-service 一致：
 - 事件主表 / 规则主表 / 状态流转落 PostgreSQL（alarm-service 是平台中唯一约定使用 PG 的服务）；
-- 告警事件的「实时判定」完全由本服务对 Elasticsearch 日志索引（logs-*）按规则实时聚合得出，
+- 告警事件分两类：日志规则事件（对 Elasticsearch logs-* 实时聚合）与平台自监测事件
+  （system-service 落库的组件健康事件），由本服务统一合并返回，前端按 eventType 分型；
   不依赖任何前端硬编码或样例数据；
 - 规则关闭 / 维护中等人工状态通过 Postgres 状态覆盖表（alarm_event_states）持久化，
   与 Elasticsearch 中的真实日志解耦，二者在列表接口合并返回。
@@ -830,6 +831,7 @@ def build_events(tenant: str) -> List[Dict[str, Any]]:
             continue
         event_id = f"rule:{r['id']}"
         ev["id"] = event_id
+        ev["eventType"] = "log_rule"
         # 人工状态覆盖
         st = pg_query(
             "SELECT status, handler, reason, updated_at FROM alarm_event_states "
@@ -853,8 +855,13 @@ def build_events(tenant: str) -> List[Dict[str, Any]]:
             ev["handler"] = None
             ev["closeReason"] = None
         events.append(ev)
+    # 平台自监测事件与日志规则事件合并为一个告警事件入口，前端按 eventType 分型。
+    events.extend(build_platform_events(tenant))
     aliases = source_aliases(tenant)
     for e in events:
+        if e.get("eventType") == "platform_health":
+            e["sourceName"] = "平台自监测"
+            continue
         e["sourceName"] = aliases.get(e.get("source"), e.get("source"))
         e["matchedSourceNames"] = [aliases.get(s, s) for s in (e.get("matchedSources") or [])]
         smp = e.get("sample") or {}
@@ -877,6 +884,100 @@ def set_event_state(tenant: str, event_id: str, status: str, handler=None, reaso
     )
     # 状态变更立即可见：清缓存
     _EVAL_CACHE.pop(tenant, None)
+
+
+def _platform_closed_covers_event(state: Dict[str, Any], first_ms: Optional[int]) -> bool:
+    """平台告警的人工关闭是否覆盖本次告警。
+
+    与日志告警不同，平台事件在故障持续期间会一直存在；用户关闭后不能因为
+    下一次探针仍失败就立刻重开。用「关闭时间 >= 本次 first_seen」判断：
+    关闭之后才出现的新一轮故障，会因 first_seen 更新而重新打开。
+    """
+    if state.get("status") != "已恢复":
+        return False
+    closed_ms = to_local_ms(state.get("updated_at"))
+    return bool(closed_ms and first_ms and closed_ms >= first_ms)
+
+
+def build_platform_events(tenant: str) -> List[Dict[str, Any]]:
+    """把 system-service 落库的平台组件告警转换成统一事件结构。
+
+    平台告警是全局的（不属于某个租户的日志），但人工处理状态沿用
+    alarm_event_states 的租户维度，避免 A 租户的关闭动作影响 B 租户。
+    """
+    try:
+        rows = pg_query(
+            "SELECT event_id, name, level, source, component, group_name,"
+            " health_status, detail, status, first_seen, last_seen"
+            " FROM platform_health_events WHERE status='告警中'"
+            " ORDER BY last_seen DESC"
+        )
+    except Exception as e:  # noqa: BLE001
+        # 表尚未建立或 system-service 未启动时，不能拖垮日志告警列表。
+        print(f"[alarm-service] platform events skipped: {e}", flush=True)
+        return []
+
+    events: List[Dict[str, Any]] = []
+    now = now_ms()
+    for r in rows:
+        eid = str(r.get("event_id") or "")
+        if not eid:
+            continue
+        first_ms = to_local_ms(r.get("first_seen"))
+        last_ms = to_local_ms(r.get("last_seen"))
+        status = "告警中"
+        handler = None
+        close_reason = None
+        try:
+            st = pg_query(
+                "SELECT status, handler, reason, updated_at FROM alarm_event_states "
+                "WHERE tenant=%s AND event_id=%s",
+                (tenant, eid),
+            )
+        except Exception:
+            st = []
+        if st:
+            state = dict(st[0])
+            if state.get("status") == "维护中":
+                status = "维护中"
+                handler = state.get("handler")
+                close_reason = state.get("reason")
+            elif state.get("status") == "已恢复":
+                if _platform_closed_covers_event(state, first_ms):
+                    status = "已恢复"
+                    handler = state.get("handler")
+                    close_reason = state.get("reason")
+                elif first_ms:
+                    # 关闭后再次故障：与日志告警一致，自动回到告警中
+                    set_event_state(tenant, eid, "告警中", None, None)
+        events.append({
+            "id": eid,
+            "eventType": "platform_health",
+            "ruleId": None,
+            "name": r.get("name") or "平台组件异常",
+            "level": r.get("level") or "警告",
+            "source": r.get("source") or "平台自监测",
+            "sourceName": "平台自监测",
+            "windowMinutes": None,
+            "threshold": None,
+            "count": None,
+            "firstSeen": to_local(r.get("first_seen")),
+            "firstSeenTs": first_ms,
+            "lastSeen": to_local(r.get("last_seen")),
+            "lastSeenTs": last_ms,
+            "durationSec": max(0, int((now - (first_ms or now)) / 1000)),
+            "matchedSources": [],
+            "matchedHosts": [],
+            "sample": None,
+            "status": status,
+            "handler": handler,
+            "closeReason": close_reason,
+            "detail": r.get("detail") or "",
+            "component": r.get("component"),
+            "group": r.get("group_name"),
+            "healthStatus": r.get("health_status"),
+        })
+    return events
 
 
 # ---------------------------------------------------------------------------
@@ -1466,6 +1567,7 @@ def list_events(
     keyword: str = Query("", description="规则名称 / 来源关键字"),
     level: str = Query("", description="告警级别：严重/警告/提示"),
     status: str = Query("", description="处理状态：告警中/已恢复/维护中"),
+    eventType: str = Query("", description="事件类型：log_rule/platform_health"),
     source: str = Query("", description="关联数据源"),
     date: str = Query("", description="首次发生日期 YYYY-MM-DD"),
     page: int = Query(1, ge=1),
@@ -1482,6 +1584,8 @@ def list_events(
         events = [e for e in events if e["level"] == level]
     if status:
         events = [e for e in events if e["status"] == status]
+    if eventType:
+        events = [e for e in events if e.get("eventType") == eventType]
     if source:
         events = [e for e in events if source in (e["source"] or "")]
     if date:
@@ -1505,6 +1609,8 @@ def event_related_query(event_id: str, tenant: Optional[str] = Query(None),
     ev = next((e for e in events if e["id"] == event_id), None)
     if not ev:
         raise HTTPException(status_code=404, detail="事件不存在或当前未触发")
+    if ev.get("eventType") == "platform_health":
+        raise HTTPException(status_code=400, detail="平台自监测事件没有关联日志")
     # ruleId 形如 "rule:3"
     rid = str(ev.get("ruleId") or "").split(":")[-1]
     rows = pg_query("SELECT * FROM alarm_rules WHERE id=%s", (int(rid),)) if rid.isdigit() else []

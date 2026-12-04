@@ -12,7 +12,7 @@ spec:
       # 而不是起来以后所有 /api 静默 502。
       initContainers:
         - name: render-nginx-conf
-          image: ruilog-web:k8s
+          image: ruilog-web:dev
           envFrom: [{ configMapRef: { name: ruilog-env } }]
           env:
             - name: POD_NAMESPACE
@@ -38,7 +38,7 @@ spec:
             - { name: nginx-conf-dir, mountPath: /etc/nginx/conf.d }
       containers:
         - name: web
-          image: ruilog-web:k8s
+          image: ruilog-web:dev
           ports: [{ containerPort: 80 }]
           volumeMounts:
             - { name: nginx-conf-dir, mountPath: /etc/nginx/conf.d }

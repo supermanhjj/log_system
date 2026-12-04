@@ -50,6 +50,7 @@ from .security import (
     require,
 )
 from .monitor import router as monitor_router
+from . import platform_health
 from .storage import router as storage_router
 
 app = FastAPI(title="system-service", version="0.3.0")
@@ -1162,4 +1163,6 @@ def on_startup() -> None:
     threading.Thread(target=_index_rollover_loop, name="index-rollover",
                      daemon=True).start()
     threading.Thread(target=_retention_bootstrap_loop, name="retention-bootstrap",
+                     daemon=True).start()
+    threading.Thread(target=platform_health.loop, name="platform-health-events",
                      daemon=True).start()

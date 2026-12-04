@@ -187,12 +187,17 @@ class ActiveMQConsumer:
     class _Listener(stomp.ConnectionListener):
         def __init__(self, owner: "ActiveMQConsumer") -> None:
             self.owner = owner
+            self.disconnected = False
 
         def on_message(self, frame) -> None:
             self.owner._on_message(frame)
 
         def on_error(self, frame) -> None:
             self.owner._on_error(str(getattr(frame, "body", "") or frame.headers)[:200])
+
+        def on_disconnected(self) -> None:
+            # broker 重启 / 网络抖动：通知消费循环退出，由外层重新建连订阅。
+            self.disconnected = True
 
     def _on_error(self, msg: str) -> None:
         from . import mq_consumer
@@ -277,9 +282,11 @@ class ActiveMQConsumer:
     def _loop(self) -> None:
         from . import mq_consumer
         while not self._stop.is_set():
-            if self.conn is None or not self.conn.is_connected():
-                time.sleep(1)
-                continue
+            if (self.conn is None or not self.conn.is_connected()
+                    or (self._listener and self._listener.disconnected)):
+                # 不能在这里 sleep 后继续：外层 start() 只有 _loop 退出/抛错才会重连，
+                # 否则 broker 重启后消费者会一直挂在死连接上，队列越积越多。
+                raise ConnectionError("ActiveMQ 消费连接已断开，准备重连")
             with self._lock:
                 idle = not self._pending
             if idle:
@@ -314,6 +321,9 @@ class ActiveMQConsumer:
                     except Exception:  # noqa: BLE001
                         pass
                     self.conn = None
+                    # 未 ACK 的消息 broker 会重投；清掉本地 pending，避免新连接 ACK 旧 ack-id。
+                    with self._lock:
+                        self._pending.clear()
                     time.sleep(3)
 
         threading.Thread(target=run, daemon=True, name="mq-consume-activemq").start()

@@ -2,7 +2,7 @@
 //
 // 告警中心全部数据均来自真实后端：
 //  - 告警规则：PostgreSQL 持久化（CRUD + 启用开关）
-//  - 告警事件：由后端对 Elasticsearch 日志索引（logs-*）按规则实时判定得出，无前端硬编码
+//  - 告警事件：日志规则事件 + 平台自监测事件，统一由后端合并返回，前端按 eventType 分型展示
 import axios from 'axios'
 import { attachAuth, currentTenant } from './http'
 
@@ -22,6 +22,16 @@ export const REAL_SOURCES = [
 
 export const LEVELS = ['严重', '警告', '提示']
 export const STATUS_OPTIONS = ['告警中', '已恢复', '维护中']
+export const EVENT_TYPES = [
+  { value: '', label: '全部类型' },
+  { value: 'log_rule', label: '日志告警' },
+  { value: 'platform_health', label: '平台告警' },
+]
+export function eventTypeLabel(type) {
+  if (type === 'platform_health') return '平台告警'
+  if (type === 'log_rule') return '日志告警'
+  return '—'
+}
 export const NOTIFY_OPTIONS = [
   { value: 'sms', label: '短信' },
   { value: 'email', label: '邮件' },

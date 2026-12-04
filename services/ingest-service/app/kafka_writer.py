@@ -90,6 +90,9 @@ def _new_producer() -> Producer:
         "message.timeout.ms": 15000,
         "client.id": "ruilog-ingest",
     }
+    family = os.getenv("KAFKA_BROKER_ADDRESS_FAMILY", "").strip()
+    if family:
+        conf["broker.address.family"] = family
     conf.update(security_conf())
     return Producer(conf)
 
