@@ -78,8 +78,9 @@ import sys as _log_sys
 _LOG_SERVICES_DIR = _log_os.path.dirname(_log_os.path.dirname(_log_os.path.dirname(_log_os.path.abspath(__file__))))
 if _LOG_SERVICES_DIR not in _log_sys.path:
     _log_sys.path.insert(0, _LOG_SERVICES_DIR)
-from log_setup import setup_logging, install_http_logging  # noqa: E402
+from log_setup import setup_logging, install_http_logging, get_logger  # noqa: E402
 setup_logging("ingest-service")
+log_biz = get_logger("ingest.batch")
 
 app = FastAPI(title="ingest-service", version="0.5.0")
 install_http_logging(app, "ingest-service")
@@ -1848,6 +1849,7 @@ def ingest_collector(
     平台只保留真实业务系统租户，不存在 logs-unknown 这类兜底桶。
     鉴权由 require_collector 依赖前置完成。
     """
+    t0 = time.perf_counter()
     if not isinstance(records, list) or not records:
         raise HTTPException(status_code=400, detail="records 不能为空")
     if len(records) > MAX_PAYLOAD:
@@ -1925,6 +1927,23 @@ def ingest_collector(
     if errors and os_ok == 0 and kafka_ok == 0 and ch_ok == 0:
         raise HTTPException(status_code=502, detail="; ".join(errors[:5]))
 
+    duration = round((time.perf_counter() - t0) * 1000, 1)
+    # 关键位置：只在异常批次留痕。
+    # 正常批次不能记——采集入口自己产生的日志会被采集器再采回来，
+    # 每一批都记会形成「采集 → 产生事件 → 再采集」的自激循环。
+    # 正常吞吐看指标；日志只留给「拒收、空批、明显变慢」这三种要人看的情况。
+    if rejected + unassigned > 0 or accepted == 0 or duration >= 1000:
+        log_biz.warning(
+            "ingest.batch.abnormal",
+            extra={
+                "event": "ingest.batch.abnormal",
+                "count": accepted,
+                "rejected": rejected + unassigned,
+                "tenant": ",".join(sorted(buckets.keys()))[:120] or "-",
+                "backend": kafka_writer.mode(),
+                "duration_ms": duration,
+            },
+        )
     if unassigned:
         detail = "；".join(f"{k}（{v} 条）" for k, v in list(reasons.items())[:3])
         print(

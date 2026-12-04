@@ -37,8 +37,9 @@ import sys as _log_sys
 _LOG_SERVICES_DIR = _log_os.path.dirname(_log_os.path.dirname(_log_os.path.dirname(_log_os.path.abspath(__file__))))
 if _LOG_SERVICES_DIR not in _log_sys.path:
     _log_sys.path.insert(0, _LOG_SERVICES_DIR)
-from log_setup import setup_logging, install_http_logging  # noqa: E402
+from log_setup import setup_logging, install_http_logging, get_logger  # noqa: E402
 setup_logging("auth-service")
+log_biz = get_logger("auth.login")
 
 app = FastAPI(title="auth-service", version="0.2.0")
 install_http_logging(app, "auth-service")
@@ -141,16 +142,25 @@ def login(req: LoginIn, request: Request):
         # 账号不存在与密码错误统一为同一句话，避免账号枚举
         write_audit(None, "登录失败", "账号或密码错误", ip,
                     result="failed", account=account, name=account)
+        log_biz.warning("auth.login.failed", extra={
+            "event": "auth.login.failed", "user": account, "tenant": req.tenant or "-",
+            "status": 401, "reason": "账号或密码错误"})
         raise HTTPException(status_code=401, detail="账号或密码错误，请重新输入")
 
     user = rows[0]
     if not user["enabled"]:
         write_audit(user, "登录失败", "账号已停用", ip, result="failed")
+        log_biz.warning("auth.login.failed", extra={
+            "event": "auth.login.failed", "user": account, "tenant": user["tenant_code"],
+            "status": 403, "reason": "账号已停用"})
         raise HTTPException(status_code=403, detail="该账号未开通平台权限，请联系管理员")
 
     want_tenant = (req.tenant or "").strip()
     if want_tenant and want_tenant != user["tenant_code"]:
         write_audit(user, "登录失败", f"租户不匹配（选择 {want_tenant}）", ip, result="failed")
+        log_biz.warning("auth.login.failed", extra={
+            "event": "auth.login.failed", "user": account, "tenant": want_tenant,
+            "status": 403, "reason": "租户不匹配"})
         raise HTTPException(
             status_code=403,
             detail=f"该账号不属于所选租户，请联系管理员（账号所属：{user['tenant_name']}）",
@@ -164,6 +174,10 @@ def login(req: LoginIn, request: Request):
     fresh = pg_query("SELECT last_login_at FROM users WHERE id=%s", (user["id"],))
     user["last_login_at"] = fresh[0]["last_login_at"] if fresh else None
     write_audit(user, "登录", "平台 Web 端", ip)
+    # 关键位置：谁、在哪个租户、从哪个 IP 登录成功
+    log_biz.info("auth.login", extra={
+        "event": "auth.login", "user": account, "tenant": user["tenant_code"],
+        "status": 200, "ip": ip})
     token = create_token(user)
     return {
         "ok": True,

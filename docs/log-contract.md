@@ -94,3 +94,40 @@ event:mq.publish.failed，按 reason 聚合
 3. 异常是否带了 `exc_info`（确保有 `error.stack`）
 4. 关键参数（数量、目标、队列、租户）是否放进了扩展字段
 5. 是否属于高频路径，需不需要降级到 DEBUG 或加采样
+
+## 七、两类日志：业务日志与系统日志
+
+平台只认两类来源，字段口径完全一致，不做第二套规范。
+
+### 7.1 业务日志（服务组件产生）
+
+来源是平台自己的服务，级别由服务声明，状态码是 HTTP 语义。
+
+关键位置必须产生事件，而不是只记录访问流水：
+
+| 服务 | 关键位置 | 事件 | 级别 | 关键字段 |
+|---|---|---|---|---|
+| ingest | 采集批次落库完成 | `ingest.batch.written` | INFO；0 条或 >1s 记 WARN | count、rejected、tenant、backend、duration_ms |
+| ingest | MQ 消费批量写库 | `mq.consume.batch` | INFO；失败 ERROR | queue、count、duration_ms |
+| ingest | MQ 投递/写库失败 | `mq.publish.failed`、`mq.write.failed` | ERROR | backend、target、count、reason |
+| search | 检索查询 | `search.query` | INFO；>1s WARN；异常 ERROR | index、tenant、hits、duration_ms |
+| search | 检索失败 | `search.query.failed` | ERROR | index、tenant、reason |
+| auth | 登录 | `auth.login` / `auth.login.failed` | 成功 INFO；失败 WARN | user、tenant、status、ip、reason |
+| 各服务 | 进程启动 | `app.startup` | INFO | version、env、mq_type、storage_mode |
+| web | 访问日志 | `http.access` | 2xx INFO、4xx WARN、5xx ERROR | method、path、status、duration_ms、UA |
+
+### 7.2 系统日志（数据库/中间件产生）
+
+来源是组件本身：`postgres`、`redis`、`activemq`、`elasticsearch`、`kafka`、`rocketmq-namesrv`、`rocketmq-broker`。
+级别从组件日志里解析（PG 的 `LOG/ERROR/WARNING`、Redis 的 `#/*`、AMQ 的 `WARN |`、ES 的 `log.level`）。
+`status` 只在能明确表达时填（连接失败、退出码），没有就留空，不硬造 0。
+
+平台侧已具备接收能力：`log_class=database|middleware`、`source_type`、`host` 台账归属、字段归一与索引模板都已就绪。
+采集器见 `scripts/infra-log-collector.py`（宿主机 `docker logs -f` 跟随 → 解析 → `/ingest/collector`），
+**默认不启动**，需要接入时按 `INFRA_CONTAINERS` 指定组件即可，无需改服务端。
+
+### 7.3 价值分级
+
+- `noise`：2xx 且 <300ms 的普通访问（页面轮询、心跳、探活），默认隐藏
+- `normal`：正常轨迹，保留
+- `important`：ERROR/WARN、4xx/5xx、慢请求（≥300ms）、业务失败事件、登录失败

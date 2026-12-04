@@ -45,8 +45,9 @@ import sys as _log_sys
 _LOG_SERVICES_DIR = _log_os.path.dirname(_log_os.path.dirname(_log_os.path.dirname(_log_os.path.abspath(__file__))))
 if _LOG_SERVICES_DIR not in _log_sys.path:
     _log_sys.path.insert(0, _LOG_SERVICES_DIR)
-from log_setup import setup_logging, install_http_logging  # noqa: E402
+from log_setup import setup_logging, install_http_logging, get_logger  # noqa: E402
 setup_logging("search-service")
+log_biz = get_logger("search.query")
 
 log = logging.getLogger(__name__)
 
@@ -570,8 +571,14 @@ def query(req: QueryReq, background: BackgroundTasks,
             body["query"] = {"bool": {"must": must}}
             resp = client.search(index=idx, body=body)
             total = _hit_total(resp)
-        background.add_task(record_search_metric, tenant, idx, "query",
-                            (time.perf_counter() - t0) * 1000, True)
+        cost = round((time.perf_counter() - t0) * 1000, 1)
+        background.add_task(record_search_metric, tenant, idx, "query", cost, True)
+        # 关键位置：查了哪个租户的哪个索引、命中多少条、花多久
+        log_biz.info(
+            "search.query",
+            extra={"event": "search.query", "index": idx, "tenant": tenant,
+                   "hits": total, "duration_ms": cost},
+        )
         code2name = {str(t.get("code")): str(t.get("name")) for t in tenant_directory()}
         aliases = source_aliases(tenant)
         return {
@@ -584,8 +591,14 @@ def query(req: QueryReq, background: BackgroundTasks,
             "hits": [normalize_hit(h, code2name, aliases) for h in resp["hits"]["hits"]],
         }
     except Exception as e:  # noqa: BLE001
-        background.add_task(record_search_metric, tenant, idx, "query",
-                            (time.perf_counter() - t0) * 1000, False)
+        cost = round((time.perf_counter() - t0) * 1000, 1)
+        background.add_task(record_search_metric, tenant, idx, "query", cost, False)
+        log_biz.error(
+            "search.query.failed",
+            exc_info=e,
+            extra={"event": "search.query.failed", "index": idx, "tenant": tenant,
+                   "duration_ms": cost, "reason": f"{type(e).__name__}: {e}"[:200]},
+        )
         raise HTTPException(status_code=502, detail=f"opensearch error: {e}")
 
 

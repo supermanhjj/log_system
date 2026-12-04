@@ -69,6 +69,7 @@ _EXTRA_FIELDS = (
     "target", "reason", "queue", "index", "rule_id", "consumer", "retry",
     "backend", "service_name", "topic", "stage",
     "summary", "remote_addr", "user_agent", "referer", "caller",
+    "hits", "user", "ip", "rules", "fired", "rejected", "result",
 )
 
 
