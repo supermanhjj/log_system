@@ -116,7 +116,7 @@ data:
     [INPUT]
         Name              tail
         Path              /var/log/containers/*_ruilog-managed_*.log
-        Exclude_Path      /var/log/containers/*ruilog-collector-*.log,/var/log/containers/*fluent-bit-own-logs-*.log
+        Exclude_Path      /var/log/containers/*ruilog-collector-*.log,/var/log/containers/*fluent-bit-own-logs-*.log,/var/log/containers/*_ruilog-managed_web-*.log
         Parser            cri
         Tag               kube.ruilog-managed
         Path_Key          src_file
@@ -125,6 +125,19 @@ data:
         Skip_Long_Lines   On
         storage.type      filesystem
 
+
+    # web 容器的 nginx access 是纯文本，整行入库看不出任何东西。
+    # 单独一路用 nginx parser 拆字段，服务端再据此生成「GET /api/... → 200 · Chrome」的摘要。
+    [INPUT]
+        Name              tail
+        Path              /var/log/containers/*_ruilog-managed_web-*.log
+        Parser            cri
+        Tag               kube.ruilog-nginx
+        Path_Key          src_file
+        DB                /var/lib/ruilog/ruilog-nginx.db
+        Mem_Buf_Limit     32MB
+        Skip_Long_Lines   On
+        storage.type      filesystem
     [FILTER]
         Name          parser
         Match         kube.ruilog-managed
@@ -140,6 +153,22 @@ data:
         Match         kube.ruilog-managed
         Rename        tenant_id req_tenant
 
+
+    [FILTER]
+        Name          parser
+        Match         kube.ruilog-nginx
+        Key_Name      log
+        Parser        ruilog_nginx_access
+        Reserve_Data  On
+        Preserve_Key  Off
+
+    [FILTER]
+        Name              record_modifier
+        Match             kube.ruilog-nginx
+        Record            log_class business
+        Record            source_type nginx
+        Record            cluster_id ruilog-managed
+        Record            service web
     [FILTER]
         Name              record_modifier
         Match             kube.ruilog-managed
@@ -185,6 +214,13 @@ data:
   parsers.conf: |
     # CRI 格式：time stream logtag log。不配这个 parser，整行会进 message，
     # 服务端所有 grok 规则全部失效。
+    # nginx access：方法/路径/状态/字节/来源页/UA 都要拆出来，否则整行没有检索价值
+    [PARSER]
+        Name        ruilog_nginx_access
+        Format      regex
+        Time_Key    event_time
+        Time_Format %d/%b/%Y:%H:%M:%S %z
+        Regex       ^(?<remote_addr>\S+)\s+-\s+(?<remote_user>\S+)\s+\[(?<event_time>[^\]]+)\]\s+"(?<request>[^"]*)"\s+(?<status>\d{3})\s+(?<body_bytes>\S+)\s+"(?<referer>[^"]*)"\s+"(?<user_agent>[^"]*)"(?:\s+"[^"]*")*$
     # 平台自身结构化日志（单行 JSON）：Time_Key 用日志自带的 ts，避免退化成采集时刻
     [PARSER]
         Name        ruilog_json

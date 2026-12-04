@@ -68,6 +68,7 @@ _EXTRA_FIELDS = (
     "event", "duration_ms", "path", "method", "status", "tenant", "count",
     "target", "reason", "queue", "index", "rule_id", "consumer", "retry",
     "backend", "service_name", "topic", "stage",
+    "summary", "remote_addr", "user_agent", "referer", "caller",
 )
 
 
@@ -215,6 +216,10 @@ def install_http_logging(app, service: str) -> None:
                     "method": request.method,
                     "status": status,
                     "duration_ms": duration,
+                    # 「谁请求谁」靠这三项：来源 IP、客户端类型、来源页
+                    "remote_addr": (request.client.host if request.client else "")[:64],
+                    "user_agent": request.headers.get("user-agent", "")[:200],
+                    "referer": request.headers.get("referer", "")[:200],
                 },
             )
         trace_id_var.reset(token_trace)

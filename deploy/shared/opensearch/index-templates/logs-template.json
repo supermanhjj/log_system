@@ -139,6 +139,23 @@
         },
         "req_tenant": {
           "type": "keyword"
+        },
+        "summary": {
+          "type": "text"
+        },
+        "user_agent": {
+          "type": "keyword",
+          "ignore_above": 512
+        },
+        "referer": {
+          "type": "keyword",
+          "ignore_above": 512
+        },
+        "remote_addr": {
+          "type": "keyword"
+        },
+        "caller": {
+          "type": "keyword"
         }
       }
     }

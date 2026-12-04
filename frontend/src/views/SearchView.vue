@@ -149,7 +149,8 @@ const rawLog = computed(() => {
 })
 // 上下文条目同样取采集原文
 function ctxLine(c) {
-  return c.log || c.raw || composeLogLine(c)
+  // 结构化日志优先展示摘要（含路径/状态/耗时/发起方），原始行只在没有摘要时兜底
+  return c.summary || c.log || c.raw || composeLogLine(c)
 }
 
 // PQL（管道语法）结果
@@ -1019,7 +1020,7 @@ watch(
             <el-table-column v-if="isVisible('tenant')" prop="tenant" label="租户" width="100" />
             <el-table-column v-if="isVisible('message')" label="内容" min-width="280">
               <template #default="{ row }">
-                <span class="message-cell">{{ row.message || row.raw || '—' }}</span>
+                <span class="message-cell">{{ row.summary || row.message || row.raw || '—' }}</span>
               </template>
             </el-table-column>
             <el-table-column v-if="isVisible('raw')" label="原始日志" min-width="320">
@@ -1083,7 +1084,8 @@ watch(
             </div>
           </div>
         </el-descriptions-item>
-        <el-descriptions-item label="日志内容">{{ currentRow.message }}</el-descriptions-item>
+        <el-descriptions-item label="概要" :span="2">{{ currentRow.summary || currentRow.message }}</el-descriptions-item>
+        <el-descriptions-item label="事件">{{ currentRow.message }}</el-descriptions-item>
       </el-descriptions>
 
       <!-- 上下文：前 2 条（原始日志上方） -->

@@ -130,6 +130,10 @@ def normalize_level(doc: Dict[str, Any]) -> str:
         return "ERROR"
     if status >= 400:
         return "WARN"
+    # 有 request/path 说明确实是 HTTP 访问记录，2xx/3xx 判 INFO；
+    # 没有这层证据时仍返回 UNKNOWN，避免解析器失效被静默兜底成 INFO
+    if 200 <= status < 400 and (doc.get("request") or doc.get("path")):
+        return "INFO"
     # 没有任何级别线索时返回 UNKNOWN，**不能兜底成 INFO**：
     # INFO 是合法级别，兜底会让"解析器没匹配上/上游改了格式"静默沉在信息级里，
     # 表现为"日志有、但级别统计永远很干净"，属于最难发现的一类数据质量问题。
@@ -225,6 +229,75 @@ def build_message(doc: Dict[str, Any]) -> str:
     return ""
 
 
+_UA_BROWSERS = (("Edg", "Edge"), ("Chrome", "Chrome"), ("Safari", "Safari"),
+                ("Firefox", "Firefox"))
+
+
+def _describe_caller(attrs: Dict[str, Any]) -> str:
+    """谁发起的请求：内部服务、浏览器还是命令行，附带来源页。"""
+    ua = str(attrs.get("user_agent") or "")
+    if not ua:
+        return ""
+    low = ua.lower()
+    if "python-httpx" in low or "python-requests" in low or "go-http-client" in low:
+        tag = "内部调用"
+    elif "curl" in low:
+        tag = "curl"
+    elif "mozilla" in low:
+        tag = next((n for k, n in _UA_BROWSERS if k.lower() in low), "浏览器")
+    else:
+        tag = ua.split(" ")[0][:24]
+    ref = str(attrs.get("referer") or "")
+    if ref:
+        try:
+            path = ref.split("//", 1)[1].split("/", 1)[1].split("?", 1)[0]
+            if path:
+                tag += f" · 来源页 /{path}"
+        except IndexError:
+            pass
+    return tag
+
+
+def build_summary(doc: Dict[str, Any], attrs: Dict[str, Any]) -> str:
+    """一句话说清这条日志发生了什么。
+
+    列表里只显示事件名（http.request / mq.write.failed）等于什么都没说：
+    看不出请求了什么、结果如何、谁发起的。摘要按「动作 + 结果 + 耗时 + 发起方」组织。
+    """
+    method = str(doc.get("method") or "").upper()
+    path = str(doc.get("path") or "")
+    if not path:
+        req = str(attrs.get("request") or "")
+        parts = req.split()
+        if len(parts) >= 2:
+            method, path = parts[0].upper(), parts[1]
+    status = doc.get("status")
+    if path:
+        line = f"{method} {path.split('?')[0]}".strip()
+        if status not in (None, ""):
+            line += f" → {status}"
+        dur = doc.get("duration_ms") or attrs.get("duration_ms")
+        if dur not in (None, ""):
+            line += f" · {dur}ms"
+        caller = _describe_caller(attrs)
+        if caller:
+            line += f" · {caller}"
+        return line[:300]
+
+    ev = str(doc.get("event") or "").strip()
+    if ev:
+        bits = []
+        for k in ("target", "queue", "topic", "index", "rule_id", "count"):
+            v = doc.get(k)
+            if v not in (None, ""):
+                bits.append(f"{k}={v}")
+        out = ev + (" " + " ".join(bits) if bits else "")
+        reason = str(doc.get("reason") or "")
+        return (out + (f" · {reason}" if reason else ""))[:300]
+
+    return str(doc.get("message") or "")[:300]
+
+
 def normalize(doc: Dict[str, Any]) -> Dict[str, Any]:
     """对一条记录做分类/级别/字段归一（不处理时间与租户，那是网关的职责）。"""
     out = dict(doc)
@@ -246,6 +319,14 @@ def normalize(doc: Dict[str, Any]) -> Dict[str, Any]:
         out["source"] = out["app"]
     out["level"] = level
     out["message"] = sanitize_text(build_message(out))
+    # 列表与详情默认展示这一句，而不是光秃秃的事件名
+    out["summary"] = build_summary(out, attrs)
+    # 耗时被 ATTR_KEYS 收进 attrs 后无法聚合，这里提回顶层（模板里是 float）
+    if attrs.get("duration_ms") not in (None, ""):
+        try:
+            out["duration_ms"] = float(attrs["duration_ms"])
+        except (TypeError, ValueError):
+            pass
     if out.get("raw"):
         out["raw"] = sanitize_text(str(out["raw"]))
     if sev is not None:
