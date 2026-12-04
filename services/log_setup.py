@@ -37,6 +37,7 @@ import logging
 import os
 import socket
 import sys
+import threading
 import time
 import uuid
 from contextvars import ContextVar
@@ -47,6 +48,22 @@ tenant_var: ContextVar[str] = ContextVar("tenant", default="-")
 
 _HOST = os.getenv("HOSTNAME") or socket.gethostname() or "-"
 _NOISY_PATHS = ("/health", "/healthz", "/metrics", "/ready", "/live")
+# 采集入口自身：成功请求静默（否则采集器写日志 → 日志又被采集，形成自激）；
+# 失败仍要留痕，但按服务实例节流，避免持续故障时把日志通道打爆。
+_FEEDBACK_PATHS = ("/ingest/collector",)
+_FEEDBACK_THROTTLE_SEC = 10.0
+_feedback_ts = 0.0
+_feedback_lock = threading.Lock()
+
+
+def _feedback_should_log() -> bool:
+    global _feedback_ts
+    now = time.time()
+    with _feedback_lock:
+        if now - _feedback_ts < _FEEDBACK_THROTTLE_SEC:
+            return False
+        _feedback_ts = now
+        return True
 _EXTRA_FIELDS = (
     "event", "duration_ms", "path", "method", "status", "tenant", "count",
     "target", "reason", "queue", "index", "rule_id", "consumer", "retry",
@@ -177,7 +194,12 @@ def install_http_logging(app, service: str) -> None:
         duration = round((time.perf_counter() - started) * 1000, 1)
         status = getattr(response, "status_code", 200)
         response.headers["X-Trace-Id"] = trace_id
-        if not _is_noisy(request.url.path):
+        is_feedback = request.url.path.startswith(_FEEDBACK_PATHS)
+        if is_feedback and status < 400:
+            pass
+        elif is_feedback and not _feedback_should_log():
+            pass
+        elif not _is_noisy(request.url.path):
             if status >= 500:
                 level = logging.ERROR
             elif status >= 400:

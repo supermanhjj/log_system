@@ -112,6 +112,33 @@
         },
         "parse_status": {
           "type": "keyword"
+        },
+        "event": {
+          "type": "keyword"
+        },
+        "event_id": {
+          "type": "keyword"
+        },
+        "service": {
+          "type": "keyword"
+        },
+        "logger": {
+          "type": "keyword"
+        },
+        "path": {
+          "type": "keyword"
+        },
+        "method": {
+          "type": "keyword"
+        },
+        "duration_ms": {
+          "type": "float"
+        },
+        "trace_id": {
+          "type": "keyword"
+        },
+        "req_tenant": {
+          "type": "keyword"
         }
       }
     }
