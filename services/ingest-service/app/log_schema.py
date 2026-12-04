@@ -134,6 +134,16 @@ def normalize_level(doc: Dict[str, Any]) -> str:
     # 没有这层证据时仍返回 UNKNOWN，避免解析器失效被静默兜底成 INFO
     if 200 <= status < 400 and (doc.get("request") or doc.get("path")):
         return "INFO"
+    # 事件名自带语义（mq.publish.failed / search.ppl.failed ...）：
+    # 埋点事件一定是有意记录的，采集端丢了 level 也不该留 UNKNOWN。
+    ev = str(doc.get("event") or "").strip()
+    if ev:
+        if ev.endswith((".failed", ".error", ".fatal")):
+            return "ERROR"
+        if ev.endswith(".warn"):
+            return "WARN"
+        return "INFO"
+
     # 没有任何级别线索时返回 UNKNOWN，**不能兜底成 INFO**：
     # INFO 是合法级别，兜底会让"解析器没匹配上/上游改了格式"静默沉在信息级里，
     # 表现为"日志有、但级别统计永远很干净"，属于最难发现的一类数据质量问题。
