@@ -258,6 +258,35 @@ def _describe_caller(attrs: Dict[str, Any]) -> str:
     return tag
 
 
+def classify_signal(doc: Dict[str, Any], attrs: Dict[str, Any], level: str) -> str:
+    """这条日志对"定位故障"有没有价值。
+
+    平台自身日志里绝大多数是页面轮询、心跳、探活这类 2xx 访问记录：
+    留在库里可以看趋势，但混在上下文里只会把真正的问题埋掉。
+    noise = 日常访问；normal = 正常轨迹；important = 需要人看。
+    """
+    if level in ("ERROR", "FATAL", "WARN"):
+        return "important"
+    event = str(doc.get("event") or "")
+    if event and event != "http.request":
+        return "important"          # mq 失败、检索失败、告警规则失败等业务事件
+    try:
+        status = int(doc.get("status") or 0)
+    except (TypeError, ValueError):
+        status = 0
+    if status >= 400:
+        return "important"
+    try:
+        dur = float(attrs.get("duration_ms") or doc.get("duration_ms") or 0)
+    except (TypeError, ValueError):
+        dur = 0.0
+    if dur >= 300:
+        return "important"          # 慢请求：页面卡顿的第一现场
+    if doc.get("path") or attrs.get("request"):
+        return "noise"              # 2xx 且不慢的普通访问
+    return "normal"
+
+
 def build_summary(doc: Dict[str, Any], attrs: Dict[str, Any]) -> str:
     """一句话说清这条日志发生了什么。
 
@@ -321,6 +350,7 @@ def normalize(doc: Dict[str, Any]) -> Dict[str, Any]:
     out["message"] = sanitize_text(build_message(out))
     # 列表与详情默认展示这一句，而不是光秃秃的事件名
     out["summary"] = build_summary(out, attrs)
+    out["signal"] = classify_signal(out, attrs, level)
     # 耗时被 ATTR_KEYS 收进 attrs 后无法聚合，这里提回顶层（模板里是 float）
     if attrs.get("duration_ms") not in (None, ""):
         try:
