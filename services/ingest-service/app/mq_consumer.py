@@ -21,6 +21,7 @@
 """
 import base64
 import json
+import logging
 import os
 import threading
 import time
@@ -28,6 +29,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from . import ch_writer
 from . import index_manager
+
+log = logging.getLogger(__name__)
 from . import mq_activemq
 from .es_client import bulk as es_bulk
 from . import mq_rocketmq
@@ -290,6 +293,8 @@ class _RocketConsumer:
                     STATS["failed"] += 1
                     STATS["lastError"] = f"{type(e).__name__}: {e}"[:200]
                     STATS["lastErrTs"] = int(time.time() * 1000)
+                log.error("mq.consume.failed", exc_info=e, extra={
+                    "event": "mq.consume.failed", "reason": f"{type(e).__name__}: {e}"[:200]})
                 self._drop()
                 broker = None
                 time.sleep(3)
@@ -365,6 +370,9 @@ def _start_kafka() -> None:
                     STATS["failed"] += 1
                     STATS["lastError"] = f"{type(e).__name__}: {e}"[:200]
                     STATS["lastErrTs"] = int(time.time() * 1000)
+                log.error("mq.write.failed", exc_info=e, extra={
+                    "event": "mq.write.failed", "count": len(docs),
+                    "reason": f"{type(e).__name__}: {e}"[:200]})
                 time.sleep(3)
     threading.Thread(target=loop, daemon=True, name="mq-consume-kafka").start()
 
@@ -392,6 +400,8 @@ def start() -> None:
         with _stats_lock:
             STATS["lastError"] = f"{type(e).__name__}: {e}"[:200]
             STATS["lastErrTs"] = int(time.time() * 1000)
+        log.error("mq.start.failed", exc_info=e, extra={
+            "event": "mq.start.failed", "reason": f"{type(e).__name__}: {e}"[:200]})
         print(f"[mq-consumer] start failed: {e}", flush=True)
 
 

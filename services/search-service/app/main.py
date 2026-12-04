@@ -13,6 +13,7 @@ logs-<tenant>；tenant=all 走 logs-* 并按需附加 tenant_id 过滤（由鉴�
 """
 import json
 import os
+import logging
 import re
 import time
 from datetime import datetime, timezone, timedelta
@@ -38,7 +39,19 @@ SEARCH_VERIFY_CERTS = os.getenv("SEARCH_INSECURE", "").lower() not in ("1", "tru
 # 连接惰性建立，模块导入不触发网络。
 client = EsClient.from_env()
 
+# ---- 统一结构化日志（stdout JSON，供平台自采） ----
+import os as _log_os
+import sys as _log_sys
+_LOG_SERVICES_DIR = _log_os.path.dirname(_log_os.path.dirname(_log_os.path.dirname(_log_os.path.abspath(__file__))))
+if _LOG_SERVICES_DIR not in _log_sys.path:
+    _log_sys.path.insert(0, _LOG_SERVICES_DIR)
+from log_setup import setup_logging, install_http_logging  # noqa: E402
+setup_logging("search-service")
+
+log = logging.getLogger(__name__)
+
 app = FastAPI(title="search-service", version="0.3.0")
+install_http_logging(app, "search-service")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -627,6 +640,10 @@ def pql(req: PqlReq, background: BackgroundTasks,
     except Exception as e:  # noqa: BLE001
         background.add_task(record_search_metric, tenant, idx, "pql",
                             (time.perf_counter() - t0) * 1000, False)
+        log.error("search.ppl.failed", exc_info=e, extra={
+            "event": "search.ppl.failed", "index": idx,
+            "duration_ms": round((time.perf_counter() - t0) * 1000, 1),
+            "reason": f"{type(e).__name__}: {e}"[:200]})
         raise HTTPException(status_code=502, detail=f"ppl error: {e}")
 
 

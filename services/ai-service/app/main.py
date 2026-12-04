@@ -39,7 +39,17 @@ PG_DSN = build_dsn("ai-service", override="AI_PG_DSN")
 INGEST_META_URL = os.getenv("AI_INGEST_META_URL", "http://ingest-service:8000/meta")
 CST = timezone(timedelta(hours=8))
 
+# ---- 统一结构化日志（stdout JSON，供平台自采） ----
+import os as _log_os
+import sys as _log_sys
+_LOG_SERVICES_DIR = _log_os.path.dirname(_log_os.path.dirname(_log_os.path.dirname(_log_os.path.abspath(__file__))))
+if _LOG_SERVICES_DIR not in _log_sys.path:
+    _log_sys.path.insert(0, _LOG_SERVICES_DIR)
+from log_setup import setup_logging, install_http_logging  # noqa: E402
+setup_logging("ai-service")
+
 app = FastAPI(title="ai-service", version="0.1.0")
+install_http_logging(app, "ai-service")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],

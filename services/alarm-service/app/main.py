@@ -15,6 +15,7 @@
 租户隔离：tenant → logs-<tenant>（all → logs-*），与 search / dashboard 一致。
 """
 import os
+import logging
 import json
 import time
 import traceback
@@ -54,7 +55,19 @@ NOTIFY_LABELS = {"sms": "短信", "email": "邮件"}
 NOTIFY_VALUES = {"sms", "email"}
 LEVELS = ["严重", "警告", "提示"]
 
+# ---- 统一结构化日志（stdout JSON，供平台自采） ----
+import os as _log_os
+import sys as _log_sys
+_LOG_SERVICES_DIR = _log_os.path.dirname(_log_os.path.dirname(_log_os.path.dirname(_log_os.path.abspath(__file__))))
+if _LOG_SERVICES_DIR not in _log_sys.path:
+    _log_sys.path.insert(0, _LOG_SERVICES_DIR)
+from log_setup import setup_logging, install_http_logging  # noqa: E402
+setup_logging("alarm-service")
+
+log = logging.getLogger(__name__)
+
 app = FastAPI(title="alarm-service", version="0.4.0")
+install_http_logging(app, "alarm-service")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -672,6 +685,9 @@ def evaluate_rule(rule: Dict[str, Any], idx: str, now: int) -> Optional[Dict[str
     try:
         cnt = int(os_client.count(index=idx, body={"query": query}).get("count", 0))
     except Exception as e:  # noqa: BLE001
+        log.error("alarm.rule.count_failed", exc_info=e, extra={
+            "event": "alarm.rule.count_failed", "rule_id": rule.get("id"),
+            "index": idx, "reason": f"{type(e).__name__}: {e}"[:200]})
         raise HTTPException(status_code=502, detail=f"opensearch count error: {e}")
 
     if cnt < rule["threshold"]:
@@ -700,6 +716,9 @@ def evaluate_rule(rule: Dict[str, Any], idx: str, now: int) -> Optional[Dict[str
         agg = os_client.search(index=idx, body=body)
         sample = os_client.search(index=idx, body=sample_body)
     except Exception as e:  # noqa: BLE001
+        log.error("alarm.rule.query_failed", exc_info=e, extra={
+            "event": "alarm.rule.query_failed", "rule_id": rule.get("id"),
+            "index": idx, "reason": f"{type(e).__name__}: {e}"[:200]})
         raise HTTPException(status_code=502, detail=f"opensearch search error: {e}")
 
     aggs = agg.get("aggregations", {})

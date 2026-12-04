@@ -48,7 +48,17 @@ QUERY_INSIGHTS_INDEX = os.getenv("QUERY_INSIGHTS_INDEX", "top_queries-*")
 # 开发期安全插件关闭，无 auth；惰性建立连接。
 client = EsClient.from_env()
 
+# ---- 统一结构化日志（stdout JSON，供平台自采） ----
+import os as _log_os
+import sys as _log_sys
+_LOG_SERVICES_DIR = _log_os.path.dirname(_log_os.path.dirname(_log_os.path.dirname(_log_os.path.abspath(__file__))))
+if _LOG_SERVICES_DIR not in _log_sys.path:
+    _log_sys.path.insert(0, _LOG_SERVICES_DIR)
+from log_setup import setup_logging, install_http_logging  # noqa: E402
+setup_logging("dashboard-service")
+
 app = FastAPI(title="dashboard-service", version="0.4.1")
+install_http_logging(app, "dashboard-service")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],

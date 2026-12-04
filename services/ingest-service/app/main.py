@@ -72,7 +72,17 @@ os_client = EsClient.from_env()
 CST = timezone(timedelta(hours=8))
 INGEST_TYPES = ["Agent", "Syslog", "HTTP", "Kafka", "自定义"]
 
+# ---- 统一结构化日志（stdout JSON，供平台自采） ----
+import os as _log_os
+import sys as _log_sys
+_LOG_SERVICES_DIR = _log_os.path.dirname(_log_os.path.dirname(_log_os.path.dirname(_log_os.path.abspath(__file__))))
+if _LOG_SERVICES_DIR not in _log_sys.path:
+    _log_sys.path.insert(0, _LOG_SERVICES_DIR)
+from log_setup import setup_logging, install_http_logging  # noqa: E402
+setup_logging("ingest-service")
+
 app = FastAPI(title="ingest-service", version="0.5.0")
+install_http_logging(app, "ingest-service")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],

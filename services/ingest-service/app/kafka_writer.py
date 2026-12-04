@@ -17,6 +17,7 @@
 """
 import hashlib
 import json
+import logging
 import os
 import threading
 import time
@@ -111,8 +112,13 @@ def _get_producer() -> Optional[Producer]:
             _last_error = None
         except Exception as e:  # noqa: BLE001
             _last_error = f"{type(e).__name__}: {e}"
+            log.error("writer.kafka.failed", exc_info=e, extra={
+                "event": "writer.kafka.failed", "reason": _last_error[:200]})
             _producer = None
     return _producer
+
+
+log = logging.getLogger(__name__)
 
 
 def _event_id(d: Dict[str, Any], seq: int = 0) -> str:
