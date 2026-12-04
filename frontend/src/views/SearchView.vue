@@ -558,13 +558,15 @@ async function loadContext(row) {
   if (!row || !row.ts) return
   ctxLoading.value = true
   try {
-    const res = await searchContext({
+    const req = {
       tenant: app.tenant,
       time: row.ts,
-      source: row.source,
       before: 2,
       after: 2,
-    })
+    }
+    // 与「更多上下文日志」保持同一口径：默认跨来源，勾选「仅同来源」时按 source 过滤
+    if (moreSameSource.value && row.source) req.source = row.source
+    const res = await searchContext(req)
     ctxBefore.value = res.before || []
     ctxAfter.value = res.after || []
   } catch (e) {
@@ -591,8 +593,8 @@ const moreBeforeCount = ref(MORE_PAGE)
 const moreAfterCount = ref(MORE_PAGE)
 const moreBeforeEnd = ref(false)
 const moreAfterEnd = ref(false)
-// 默认取全局时间流（跨来源），排查问题时能看到同一时刻其它服务的日志
-const moreSameSource = ref(false)
+// 默认按同来源展示：跨来源里混着其它服务的日志，和详情抽屉的口径容易对不上
+const moreSameSource = ref(true)
 
 function moreLine(c) {
   return c.log || c.raw || composeLogLine(c)
@@ -639,7 +641,7 @@ async function openMore() {
   moreVisible.value = true
   moreLoading.value = true
   try {
-    await fetchMoreLines()
+    await Promise.all([fetchMoreLines(), loadContext(currentRow.value)])
     await nextTick()
     scrollToAnchor()
   } catch (e) {
@@ -1087,7 +1089,7 @@ watch(
       <!-- 上下文：前 2 条（原始日志上方） -->
       <div class="ctx-section">
         <div class="ctx-title-row">
-          <div class="ctx-title">上下文日志（前 2 条）</div>
+          <div class="ctx-title">上下文日志（前 2 条 · {{ moreSameSource ? '同来源' : '全部来源' }}）</div>
           <el-button link type="primary" size="small" @click="openMore">更多 ›</el-button>
         </div>
         <div v-if="ctxLoading" class="ctx-loading">加载中…</div>
@@ -1110,7 +1112,7 @@ watch(
 
       <!-- 上下文：后 2 条（原始日志下方） -->
       <div class="ctx-section">
-        <div class="ctx-title">上下文日志（后 2 条）</div>
+        <div class="ctx-title">上下文日志（后 2 条 · {{ moreSameSource ? '同来源' : '全部来源' }}）</div>
         <div v-if="ctxLoading" class="ctx-loading">加载中…</div>
         <template v-else>
           <div v-if="!ctxAfter.length" class="ctx-empty">无更晚日志</div>
@@ -1144,7 +1146,7 @@ watch(
         <!-- 上下文：前 2 条（仅日志行有 @timestamp 时展示） -->
         <div v-if="pplDetailRow.ts" class="ctx-section">
           <div class="ctx-title-row">
-            <div class="ctx-title">上下文日志（前 2 条）</div>
+            <div class="ctx-title">上下文日志（前 2 条 · {{ moreSameSource ? '同来源' : '全部来源' }}）</div>
             <el-button link type="primary" size="small" @click="openMore">更多 ›</el-button>
           </div>
           <div v-if="ctxLoading" class="ctx-loading">加载中…</div>
@@ -1167,7 +1169,7 @@ watch(
 
         <!-- 上下文：后 2 条 -->
         <div v-if="pplDetailRow.ts" class="ctx-section">
-          <div class="ctx-title">上下文日志（后 2 条）</div>
+          <div class="ctx-title">上下文日志（后 2 条 · {{ moreSameSource ? '同来源' : '全部来源' }}）</div>
           <div v-if="ctxLoading" class="ctx-loading">加载中…</div>
           <template v-else>
             <div v-if="!ctxAfter.length" class="ctx-empty">无更晚日志</div>
