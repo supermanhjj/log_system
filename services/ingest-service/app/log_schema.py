@@ -354,8 +354,9 @@ def normalize(doc: Dict[str, Any]) -> Dict[str, Any]:
     # source 是「日志来源」契约字段：syslog 取 program 名、Java 取 logger 名。
     # 文件类来源（nginx / redis / kafka / postgres）采集端只打 app，缺 source 会让
     # 来源分布、数据源健康度、检索来源列全部落空，这里用 app 补齐（已有值不覆盖）。
-    if not str(out.get("source") or "").strip() and str(out.get("app") or "").strip():
-        out["source"] = out["app"]
+    if not str(out.get("source") or "").strip():
+        # app 优先（传统应用日志），其次 service（平台自身服务日志的稳定来源）
+        out["source"] = str(out.get("app") or out.get("service") or "").strip()
     out["level"] = level
     out["message"] = sanitize_text(build_message(out))
     # 列表与详情默认展示这一句，而不是光秃秃的事件名

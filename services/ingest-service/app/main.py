@@ -1932,6 +1932,10 @@ def ingest_collector(
     # 正常批次不能记——采集入口自己产生的日志会被采集器再采回来，
     # 每一批都记会形成「采集 → 产生事件 → 再采集」的自激循环。
     # 正常吞吐看指标；日志只留给「拒收、空批、明显变慢」这三种要人看的情况。
+    # 正常批次记 INFO 轨迹（吞吐、去向、耗时），异常批次升级为 WARN。
+    # 采集端已过滤 event 前缀 ingest.batch.，这些日志不会再被采回，因此不会自激。
+    # 正常批次不写日志：ingest 的容器日志会被采集器回采，正常批次每批一条会形成
+    # 「上报 → 记日志 → 再被采 → 再上报」的无限循环。只记异常批次，循环自然收敛。
     if rejected + unassigned > 0 or accepted == 0 or duration >= 1000:
         log_biz.warning(
             "ingest.batch.abnormal",

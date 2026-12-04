@@ -200,7 +200,23 @@ data:
         Tag          agent.heartbeat
         Dummy        {"hostname":"${NODE_NAME}","tenant":"i6000","version":"5.2.0-arm64","os":"linux","status":"online"}
         Interval_Sec 30
+    # 同一采集器同时服务多个租户，各租户的「Agent 管理」都要看得到这台主机
+    [INPUT]
+        Name         dummy
+        Tag          agent.heartbeat.logsystem
+        Dummy        {"hostname":"${NODE_NAME}","tenant":"log-system","version":"5.2.0-arm64","os":"linux","status":"online"}
+        Interval_Sec 30
     
+    [OUTPUT]
+        Name         http
+        Match        agent.heartbeat.logsystem
+        Host         agent-service
+        Port         8000
+        URI          /heartbeat
+        Format       json
+        Header       Content-Type application/json
+        Retry_Limit  False
+
     [OUTPUT]
         Name         http
         Match        agent.heartbeat

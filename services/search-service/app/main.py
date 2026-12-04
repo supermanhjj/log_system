@@ -459,6 +459,26 @@ LOG_FIELDS = [
     "facility",
     "severity",
     "attrs",
+    # 日志契约新增：摘要、价值分级与事件字段（缺了这些，列表只剩事件名或空行）
+    "summary",
+    "signal",
+    "event",
+    "service",
+    "logger",
+    "method",
+    "path",
+    "duration_ms",
+    "remote_addr",
+    "user_agent",
+    "referer",
+    "request",
+    "body_bytes",
+    "user",
+    "ip",
+    "hits",
+    "count",
+    "backend",
+    "reason",
 ]
 
 
@@ -515,6 +535,17 @@ def normalize_hit(hit: Dict[str, Any], code2name: Optional[Dict[str, str]] = Non
         "facility": s.get("facility"),
         "severity": s.get("severity"),
         "attrs": s.get("attrs"),
+        # 日志契约字段：摘要、价值分级、事件与请求上下文（缺了就只剩事件名或空行）
+        **{
+            k: s.get(k)
+            for k in (
+                "summary", "signal", "event", "service", "logger", "method",
+                "path", "duration_ms", "remote_addr", "user_agent", "referer",
+                "request", "body_bytes", "user", "ip", "hits", "count",
+                "backend", "reason",
+            )
+            if s.get(k) is not None
+        },
     }
 
 
