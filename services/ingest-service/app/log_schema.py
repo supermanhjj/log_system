@@ -8,8 +8,22 @@
     它们的"级别"和"关键指标"表达方式完全不同（`authpriv.warn` / `#` / `[Warning]`）。
     不归一就直接入库，检索页的 level 维度会变成一团乱麻，告警规则也没法写。
 """
+import os
 import re
-from typing import Any, Dict, Optional
+from datetime import datetime
+from typing import Any, Dict, List, Optional
+
+# 无级别线索时的兜底级别。不设 UNKNOWN：UNKNOWN 在检索页是一个"不表达任何信息"
+# 的级别分类，长期占大头只会让真实解析失败更难被发现；改为显式兜底 + level_source。
+_FALLBACK_DEFAULT = "INFO"
+FALLBACK_LEVEL = (os.getenv("INGEST_FALLBACK_LEVEL") or _FALLBACK_DEFAULT).strip().upper()
+if FALLBACK_LEVEL not in ("DEBUG", "INFO", "WARN", "ERROR", "FATAL"):
+    FALLBACK_LEVEL = _FALLBACK_DEFAULT
+
+# 多行日志续行窗口：同一批内相邻、且时间差在此范围内才合并
+CONTINUATION_WINDOW_SEC = float(os.getenv("INGEST_CONTINUATION_WINDOW_SEC") or 5)
+# 合并后的正文上限，避免一条异常把整篇堆栈撑成超大文档
+CONTINUATION_MAX_CHARS = int(os.getenv("INGEST_CONTINUATION_MAX_CHARS") or 8000)
 
 # ---------------------------------------------------------------------------
 # 枚举
@@ -93,33 +107,42 @@ def infer_source_type(doc: Dict[str, Any], log_class: str) -> str:
 # ---------------------------------------------------------------------------
 # 级别归一
 # ---------------------------------------------------------------------------
-def normalize_level(doc: Dict[str, Any]) -> str:
-    """把各种表达方式统一成 DEBUG/INFO/WARN/ERROR/FATAL。
+def level_with_source(doc: Dict[str, Any]) -> tuple:
+    """归一级别，并给出判定依据（写入 level_source 便于核查兜底量）。
 
-    优先级：显式 level > syslog severity 数字 > severity 词 > redis 级别字符 > HTTP 状态码
+    返回值 (level, source)：
+      explicit / severity / severity_name / level_char / http_status / event / fallback
+
+    fallback 兜底级别由 INGEST_FALLBACK_LEVEL 指定（默认 INFO）。不再产出
+    UNKNOWN：多行堆栈续行、超长原始行这类"天生没有级别"的记录占了检索页
+    绝大多数 UNKNOWN，长期挂着一个不显示任何有效级别的分类，反而让真正的
+    解析失败淹没在里面。改为显式兜底 + level_source 标记，既不留 UNKNOWN，
+    也仍然可核查"哪些记录是兜底来的"。
     """
     lv = str(doc.get("level") or "").strip()
     if lv.upper() in ("DEBUG", "INFO", "WARN", "ERROR", "FATAL"):
-        return lv.upper()
+        return lv.upper(), "explicit"
     if lv:
         mapped = LEVEL_WORDS.get(lv.lower())
         if mapped:
-            return mapped
+            return mapped, "explicit"
 
     sev = doc.get("severity")
     if sev is not None:
         try:
-            return SEVERITY_TO_LEVEL.get(int(sev), "UNKNOWN")
+            n = int(sev)
         except (TypeError, ValueError):
-            pass
+            n = None
+        if n is not None and n in SEVERITY_TO_LEVEL:
+            return SEVERITY_TO_LEVEL[n], "severity"
 
     sev_name = str(doc.get("severity_name") or "").strip().lower()
     if sev_name in LEVEL_WORDS:
-        return LEVEL_WORDS[sev_name]
+        return LEVEL_WORDS[sev_name], "severity_name"
 
     ch = str(doc.get("level_char") or "").strip()
     if ch in REDIS_LEVEL_CHAR:
-        return REDIS_LEVEL_CHAR[ch]
+        return REDIS_LEVEL_CHAR[ch], "level_char"
 
     # nginx access：没有级别字段，用状态码推导（5xx=ERROR, 4xx=WARN）
     try:
@@ -127,27 +150,29 @@ def normalize_level(doc: Dict[str, Any]) -> str:
     except (TypeError, ValueError):
         status = 0
     if status >= 500:
-        return "ERROR"
+        return "ERROR", "http_status"
     if status >= 400:
-        return "WARN"
-    # 有 request/path 说明确实是 HTTP 访问记录，2xx/3xx 判 INFO；
-    # 没有这层证据时仍返回 UNKNOWN，避免解析器失效被静默兜底成 INFO
+        return "WARN", "http_status"
     if 200 <= status < 400 and (doc.get("request") or doc.get("path")):
-        return "INFO"
+        return "INFO", "http_status"
+
     # 事件名自带语义（mq.publish.failed / search.ppl.failed ...）：
-    # 埋点事件一定是有意记录的，采集端丢了 level 也不该留 UNKNOWN。
+    # 埋点事件一定是有意记录的，采集端丢了 level 也不该留下无级别的记录。
     ev = str(doc.get("event") or "").strip()
     if ev:
         if ev.endswith((".failed", ".error", ".fatal")):
-            return "ERROR"
+            return "ERROR", "event"
         if ev.endswith(".warn"):
-            return "WARN"
-        return "INFO"
+            return "WARN", "event"
+        return "INFO", "event"
 
-    # 没有任何级别线索时返回 UNKNOWN，**不能兜底成 INFO**：
-    # INFO 是合法级别，兜底会让"解析器没匹配上/上游改了格式"静默沉在信息级里，
-    # 表现为"日志有、但级别统计永远很干净"，属于最难发现的一类数据质量问题。
-    return "UNKNOWN"
+    # 无任何级别线索：按兜底级别落地并标注 fallback（绝不静默成"真 INFO"）
+    return FALLBACK_LEVEL, "fallback"
+
+
+def normalize_level(doc: Dict[str, Any]) -> str:
+    """把各种表达方式统一成 DEBUG/INFO/WARN/ERROR/FATAL（兼容旧调用方）。"""
+    return level_with_source(doc)[0]
 
 
 def severity_number(doc: Dict[str, Any]) -> Optional[int]:
@@ -166,6 +191,107 @@ def severity_number(doc: Dict[str, Any]) -> Optional[int]:
     reverse = {"emerg": 0, "alert": 1, "crit": 2, "err": 3, "warning": 4,
                "notice": 5, "info": 6, "debug": 7}
     return reverse.get(name)
+
+
+# ---------------------------------------------------------------------------
+# 多行日志续行合并
+# ---------------------------------------------------------------------------
+# Java 异常堆栈、Python Traceback、nginx 多行错误都会被打成"一行一条"，
+# 续行本身没有时间戳也没有级别，逐行入库就会在检索页堆出一片无级别记录、
+# 并且把一条完整异常拆得七零八落。这里在归一化之前先做相邻续行合并：
+# 续行并入上一条的正文（\n 拼接），时间/级别/来源全部继承上一条。
+_CONT_RE = re.compile(
+    r"^\s*(?:"
+    r"at [\w$.]+\(|"                                   # Java 堆栈帧
+    r"\.{3} \d+ (?:more|common frames omitted)|"       # Java 省略帧
+    r"Caused by:|Suppressed:|"
+    r"Traceback \(most recent call last\):|"
+    r'File "[^"]+", line \d+|'                          # Python 堆栈帧
+    r"\w+(?:Error|Exception): "                         # Python 异常行
+    r")"
+)
+_STREAM_KEYS = ("src_file", "file", "filename", "path")
+_TEXT_KEYS = ("message", "msg", "log", "raw")
+_TS_KEYS = ("date", "time", "timestamp", "@timestamp", "ts")
+
+
+def _rec_text(rec: Dict[str, Any]) -> str:
+    for k in _TEXT_KEYS:
+        v = rec.get(k)
+        if isinstance(v, str) and v.strip():
+            return v
+    return ""
+
+
+def _text_key(rec: Dict[str, Any]) -> str:
+    for k in _TEXT_KEYS:
+        if isinstance(rec.get(k), str) and rec.get(k).strip():
+            return k
+    return "message"
+
+
+def _stream_key(rec: Dict[str, Any]) -> tuple:
+    for k in _STREAM_KEYS:
+        v = rec.get(k)
+        if v:
+            return (k, str(v))
+    return ("owner", str(rec.get("service") or rec.get("app") or rec.get("source") or ""))
+
+
+def _rec_ts(rec: Dict[str, Any]) -> Optional[float]:
+    for k in _TS_KEYS:
+        v = rec.get(k)
+        if v in (None, ""):
+            continue
+        try:
+            if isinstance(v, (int, float)):
+                return float(v)
+            return datetime.fromisoformat(str(v).replace("Z", "+00:00")).timestamp()
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def is_continuation(rec: Dict[str, Any]) -> bool:
+    """是否是上一行日志的续行（缩进/堆栈帧/异常行），且自身没有级别线索。"""
+    if rec.get("level") or rec.get("severity") is not None or rec.get("event"):
+        return False
+    text = _rec_text(rec)
+    if not text.strip():
+        return False
+    if text[:1].isspace():
+        return True
+    return bool(_CONT_RE.match(text))
+
+
+def merge_continuations(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """把同一批内的续行合并进上一条记录。
+
+    只在同一来源（采集文件或服务名）且时间相邻（默认 5 秒内）时合并；
+    换来的是"一条异常一条记录"，代价是单条正文变长（有上限保护）。
+    """
+    out: List[Dict[str, Any]] = []
+    for rec in records or []:
+        if not isinstance(rec, dict):
+            continue
+        prev = out[-1] if out else None
+        if prev is not None and is_continuation(rec) and _stream_key(prev) == _stream_key(rec):
+            ts_prev, ts_cur = _rec_ts(prev), _rec_ts(rec)
+            near = True
+            if ts_prev is not None and ts_cur is not None:
+                near = abs(ts_cur - ts_prev) <= CONTINUATION_WINDOW_SEC
+            if near:
+                key = _text_key(prev)
+                merged = f"{str(prev.get(key) or '').rstrip()}\n{_rec_text(rec).rstrip()}"
+                prev[key] = merged[:CONTINUATION_MAX_CHARS]
+                # 续行若带了上一条缺的来源线索，顺手补齐（不改级别与时间）
+                for k in ("service", "app", "source", "host", "container"):
+                    if not prev.get(k) and rec.get(k):
+                        prev[k] = rec.get(k)
+                prev["continuation_merged"] = int(prev.get("continuation_merged") or 0) + 1
+                continue
+        out.append(dict(rec))
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -347,7 +473,7 @@ def normalize(doc: Dict[str, Any]) -> Dict[str, Any]:
 
     log_class = infer_log_class(out)
     source_type = infer_source_type(out, log_class)
-    level = normalize_level(out)
+    level, level_source = level_with_source(out)
     sev = severity_number(out)
 
     # 先把特有字段抽走（会从 out 中 pop 掉这些键）
@@ -362,6 +488,9 @@ def normalize(doc: Dict[str, Any]) -> Dict[str, Any]:
         # app 优先（传统应用日志），其次 service（平台自身服务日志的稳定来源）
         out["source"] = str(out.get("app") or out.get("service") or "").strip()
     out["level"] = level
+    # 兜底来的级别显式打标：既不产出 UNKNOWN，也还能按这个字段核查"有多少条是真没级别"
+    if level_source == "fallback":
+        out["level_fallback"] = True
     out["message"] = sanitize_text(build_message(out))
     # 列表与详情默认展示这一句，而不是光秃秃的事件名
     out["summary"] = build_summary(out, attrs)

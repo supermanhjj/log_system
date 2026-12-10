@@ -45,6 +45,7 @@ from .authz import current_identity, is_admin, resolve_ingest_tenant, resolve_te
 from . import api_pipelines
 from . import index_manager
 from . import source_health
+from . import mq_health
 from . import ch_writer
 from . import mq_consumer
 from . import mq_writer as kafka_writer  # 双协议入口：MQ_TYPE=kafka|rocketmq，接口与旧 kafka_writer 一致
@@ -605,24 +606,35 @@ def derive_status(stats: Optional[Dict[str, Any]], cfg: Dict[str, Any],
     gap_min = (now_ms() - (stats.get("lastReceiveTs") or 0)) / 60000
     warn = cfg.get("silenceWarnMin") or settings["silence_warn_min"]
     offline = cfg.get("silenceOfflineMin") or settings["silence_offline_min"]
-    # 低频来源（近 7 天日均不足 20 条）按天级窗口判定：
-    # auth / ai / dashboard 这类只在关键动作时写日志，用分钟级阈值必然长期误报。
-    daily = (stats.get("last7dCount") or 0) / 7.0
-    low_freq = daily < 20
-    if low_freq:
-        warn = max(warn, 1440)      # 24 小时
-        offline = max(offline, 4320)  # 72 小时
+    # 静默阈值按「该来源自己的写入节奏」放大，而不是所有来源共用 15 分钟：
+    # auth / ai / dashboard / system-service 这类服务只在关键动作写日志，
+    # 15 分钟没日志是常态，共用阈值必然长期误报。
+    # 用近 24h 实际条数推算期望间隔（7d 均值里含口径变更前的高量，会算虚高），
+    # 告警阈值取 3 倍期望间隔、异常阈值取 12 倍，并分别封顶 24h / 72h。
+    d1_count = stats.get("last24hCount")
+    daily_7d = (stats.get("last7dCount") or 0) / 7.0
+    daily = float(d1_count) if d1_count is not None else daily_7d
+    low_freq = daily < 50
+    expected_gap = 1440.0 / max(daily, 1.0)
+    warn = int(max(warn, min(1440, expected_gap * 3)))
+    offline = int(max(offline, min(4320, expected_gap * 12), warn * 3))
     health = health_of(stats.get("last1hCount", 0), stats.get("last7dCount", 0))
     if gap_min <= warn:
         label, reason = "运行中", f"{max(0, round(gap_min, 1))} 分钟前有日志写入"
-        if health is not None and health < 70:
-            label, reason = "告警中", f"近 1h 流量健康度 {health}%（低于 70%）"
+        # 1h 健康度只对真有流量的来源有意义：日均不足 200 条时，1h 窗口的
+        # 泊松波动会把刚写过日志的服务判成 0%，所以这里先按历史日均筛一道。
+        if daily_7d >= 200 and health is not None and health < 70:
+            # 再用 24h 计数二次确认：明显低于历史日均一半才算持续下降（真故障），
+            # 只是 1h 抖动则保持运行中。
+            sustained_drop = d1_count is not None and d1_count < daily_7d * 0.5
+            if sustained_drop or d1_count is None:
+                label, reason = "告警中", f"近 1h 流量健康度 {health}%（低于 70%）"
     elif gap_min <= offline:
         label, reason = "告警中", f"已静默 {round(gap_min, 1)} 分钟（告警阈值 {warn} 分钟）"
     else:
         label, reason = "异常", f"已静默 {round(gap_min, 1)} 分钟（异常阈值 {offline} 分钟）"
     if low_freq and label != "运行中":
-        reason += f"；低频来源（近 7 天日均 {round(daily, 1)} 条，按天级阈值判定）"
+        reason += f"；低频来源（近 24 小时 {int(daily)} 条，按自身节奏放大阈值判定）"
     return {"status": label, "reason": reason, "manual": False, "health": health,
             "gapMin": round(gap_min, 1), "warnMin": warn, "offlineMin": offline}
 
@@ -871,6 +883,7 @@ def health():
         "pipeline": pipeline.health(),
         "kafkaWriter": kafka_writer.health(),
         "mqConsumer": mq_consumer.health(),
+        "mq": mq_health.snapshot(),
     }
 
 
@@ -1049,7 +1062,8 @@ def ingest(
             detail="无法判定租户：请在请求体指定 tenant，或使用绑定了有效租户的 API Key",
         )
 
-    docs = [normalize_record(r, tenant) for r in records if isinstance(r, dict)]
+    docs = [normalize_record(r, tenant)
+            for r in log_schema.merge_continuations([r for r in records if isinstance(r, dict)])]
     if not docs:
         raise HTTPException(status_code=400, detail="records 中没有有效的日志对象")
     pipeline.process(docs, tenant)
@@ -1075,9 +1089,11 @@ def ingest(
         try:
             kafka_writer.publish(docs, tenant)
             written["mq"] = True
+            mq_health.note_success(pg_exec)
         except Exception as e:  # noqa: BLE001
             backend = kafka_writer.backend()
             errors.append(f"{backend}: {e}")
+            mq_health.note_failure(backend, f"{type(e).__name__}: {e}", pg_exec)
             # MQ 组件不可用时：记一条中文异常，并降级直写 Elasticsearch。
             # 不降级的话，连「MQ 不可用」这条日志本身都进不了库（采集端会一直 502 重试）。
             now_ts = time.time()
@@ -1113,6 +1129,7 @@ def ingest(
         "index": idx,
         "written": written,
         "storageMode": kafka_writer.mode(),
+        **mq_health.status_fields(),
         "message": ("已写入 " + idx) if written["elasticsearch"] else "已写入 MQ（由内置消费端/Flink 落 Elasticsearch/ClickHouse）",
     }
 
@@ -1205,6 +1222,9 @@ def _source_health_loop() -> None:
                 log.warning(f"数据源巡检失败（租户 {t}）：{type(e).__name__}: {e}",
                             extra={"event": "source.health.sweep_failed", "status": 500,
                                    "tenant": t})
+        # 巡检末尾收口陈旧事件：来源下线/改名后不会再有评估机会，
+        # 不收口就会在告警页长期挂一条"告警中"的假事件。
+        source_health.reconcile_stale(pg_exec)
         time.sleep(SOURCE_HEALTH_INTERVAL_SEC)
 
 
@@ -1948,6 +1968,7 @@ def ingest_collector(
 
     known = {r["code"] for r in pg_query("SELECT code FROM tenants WHERE enabled")}
     buckets: Dict[str, List[Dict[str, Any]]] = {}
+    raw_buckets: Dict[str, List[Dict[str, Any]]] = {}
     rejected = 0      # 越白名单，拒收且不入库（已写审计）
     mismatches = 0    # 注入值与推导冲突，已按推导纠正
     unassigned = 0    # 判定不出租户 → 拒收（没有 unknown 兜底）
@@ -1977,7 +1998,14 @@ def ingest_collector(
             continue
         # 按租户分桶而不是按索引名分桶：写入目标已改为按天索引 + 写别名，
         # 同一租户的不同日期索引不能拆成不同 Kafka key。
-        buckets.setdefault(tenant, []).append(normalize_record(rec, tenant))
+        # 先存原始记录，合并续行后再归一化：堆栈续行必须紧邻上一条才有意义，
+        # 归一化会改写 message，按改写后的正文判断续行会漏判。
+        raw_buckets.setdefault(tenant, []).append(rec)
+
+    buckets: Dict[str, List[Dict[str, Any]]] = {
+        t: [normalize_record(r, t) for r in log_schema.merge_continuations(recs)]
+        for t, recs in raw_buckets.items()
+    }
 
     # 服务端解析管线：默认 shadow 模式，只把新解析结果写进 attrs.__shadow，
     # 主字段仍走老链路。比对确认无误后再把 PIPELINE_MODE 切成 active。
@@ -2006,9 +2034,11 @@ def ingest_collector(
             if kafka_writer.use_kafka():
                 try:
                     kafka_ok += kafka_writer.publish(part, kafka_tenant)
+                    mq_health.note_success(pg_exec)
                 except Exception as e:  # noqa: BLE001
                     backend = kafka_writer.backend()
                     errors.append(f"{backend}[{kafka_tenant}]: {e}")
+                    mq_health.note_failure(backend, f"{type(e).__name__}: {e}", pg_exec)
                     # MQ 组件不可用：记中文异常 + 降级直写 Elasticsearch。
                     # 否则「MQ 不可用」这条日志本身也会一直 502，永远进不了平台。
                     now_ts = time.time()
@@ -2057,6 +2087,7 @@ def ingest_collector(
         "written": {"elasticsearch": os_ok, "opensearch": os_ok,
                     "kafka": kafka_ok, "clickhouse": ch_ok},
         "storageMode": kafka_writer.mode(),
+        **mq_health.status_fields(),
         "byTenant": {k: len(v) for k, v in buckets.items()},
         "unassigned": unassigned,
         "rejectReasons": reasons,
