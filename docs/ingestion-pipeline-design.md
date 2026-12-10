@@ -533,8 +533,8 @@ CREATE TABLE IF NOT EXISTS cmdb_instances (
 | `services/ingest-service/app/log_schema.py` | 枚举改「代码默认 + DB 覆盖」 | 中：影响级别归一 |
 | `services/ingest-service/app/kafka_writer.py` | 加 `pipeline_code`/`parser_version`；event_id 改 sha256 | 中：影响 Flink 去重 |
 | `flink-jobs/.../LogRecord.java` | 新字段映射 | 中 |
-| `deploy/shared/opensearch/index-templates/logs-template.json` | 加三个溯源 keyword | 低 |
-| `deploy/shared/clickhouse/init/01-schema.sql` | 同步加列 | 中：需 migration |
+| `deploy/init/search/elasticsearch/logs-template.json` | 加三个溯源 keyword | 低 |
+| `deploy/init/clickhouse/01-schema.sql` | 同步加列 | 中：需 migration |
 | `deploy/docker/fluentbit/*` | 保留作本地开发环境，解析器砍到 multiline + 基础 | 低 |
 | 前端数据源页 | 改为「采集器 → 规则 → 管线」三级 + 试解析 | 高：交互重构 |
 

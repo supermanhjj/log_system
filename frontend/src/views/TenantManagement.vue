@@ -300,7 +300,7 @@ function openSnippet(row) {
   const inputName = `${row.namespace}-logs`.replace(/[^a-z0-9-]/g, '-')
   mappingSnippetTitle.value = `${row.namespace} 的采集器片段`
   mappingSnippetText.value = [
-    '# 合并到 deploy/k8s/collector/values-offline.yaml 的 inputs 下',
+    '# 合并到 deploy/collector/ruilog-collector.template.yaml 的 inputs 下',
     '# 如果文件里还是 inputs: []，先删掉这一行，再粘贴下面内容',
     'inputs:',
     `  - name: ${inputName}`,
@@ -594,7 +594,7 @@ onMounted(load)
 
     <el-dialog v-model="mappingSnippetVisible" :title="mappingSnippetTitle" width="720px">
       <p class="snippet-hint">
-        把下面内容合并到 <span class="mono">deploy/k8s/collector/values-offline.yaml</span> 的
+        把下面内容合并到 <span class="mono">deploy/collector/ruilog-collector.template.yaml</span> 的
         <span class="mono">inputs</span> 下；多个 namespace 的条目要放在同一个 <span class="mono">inputs</span> 列表里。
       </p>
       <el-input v-model="mappingSnippetText" type="textarea" :rows="13" readonly />

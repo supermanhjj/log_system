@@ -1,0 +1,127 @@
+# 瑞行·日志 阿里云 ACK + Nacos 配置（一个 Data ID）
+# Nacos: namespace=<nacos-namespace>  group=<nacos-group>  dataId=ruilog-application  format=YAML
+#
+# 约定：
+#   common            9 个服务共享
+#   services.<名称>   当前服务专属，覆盖 common 同名键
+#   键名直接使用程序现有环境变量名，启动入口会拍平成环境变量。
+# 所有组件密码按现场要求放在本文件；启动 YAML 只保留 Nacos 连接账号。
+#
+# 注意：<...> 必须替换为现场真实值；密码字段不要留在交付包里。
+
+common:
+  TZ: Asia/Shanghai
+
+  # ---- 数据库：阿里云 PolarDB MySQL 5.7 ----
+  DB_DIALECT: mysql
+  DB_FLAVOR: polardb-mysql
+  MYSQL_HOST: "<polardb-mysql-host>"
+  MYSQL_PORT: "3306"
+  MYSQL_USER: "ruilog"
+  MYSQL_DB: "ruilog"
+  MYSQL_SSLMODE: "required"
+  MYSQL_PASSWORD: "<mysql-password>"
+
+  # 华为 GaussDB 占位，阿里云测试环境留空
+  GAUSSDB_HOST: ""
+  GAUSSDB_PORT: "8000"
+  GAUSSDB_USER: ""
+  GAUSSDB_DB: ""
+  GAUSSDB_SSLMODE: "require"
+  GAUSSDB_PASSWORD: ""
+
+  # ---- Redis ----
+  REDIS_HOST: "<redis-host>"
+  REDIS_PORT: "6379"
+  REDIS_DB: "0"
+  REDIS_PASSWORD: "<redis-password>"
+
+  # ---- Elasticsearch ----
+  SEARCH_ENGINE: "elasticsearch"
+  SEARCH_URL: "https://<es-host>:9200"   # ES 7.x / 8.x 均可，后端自动识别版本
+  SEARCH_USER: "elastic"
+  SEARCH_PASSWORD: "<search-password>"
+  SEARCH_INSECURE: "false"               # 自签证书/内网 HTTP 时置 true
+  SEARCH_SHARDS: "3"
+  SEARCH_REPLICAS: "1"
+  SEARCH_TIMEOUT: "30"
+  SEARCH_READY_TIMEOUT: "60"
+
+  # ---- RocketMQ（阿里云测试环境）----
+  MQ_TYPE: "rocketmq"
+  ROCKETMQ_NAMESRV: "<namesrv-host>:9876"
+  ROCKETMQ_GROUP: "ruilog-ingest"
+  ROCKETMQ_ACCESS_KEY: "<rocketmq-access-key>"
+  ROCKETMQ_SECRET_KEY: "<rocketmq-secret-key>"
+  ROCKETMQ_SECURITY_TOKEN: ""
+  MQ_CONSUMER_ENABLED: "1"
+  MQ_CONSUMER_START: "latest"
+  MQ_CONSUMER_BATCH: "128"
+  MQ_CONSUMER_GROUP: "ruilog-ingest"
+  INGEST_STORAGE_MODE: "kafka"
+
+  # 数据源状态后台巡检间隔（秒）：越小越及时，越大越省资源；不配按 300
+  SOURCE_HEALTH_INTERVAL_SEC: "300"
+
+  # ---- ActiveMQ（华为云可选，与 Kafka 二选一；改用时把 MQ_TYPE 改成 activemq）----
+  ACTIVEMQ_HOST: ""
+  ACTIVEMQ_PORT: "61613"
+  ACTIVEMQ_USER: "admin"
+  ACTIVEMQ_PASSWORD: ""
+  ACTIVEMQ_QUEUE: "ruilog.logs.raw"
+  ACTIVEMQ_DEST_TYPE: "queue"
+  ACTIVEMQ_SSL: "0"
+  ACTIVEMQ_PERSISTENT: "true"
+
+  # ---- Kafka（阿里云测试环境不用；保留空值）----
+  KAFKA_BROKER: ""
+  KAFKA_TOPIC_RAW: "ruilog.logs.raw"
+  KAFKA_TOPIC_DLQ: "ruilog.logs.dlq"
+  KAFKA_SECURITY_PROTOCOL: ""
+  KAFKA_SASL_MECHANISM: ""
+  KAFKA_SASL_USERNAME: ""
+  KAFKA_SASL_PASSWORD: ""
+  KAFKA_SSL_CA_LOCATION: ""
+  KAFKA_SSL_ENDPOINT_IDENTIFICATION_ALGORITHM: ""
+  KAFKA_TOPIC_RF: "3"
+  KAFKA_MIN_INSYNC_REPLICAS: "2"
+
+  # ---- 聚合 ----
+  AGG_ENGINE: "os"
+  CLICKHOUSE_HOST: ""
+  CLICKHOUSE_PORT: "8123"
+  CLICKHOUSE_HTTP_URL: ""
+  CLICKHOUSE_DB: "ruilog"
+  CLICKHOUSE_USER: "ruilog"
+  CLICKHOUSE_PASSWORD: ""
+
+  # ---- 运行参数 ----
+  FLINK_JOBMANAGER: ""
+  FLINK_WRITE_OS: "false"
+  SUPERVISOR_CHECK_INTERVAL: "60"
+  SUPERVISOR_RETRY_INTERVAL: "20"
+  PIPELINE_MODE: "active"
+  PIPELINE_CACHE_TTL: "30"
+  INGEST_MAX_BATCH: "1000"
+  INGEST_COLLECTOR_KEYS: ""
+  INGEST_API_KEYS: "<ingest-api-keys>"
+  AI_INGEST_META_URL: "http://ingest-service:8000/meta"
+
+  # ---- 认证 ----
+  JWT_SECRET: "<jwt-secret>"
+  JWT_ALGORITHM: "HS256"
+  ACCESS_TOKEN_EXPIRE_MINUTES: "1440"
+
+services:
+  # 8 个后端服务当前共用 common；需要服务级覆盖时，在对应段内加键
+  auth-service: {}
+  search-service: {}
+  dashboard-service: {}
+  alarm-service: {}
+  ingest-service: {}
+  agent-service: {}
+  system-service: {}
+  ai-service: {}
+  # web 的 nginx 模板随镜像走；这里只放运行参数
+  web:
+    NGINX_RESOLVER: "<cluster-dns>"

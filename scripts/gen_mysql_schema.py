@@ -1,6 +1,6 @@
 """从本地 PostgreSQL 的 information_schema 生成 MySQL 5.7 DDL。
 
-只用于本次方言切换的 DDL 基线生成；生成后仍以 deploy/sql/ruilog-schema-mysql.sql 为准。
+只用于本次方言切换的 DDL 基线生成；生成后仍以 deploy/init/sql/ruilog-schema-mysql.sql 为准。
 """
 import os
 import re

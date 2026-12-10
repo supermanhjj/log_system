@@ -1,0 +1,656 @@
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ruilog-nacos
+  namespace: ruilog-managed
+  labels:
+    app.kubernetes.io/part-of: ruilog
+data:
+  CONFIG_SOURCE: "nacos"
+  NACOS_SERVER_ADDR: "<nacos-server-addr>"
+  NACOS_NAMESPACE: "<nacos-namespace>"
+  # v1 /cs/configs 的命名空间参数名是 tenant（历史叫法），与 NACOS_NAMESPACE 同值
+  NACOS_TENANT: "<nacos-tenant>"
+  NACOS_GROUP: "<nacos-group>"
+  NACOS_DATA_ID: "ruilog-application"
+  NACOS_USERNAME: "<nacos-username>"
+  NACOS_PASSWORD: "<nacos-password>"
+  NACOS_AUTH_ENABLED: "true"
+  NACOS_CONFIG_FORMAT: "yaml"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: agent-service
+  namespace: ruilog-managed
+spec:
+  type: NodePort
+  ports:
+  - port: 8000
+    targetPort: 8000
+    nodePort: 30091
+  selector:
+    app: agent-service
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ai-service
+  namespace: ruilog-managed
+spec:
+  type: NodePort
+  ports:
+  - port: 8000
+    targetPort: 8000
+    nodePort: 30092
+  selector:
+    app: ai-service
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: alarm-service
+  namespace: ruilog-managed
+spec:
+  type: NodePort
+  ports:
+  - port: 8000
+    targetPort: 8000
+    nodePort: 30093
+  selector:
+    app: alarm-service
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: auth-service
+  namespace: ruilog-managed
+spec:
+  type: NodePort
+  ports:
+  - port: 8000
+    targetPort: 8000
+    nodePort: 30094
+  selector:
+    app: auth-service
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: dashboard-service
+  namespace: ruilog-managed
+spec:
+  type: NodePort
+  ports:
+  - port: 8000
+    targetPort: 8000
+    nodePort: 30095
+  selector:
+    app: dashboard-service
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ingest-service
+  namespace: ruilog-managed
+spec:
+  type: NodePort
+  ports:
+  - port: 8000
+    targetPort: 8000
+    nodePort: 30096
+  selector:
+    app: ingest-service
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: search-service
+  namespace: ruilog-managed
+spec:
+  type: NodePort
+  ports:
+  - port: 8000
+    targetPort: 8000
+    nodePort: 30097
+  selector:
+    app: search-service
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: system-service
+  namespace: ruilog-managed
+spec:
+  type: NodePort
+  ports:
+  - port: 8000
+    targetPort: 8000
+    nodePort: 30098
+  selector:
+    app: system-service
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+  namespace: ruilog-managed
+spec:
+  type: NodePort
+  ports:
+  - port: 80
+    targetPort: 80
+    nodePort: 30080
+  selector:
+    app: web
+  type: NodePort
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: agent-service
+  namespace: ruilog-managed
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: agent-service
+  template:
+    metadata:
+      labels:
+        app: agent-service
+    spec:
+      containers:
+      - image: <REGISTRY>/ruilog-backend:<TAG>
+        livenessProbe:
+          failureThreshold: 6
+          httpGet:
+            path: /health
+            port: 8000
+          initialDelaySeconds: 60
+          periodSeconds: 20
+          timeoutSeconds: 5
+        name: agent-service
+        ports:
+        - containerPort: 8000
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 8000
+          initialDelaySeconds: 5
+          periodSeconds: 10
+          timeoutSeconds: 5
+        resources:
+          limits:
+            cpu: 500m
+            memory: 384Mi
+          requests:
+            cpu: 50m
+            memory: 96Mi
+        workingDir: /app/services/agent-service
+        args: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+        envFrom:
+        - configMapRef:
+            name: ruilog-nacos
+        env:
+        - name: SERVICE_NAME
+          value: agent-service
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ai-service
+  namespace: ruilog-managed
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: ai-service
+  template:
+    metadata:
+      labels:
+        app: ai-service
+    spec:
+      containers:
+      - image: <REGISTRY>/ruilog-backend:<TAG>
+        livenessProbe:
+          failureThreshold: 6
+          httpGet:
+            path: /health
+            port: 8000
+          initialDelaySeconds: 60
+          periodSeconds: 20
+          timeoutSeconds: 5
+        name: ai-service
+        ports:
+        - containerPort: 8000
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 8000
+          initialDelaySeconds: 5
+          periodSeconds: 10
+          timeoutSeconds: 5
+        resources:
+          limits:
+            cpu: 500m
+            memory: 384Mi
+          requests:
+            cpu: 50m
+            memory: 96Mi
+        workingDir: /app/services/ai-service
+        args: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+        envFrom:
+        - configMapRef:
+            name: ruilog-nacos
+        env:
+        - name: SERVICE_NAME
+          value: ai-service
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: alarm-service
+  namespace: ruilog-managed
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: alarm-service
+  template:
+    metadata:
+      labels:
+        app: alarm-service
+    spec:
+      containers:
+      - image: <REGISTRY>/ruilog-backend:<TAG>
+        livenessProbe:
+          failureThreshold: 6
+          httpGet:
+            path: /health
+            port: 8000
+          initialDelaySeconds: 60
+          periodSeconds: 20
+          timeoutSeconds: 5
+        name: alarm-service
+        ports:
+        - containerPort: 8000
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 8000
+          initialDelaySeconds: 5
+          periodSeconds: 10
+          timeoutSeconds: 5
+        resources:
+          limits:
+            cpu: 500m
+            memory: 384Mi
+          requests:
+            cpu: 50m
+            memory: 96Mi
+        workingDir: /app/services/alarm-service
+        args: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+        envFrom:
+        - configMapRef:
+            name: ruilog-nacos
+        env:
+        - name: SERVICE_NAME
+          value: alarm-service
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: auth-service
+  namespace: ruilog-managed
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: auth-service
+  template:
+    metadata:
+      labels:
+        app: auth-service
+    spec:
+      containers:
+      - image: <REGISTRY>/ruilog-backend:<TAG>
+        livenessProbe:
+          failureThreshold: 6
+          httpGet:
+            path: /health
+            port: 8000
+          initialDelaySeconds: 60
+          periodSeconds: 20
+          timeoutSeconds: 5
+        name: auth-service
+        ports:
+        - containerPort: 8000
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 8000
+          initialDelaySeconds: 5
+          periodSeconds: 10
+          timeoutSeconds: 5
+        resources:
+          limits:
+            cpu: 500m
+            memory: 384Mi
+          requests:
+            cpu: 50m
+            memory: 96Mi
+        workingDir: /app/services/auth-service
+        args: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+        envFrom:
+        - configMapRef:
+            name: ruilog-nacos
+        env:
+        - name: SERVICE_NAME
+          value: auth-service
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dashboard-service
+  namespace: ruilog-managed
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: dashboard-service
+  template:
+    metadata:
+      labels:
+        app: dashboard-service
+    spec:
+      containers:
+      - image: <REGISTRY>/ruilog-backend:<TAG>
+        livenessProbe:
+          failureThreshold: 6
+          httpGet:
+            path: /health
+            port: 8000
+          initialDelaySeconds: 60
+          periodSeconds: 20
+          timeoutSeconds: 5
+        name: dashboard-service
+        ports:
+        - containerPort: 8000
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 8000
+          initialDelaySeconds: 5
+          periodSeconds: 10
+          timeoutSeconds: 5
+        resources:
+          limits:
+            cpu: 500m
+            memory: 384Mi
+          requests:
+            cpu: 50m
+            memory: 96Mi
+        workingDir: /app/services/dashboard-service
+        args: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+        envFrom:
+        - configMapRef:
+            name: ruilog-nacos
+        env:
+        - name: SERVICE_NAME
+          value: dashboard-service
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ingest-service
+  namespace: ruilog-managed
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: ingest-service
+  template:
+    metadata:
+      labels:
+        app: ingest-service
+    spec:
+      containers:
+      - image: <REGISTRY>/ruilog-backend:<TAG>
+        livenessProbe:
+          failureThreshold: 6
+          httpGet:
+            path: /health
+            port: 8000
+          initialDelaySeconds: 60
+          periodSeconds: 20
+          timeoutSeconds: 5
+        name: ingest-service
+        ports:
+        - containerPort: 8000
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 8000
+          initialDelaySeconds: 5
+          periodSeconds: 10
+          timeoutSeconds: 5
+        resources:
+          limits:
+            cpu: '1'
+            memory: 512Mi
+          requests:
+            cpu: 50m
+            memory: 128Mi
+        workingDir: /app/services/ingest-service
+        args: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+        envFrom:
+        - configMapRef:
+            name: ruilog-nacos
+        env:
+        - name: SERVICE_NAME
+          value: ingest-service
+      initContainers:
+      - image: <REGISTRY>/ruilog-backend:<TAG>
+        name: wait-tenant-map
+        envFrom:
+        - configMapRef:
+            name: ruilog-nacos
+        env:
+        - name: SERVICE_NAME
+          value: ingest-service
+        args:
+        - python
+        - -c
+        - "import os, time\n# 阿里云 PolarDB MySQL 5.7 与华为云 GaussDB(PG 兼容) 共用同一镜像，\n\
+          # 按 DB_DIALECT 选择驱动；initContainer 与业务服务使用同一套环境变量。\ndialect = (os.getenv(\"\
+          DB_DIALECT\", \"\").strip().lower()\n           or (\"mysql\" if os.getenv(\"\
+          MYSQL_HOST\") else \"postgres\"))\nis_mysql = dialect in (\"mysql\", \"\
+          mariadb\", \"polardb-mysql\", \"polardb_mysql\")\nif is_mysql:\n    import\
+          \ pymysql\n    kwargs = dict(\n        host=os.getenv(\"MYSQL_HOST\"),\n\
+          \        port=int(os.getenv(\"MYSQL_PORT\", \"3306\")),\n        user=os.getenv(\"\
+          MYSQL_USER\"),\n        password=os.getenv(\"MYSQL_PASSWORD\", \"\"),\n\
+          \        database=os.getenv(\"MYSQL_DB\"),\n        connect_timeout=3,\n\
+          \    )\n    sslmode = os.getenv(\"MYSQL_SSLMODE\", \"\").lower()\n    if\
+          \ sslmode in (\"require\", \"required\", \"verify-ca\", \"verify_ca\", \"\
+          verify-full\", \"verify_identity\"):\n        kwargs[\"ssl\"] = {}\nelse:\n\
+          \    import psycopg2\n    prefix = \"GAUSSDB\" if (os.getenv(\"DB_FLAVOR\"\
+          , \"\").lower() == \"gaussdb\" or os.getenv(\"GAUSSDB_HOST\")) else \"POSTGRES\"\
+          \n    default_port = \"8000\" if prefix == \"GAUSSDB\" else \"5432\"\n \
+          \   kwargs = dict(\n        host=os.getenv(prefix + \"_HOST\"),\n      \
+          \  port=os.getenv(prefix + \"_PORT\") or default_port,\n        dbname=os.getenv(prefix\
+          \ + \"_DB\"),\n        user=os.getenv(prefix + \"_USER\"),\n        password=os.getenv(prefix\
+          \ + \"_PASSWORD\", \"\"),\n        connect_timeout=3,\n    )\n    if os.getenv(prefix\
+          \ + \"_HOST\"):\n        kwargs[\"sslmode\"] = os.getenv(prefix + \"_SSLMODE\"\
+          , \"require\")\nfor _ in range(120):\n    try:\n        c = pymysql.connect(**kwargs)\
+          \ if is_mysql else psycopg2.connect(**kwargs)\n        cur = c.cursor();\
+          \ cur.execute(\"SELECT 1 FROM namespace_tenant LIMIT 1\"); cur.fetchall()\n\
+          \        c.close(); print(\"tenant map ready\"); break\n    except Exception:\n\
+          \        time.sleep(3)\nelse:\n    raise SystemExit(\"tenant map timeout\"\
+          )\n"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: search-service
+  namespace: ruilog-managed
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: search-service
+  template:
+    metadata:
+      labels:
+        app: search-service
+    spec:
+      containers:
+      - image: <REGISTRY>/ruilog-backend:<TAG>
+        livenessProbe:
+          failureThreshold: 6
+          httpGet:
+            path: /health
+            port: 8000
+          initialDelaySeconds: 60
+          periodSeconds: 20
+          timeoutSeconds: 5
+        name: search-service
+        ports:
+        - containerPort: 8000
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 8000
+          initialDelaySeconds: 5
+          periodSeconds: 10
+          timeoutSeconds: 5
+        resources:
+          limits:
+            cpu: 500m
+            memory: 384Mi
+          requests:
+            cpu: 50m
+            memory: 96Mi
+        workingDir: /app/services/search-service
+        args: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+        envFrom:
+        - configMapRef:
+            name: ruilog-nacos
+        env:
+        - name: SERVICE_NAME
+          value: search-service
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: system-service
+  namespace: ruilog-managed
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: system-service
+  template:
+    metadata:
+      labels:
+        app: system-service
+    spec:
+      containers:
+      - image: <REGISTRY>/ruilog-backend:<TAG>
+        livenessProbe:
+          failureThreshold: 6
+          httpGet:
+            path: /health
+            port: 8000
+          initialDelaySeconds: 60
+          periodSeconds: 20
+          timeoutSeconds: 5
+        name: system-service
+        ports:
+        - containerPort: 8000
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 8000
+          initialDelaySeconds: 5
+          periodSeconds: 10
+          timeoutSeconds: 5
+        resources:
+          limits:
+            cpu: 500m
+            memory: 512Mi
+          requests:
+            cpu: 50m
+            memory: 128Mi
+        workingDir: /app/services/system-service
+        args: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+        envFrom:
+        - configMapRef:
+            name: ruilog-nacos
+        env:
+        - name: SERVICE_NAME
+          value: system-service
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: ruilog-managed
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      containers:
+      - image: <REGISTRY>/ruilog-web:<TAG>
+        name: web
+        ports:
+        - containerPort: 80
+        readinessProbe:
+          httpGet:
+            path: /index.html
+            port: 80
+          initialDelaySeconds: 3
+          periodSeconds: 10
+        resources:
+          limits:
+            cpu: 300m
+            memory: 256Mi
+          requests:
+            cpu: 20m
+            memory: 32Mi
+        volumeMounts:
+        - mountPath: /etc/nginx/conf.d
+          name: nginx-conf-dir
+      initContainers:
+      - envFrom:
+        - configMapRef:
+            name: ruilog-nacos
+        env:
+        - name: SERVICE_NAME
+          value: web
+        - name: POD_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        # initContainer 同样必须替换镜像：批量替换 "- image:" 时容易漏掉这一行
+        image: <REGISTRY>/ruilog-backend:<TAG>
+        name: render-nginx-conf
+        volumeMounts:
+        - mountPath: /etc/nginx/conf.d
+          name: nginx-conf-dir
+        args:
+        - python
+        - /app/services/_nacos_web_render.py
+        securityContext:
+          runAsUser: 0
+          runAsNonRoot: false
+      volumes:
+      - emptyDir: {}
+        name: nginx-conf-dir

@@ -1,0 +1,118 @@
+#!/bin/sh
+# 平台清单渲染：把 manifests/ruilog-managed.template.yaml 里的 __TOKEN__ 换成 deploy.env 的值。
+#
+# 用法：
+#   cd scripts
+#   sh 00-render-platform.sh ../deploy.env
+#
+# 产物：
+#   manifests/ruilog-managed.yaml —— 可直接在 EDAS / ServiceStage 控制台导入
+set -eu
+
+ENVF="${1:?用法: sh 00-render-platform.sh <deploy.env>}"
+BASE=$(cd "$(dirname "$0")/.." && pwd)
+TPL="$BASE/manifests/ruilog-managed.template.yaml"
+OUT="$BASE/manifests/ruilog-managed.yaml"
+
+[ -f "$ENVF" ] || { echo "[render] 找不到 $ENVF" >&2; exit 2; }
+[ -f "$TPL" ] || { echo "[render] 找不到 $TPL" >&2; exit 2; }
+
+set -a
+. "$ENVF"
+set +a
+
+cp "$TPL" "$OUT"
+
+replace() {
+  key="$1"
+  eval "val=\${$key-}"
+  case "$val" in
+    *"|"*|*"&"*) echo "[render] $key 的值不能包含 | 或 &" >&2; exit 2 ;;
+  esac
+  sed "s|__${key}__|${val}|g" "$OUT" > "$OUT.tmp"
+  mv "$OUT.tmp" "$OUT"
+}
+
+# 必填项：缺一个就停，不生成半成品
+for key in \
+  REGISTRY TAG \
+  DB_DIALECT DB_FLAVOR \
+  REDIS_HOST REDIS_PORT \
+  SEARCH_URL MQ_TYPE AGG_ENGINE \
+  REDIS_PASSWORD SEARCH_PASSWORD JWT_SECRET
+do
+  eval "v=\${$key-}"
+  [ -n "$v" ] || { echo "[render] deploy.env 缺少必填项 $key" >&2; exit 2; }
+  replace "$key"
+done
+
+# 数据库按方言校验：阿里云 MySQL / 华为云 GaussDB，不能两边都空
+if [ "$DB_DIALECT" = "mysql" ]; then
+  for key in MYSQL_HOST MYSQL_PORT MYSQL_USER MYSQL_DB MYSQL_PASSWORD; do
+    eval "v=\${$key-}"
+    [ -n "$v" ] || { echo "[render] MySQL 现场缺少必填项 $key" >&2; exit 2; }
+  done
+else
+  for key in GAUSSDB_HOST GAUSSDB_PORT GAUSSDB_USER GAUSSDB_DB GAUSSDB_PASSWORD; do
+    eval "v=\${$key-}"
+    [ -n "$v" ] || { echo "[render] GaussDB 现场缺少必填项 $key" >&2; exit 2; }
+  done
+fi
+
+# MQ 必填项按类型校验：避免现场把 Kafka 的 broker 填进 ActiveMQ 配置却没人报错
+case "$MQ_TYPE" in
+  kafka)
+    [ -n "${KAFKA_BROKER-}" ] || { echo "[render] MQ_TYPE=kafka 但 KAFKA_BROKER 为空" >&2; exit 2; }
+    ;;
+  activemq)
+    for key in ACTIVEMQ_HOST ACTIVEMQ_PORT ACTIVEMQ_USER ACTIVEMQ_QUEUE ACTIVEMQ_PASSWORD; do
+      eval "v=\${$key-}"
+      [ -n "$v" ] || { echo "[render] MQ_TYPE=activemq 但 $key 为空" >&2; exit 2; }
+    done
+    ;;
+  rocketmq)
+    [ -n "${ROCKETMQ_NAMESRV-}" ] || { echo "[render] MQ_TYPE=rocketmq 但 ROCKETMQ_NAMESRV 为空" >&2; exit 2; }
+    ;;
+  *) echo "[render] MQ_TYPE 只能是 kafka / rocketmq / activemq" >&2; exit 2 ;;
+esac
+
+# 索引分片/副本给默认值：生产多节点在 deploy.env 覆盖即可
+SEARCH_SHARDS=${SEARCH_SHARDS:-3}
+SEARCH_REPLICAS=${SEARCH_REPLICAS:-1}
+
+for key in \
+  MYSQL_HOST MYSQL_PORT MYSQL_USER MYSQL_DB MYSQL_SSLMODE MYSQL_PASSWORD \
+  GAUSSDB_HOST GAUSSDB_PORT GAUSSDB_USER GAUSSDB_DB GAUSSDB_SSLMODE GAUSSDB_PASSWORD \
+  SEARCH_USER SEARCH_INSECURE SEARCH_SHARDS SEARCH_REPLICAS \
+  ROCKETMQ_NAMESRV KAFKA_BROKER KAFKA_SECURITY_PROTOCOL KAFKA_SASL_MECHANISM KAFKA_SSL_CA_LOCATION KAFKA_SASL_PASSWORD \
+  ACTIVEMQ_HOST ACTIVEMQ_PORT ACTIVEMQ_USER ACTIVEMQ_QUEUE ACTIVEMQ_DEST_TYPE ACTIVEMQ_SSL ACTIVEMQ_PASSWORD \
+  CLICKHOUSE_HOST CLICKHOUSE_PORT CLICKHOUSE_HTTP_URL CLICKHOUSE_DB CLICKHOUSE_USER CLICKHOUSE_PASSWORD \
+  INGEST_API_KEYS
+do
+  replace "$key"
+done
+
+# PULL_SECRET：平台已预置/免密拉取时留空，删除清单里的 imagePullSecrets；
+# 需要手工凭证时填 Secret 名。
+if [ -n "${PULL_SECRET-}" ]; then
+  replace PULL_SECRET
+else
+  awk '
+    /^[[:space:]]*imagePullSecrets:[[:space:]]*$/ { skip=1; next }
+    skip && /^[[:space:]]*- name:/ { skip=0; next }
+    { print }
+  ' "$OUT" > "$OUT.tmp"
+  mv "$OUT.tmp" "$OUT"
+  echo "[render] PULL_SECRET 为空，已移除 imagePullSecrets"
+fi
+
+# __RESOLVER__ / __NAMESPACE__ 是 web 网关在容器启动时渲染的，不能在这里替换
+if grep -n '__[A-Z0-9_]*__' "$OUT" | grep -vE '__RESOLVER__|__NAMESPACE__' >/dev/null 2>&1; then
+  echo "[render] 仍有未替换的占位符：" >&2
+  grep -n '__[A-Z0-9_]*__' "$OUT" | grep -vE '__RESOLVER__|__NAMESPACE__' | head -20 >&2
+  exit 2
+fi
+
+echo "[render] 已生成 $OUT"
+printf '[render] Deployment=%s  PVC=%s\n' "$(grep -c 'kind: Deployment' "$OUT")" "$(grep -c 'PersistentVolumeClaim' "$OUT")"
+grep 'image:' "$OUT" | sort -u | sed 's/^/  /'

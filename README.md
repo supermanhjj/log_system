@@ -54,21 +54,31 @@
 .
 ├── services/            # 9 个 FastAPI 服务源码 + 共享模块（gaussdb_proxy.py 即认证代理）
 ├── frontend/            # Vue3 前端源码（构建产物 frontend/dist 不入库）
-├── deploy/
-│   ├── release/
-│   │   ├── dockerfiles/ # backend / web 两个镜像定义 + 容器入口脚本
-│   │   ├── config/      # 网关配置模板 nginx-k8s.conf（web Pod initContainer 渲染用）
-│   │   └── manifests/   # 集群内 TLS 证书等随仓库走的清单物料
-│   ├── shared/          # ES/OpenSearch 索引模板与运维脚本
-│   ├── sql/             # 初始化 schema（PG 兼容 / MySQL）
-│   ├── k8s/collector/   # K8s 采集器 Helm Chart（DaemonSet）
-│   └── cloud/           # gaussdb / polardb 兼容自检、nacos 接入样例
+├── deploy/              # 部署物料，与交付包同名目录一一对应（改这里 → 重新打包）
+│   ├── manifests/       # 三套启动清单：ConfigMap 模板、阿里云/华为云 Nacos 启动 YAML
+│   ├── nacos/           # 阿里云 / 华为云单 Data ID 配置模板（华为云含 GaussDB 代理口径）
+│   ├── init/            # 建库建表 SQL、ES 索引模板、GaussDB/PolarDB 自检、MQ Topic 说明
+│   ├── collector/       # 容器采集器 DaemonSet 模板 + 渲染脚本（不依赖 Helm）
+│   ├── host-agent/      # 集群外主机采集器（x86_64 包安装、aarch64 容器方式）
+│   ├── scripts/         # 现场脚本：渲染、导入、拉取凭证、验收、离线镜像导入
+│   ├── cloud/           # EDAS / ServiceStage 参数速查（部署形态对照）
+│   ├── config-center/   # ACM / CSE 配置中心键值清单
+│   ├── deploy.env.example.aliyun|huawei  # ConfigMap 参数模板
+│   └── release/
+│       ├── dockerfiles/ # backend / web 镜像定义 + 容器入口脚本
+│       ├── config/      # 网关配置模板 nginx-k8s.conf（backend 镜像构建时 COPY）
+│       └── manifests/   # 集群内 TLS 证书等随仓库走的清单物料
 ├── docs/                # 当前架构与模块文档（更新中）
 ├── scripts/             # 单测入口、全链路自检、测试数据清理
 ├── tools/               # 日志生成器、Kafka/回填等运维工具
 ├── design/              # UI 设计资产
+├── 瑞行·日志_云上部署交付包_0.9.3_V1.6/   # 整体交付包（镜像/手册/清单/初始化），不入库
 └── 老版内容/             # 历史形态归档（Compose、kustomize/离线包、EDAS、原型、Flink、旧打包脚本），不入库
 ```
+
+## 交付包
+
+整体交付包直接放在仓库根目录，按版本命名（当前 `瑞行·日志_云上部署交付包_0.9.3_V1.6/`，不入库）。包内除 `docs/`（Word 手册）和 `images/`（镜像 tar）外，其余目录与 `deploy/` 同名目录内容一致：先改 `deploy/`，再同步打包，避免仓库和现场清单两套真相。
 
 ## 镜像构建与本地运行
 
@@ -89,7 +99,7 @@ docker save ruilog-backend:0.9.3-arm64 | \
 kubectl -n ruilog-managed rollout restart deploy/ingest-service
 ```
 
-部署清单（10 Deployment + Service + ConfigMap + Secret、Nacos 配置草稿）不放在仓库里，随 `瑞行·日志_*` 交付包下发。
+部署清单在 `deploy/manifests/`（ConfigMap 模板 + 阿里云/华为云 Nacos 启动 YAML），与交付包同名目录保持一致；镜像与手册只在交付包里。
 
 ## 单元测试与回归
 

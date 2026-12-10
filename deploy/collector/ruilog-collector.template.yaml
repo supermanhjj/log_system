@@ -1,0 +1,179 @@
+# RuiLog 容器日志采集器（K8s DaemonSet 原生 YAML，不依赖 Helm）
+#
+# 用法：
+#   1) 先按手册在 Web「数据接入 → 采集器与审计」创建采集器，拿到 key；
+#   2) 用 collector/render.sh 把 __COLLECTOR_KEY__ / __CLUSTER_ID__ / __TENANT__ 替换掉；
+#   3) 在目标集群的 ruilog-system 命名空间导入本文件（控制台「YAML 导入」或 kubectl apply）。
+#
+# 默认 inputs 为空：只上报心跳，不采业务日志。先验证链路，再按手册 6.7 追加 INPUT。
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ruilog-system
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: ruilog-collector-secret
+  namespace: ruilog-system
+type: Opaque
+stringData:
+  collector-key: __COLLECTOR_KEY__
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ruilog-collector-config
+  namespace: ruilog-system
+data:
+  fluent-bit.conf: |
+    [SERVICE]
+        Flush            1
+        Daemon           off
+        Log_Level        info
+        Parsers_File     /fluent-bit/etc/parsers.conf
+        HTTP_Server      On
+        HTTP_Listen      0.0.0.0
+        HTTP_Port        2020
+        storage.path     /var/lib/ruilog/buffer/
+        storage.sync     normal
+        storage.max_chunks_up 128
+
+    # =====================================================================
+    # 业务 INPUT 区：默认空，只上报心跳。
+    # 接入业务时，把手册 6.7 的 INPUT + FILTER 片段粘贴到本行下方。
+    # 注意：Path 必须匹配宿主机的 /var/log/containers/<pod>_<ns>_<container>-<id>.log
+    # =====================================================================
+
+    # 集群标识：每条日志带上，便于多集群区分
+    [FILTER]
+        Name              record_modifier
+        Match             kube.*
+        Record            cluster_id __CLUSTER_ID__
+
+    # 只上报平台接入网关，不直连 ES。归属判定、脱敏、落索引都在服务端。
+    [OUTPUT]
+        Name              http
+        Match             kube.*
+        Host              __INGEST_HOST__
+        Port              __INGEST_PORT__
+        URI               __INGEST_URI__
+        Format            json
+        Header            Content-Type application/json
+        Header            X-Collector-Key ${COLLECTOR_KEY}
+        Retry_Limit       False
+
+    # 采集器自身心跳：Agent 管理页据此显示节点在线
+    [INPUT]
+        Name         dummy
+        Tag          agent.heartbeat
+        Dummy        {"hostname":"${NODE_NAME}","tenant":"__TENANT__","version":"5.2.0","os":"linux","status":"online"}
+        Interval_Sec 30
+
+    [OUTPUT]
+        Name         http
+        Match        agent.heartbeat
+        Host         __AGENT_HOST__
+        Port         __AGENT_PORT__
+        URI          __HEARTBEAT_URI__
+        Format       json
+        Header       Content-Type application/json
+        Retry_Limit  False
+
+  parsers.conf: |
+    # CRI 格式：time stream logtag log。缺这个 parser，整行进 message，服务端 grok 全废。
+    [PARSER]
+        Name        cri
+        Format      regex
+        Regex       ^(?<time>[^ ]+) (?<stream>stdout|stderr) (?<logtag>[^ ]*) (?<log>.*)$
+        Time_Key    time
+        Time_Format %Y-%m-%dT%H:%M:%S.%L%z
+
+    # 多行分帧：名字必须带 ruilog- 前缀，否则与 Fluent Bit 内置 parser 重名，内置规则生效。
+    [MULTILINE_PARSER]
+        Name          ruilog-java
+        Type          regex
+        Key_Content   log
+        Flush_Timeout 2000
+        Rule          "start_state"  "/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}/"  "cont"
+        Rule          "cont"         "/^\s+at .*/"        "cont"
+        Rule          "cont"         "/^\s*Caused by:.*/"  "cont"
+        Rule          "cont"         "/^\s*\.\.\. .*/"    "cont"
+        Rule          "cont"         "/^[A-Za-z_$].*/"    "cont"
+
+    [MULTILINE_PARSER]
+        Name          ruilog-python
+        Type          regex
+        Key_Content   log
+        Flush_Timeout 2000
+        Rule          "start_state"  "/^Traceback \(most recent call last\):/"  "cont"
+        Rule          "cont"         "/^\s+File .*/"       "cont"
+        Rule          "cont"         "/^\w+Error:.*/"      "cont"
+
+    [MULTILINE_PARSER]
+        Name          ruilog-go
+        Type          regex
+        Key_Content   log
+        Flush_Timeout 2000
+        Rule          "start_state"  "/^panic:/"   "cont"
+        Rule          "cont"         "/^\s+.*/"    "cont"
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: ruilog-collector
+  namespace: ruilog-system
+  labels:
+    app: ruilog-collector
+spec:
+  selector:
+    matchLabels:
+      app: ruilog-collector
+  template:
+    metadata:
+      labels:
+        app: ruilog-collector
+      annotations:
+        ruilog.io/config-version: "0.9.3"
+    spec:
+      terminationGracePeriodSeconds: 30
+      tolerations:
+        - operator: Exists
+      containers:
+        - name: fluent-bit
+          image: __FLUENTBIT_IMAGE__
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: COLLECTOR_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: ruilog-collector-secret
+                  key: collector-key
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { cpu: 1000m, memory: 512Mi }
+          volumeMounts:
+            - name: varlog
+              mountPath: /var/log
+              readOnly: true
+            - name: db
+              mountPath: /var/lib/ruilog
+            - name: config
+              mountPath: /fluent-bit/etc
+      volumes:
+        - name: varlog
+          hostPath:
+            path: /var/log
+            type: Directory
+        - name: db
+          hostPath:
+            path: /var/lib/ruilog
+            type: DirectoryOrCreate
+        - name: config
+          configMap:
+            name: ruilog-collector-config

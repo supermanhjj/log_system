@@ -7,7 +7,7 @@
 选择哪朵云的库：DB_FLAVOR
     polardb（默认）—— 读 POLARDB_*，阿里云 PolarDB for PostgreSQL
     gaussdb        —— 读 GAUSSDB_*，华为云 GaussDB（**必须用 PG 兼容模式**建库，
-                      否则 ON CONFLICT 不可用，见 deploy/cloud/gaussdb 的自检脚本）
+                      否则 ON CONFLICT 不可用，见 deploy/init/gaussdb 的自检脚本）
 
 优先级（从高到低）：
     1. <SERVICE>_PG_DSN / PG_DSN / DATABASE_URL  —— 整串，控制台直接给的那种
