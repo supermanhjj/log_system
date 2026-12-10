@@ -126,6 +126,54 @@ def log_debug(msg: str, event: str = "gaussdb_proxy.connection.ok", **fields) ->
     _emit(logging.DEBUG, msg, event, **fields)
 
 
+# ---------------------------------------------------------------------------
+# 连接量汇总：逐连接明细降到 DEBUG 后，需要一个"服务确实在干活"的低频证据。
+# 每 TRACE_INTERVAL 秒（默认 5 分钟）有流量时汇总一条 INFO，零流量不打。
+# 必须由定时线程触发：只在"下一条连接"时汇总的话，突发流量后转入空闲就永远不会出汇总。
+# ---------------------------------------------------------------------------
+TRACE_INTERVAL = float(os.getenv("GAUSSDB_PROXY_TRACE_INTERVAL") or 300)
+_TRACE_LOCK = threading.Lock()
+_TRACE = {"ok": 0, "failed": 0, "since": time.time()}
+
+
+def note_traffic(ok: bool) -> None:
+    with _TRACE_LOCK:
+        _TRACE["ok" if ok else "failed"] += 1
+
+
+def flush_traffic() -> None:
+    """把窗口内的连接计数落成一条汇总日志（由定时线程每 TRACE_INTERVAL 调用）。"""
+    global _TRACE
+    with _TRACE_LOCK:
+        now = time.time()
+        if now - _TRACE["since"] < TRACE_INTERVAL:
+            return
+        ok_n, fail_n = _TRACE["ok"], _TRACE["failed"]
+        _TRACE = {"ok": 0, "failed": 0, "since": now}
+    total = ok_n + fail_n
+    if not total:
+        return                                   # 没有任何连接就不打日志，避免空转噪声
+    level = logging.WARNING if fail_n else logging.INFO
+    window = int(TRACE_INTERVAL // 60) or 1
+    _emit(level, f"近 {window} 分钟连接汇总：成功 {ok_n} 次，失败 {fail_n} 次",
+          "gaussdb_proxy.traffic.warn" if fail_n else "gaussdb_proxy.traffic",
+          status=200 if not fail_n else 503, count=total, ok_count=ok_n, failed_count=fail_n)
+
+
+def start_traffic_reporter() -> threading.Thread:
+    def _loop() -> None:
+        while True:
+            time.sleep(min(30.0, max(1.0, TRACE_INTERVAL / 6)))
+            try:
+                flush_traffic()
+            except Exception:                    # noqa: BLE001 - 汇总失败不能拖垮代理
+                pass
+
+    th = threading.Thread(target=_loop, daemon=True, name="gaussdb-proxy-traffic")
+    th.start()
+    return th
+
+
 def log_failed(msg: str, reason: str = "", remote_addr: str = "") -> None:
     """真实连接失败：ERROR + .failed 事件名，进入告警与检索的 ERROR 口径。"""
     _emit(logging.ERROR, msg, "gaussdb_proxy.connect.failed",
@@ -440,6 +488,7 @@ class Proxy:
             upstream, auth_ok = _open_upstream(
                 params, password, self.up_host, self.up_port, self.sslmode)
             client.sendall(auth_ok + _drain_until_ready(upstream))
+            note_traffic(True)
 
             client.settimeout(None)
             upstream.settimeout(None)
@@ -457,6 +506,7 @@ class Proxy:
                 # 才抛 Broken pipe——不是 GaussDB 连不上，降噪且不进 ERROR。
                 log_probe(f"探针连接提前断开（来源 {src}），已忽略", remote_addr=src)
             else:
+                note_traffic(False)
                 log_failed(f"连接失败（来源 {src}）：{exc}",
                            reason=reason, remote_addr=src)
             try:
@@ -579,6 +629,7 @@ def main() -> int:
     tls_ctx = _server_tls_context()
     if tls_ctx is None and LISTEN_HOST not in ("127.0.0.1", "localhost", "::1"):
         log("警告：监听在非回环地址但未配置 TLS 证书，口令会明文过集群网络")
+    start_traffic_reporter()
     Proxy(host, up_port, sslmode, tls_ctx).serve(server)
     return 0
 
