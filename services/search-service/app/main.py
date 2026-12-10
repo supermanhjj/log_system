@@ -342,14 +342,33 @@ def _terms_clause(field: str, value) -> Optional[Dict[str, Any]]:
     return {"term": {field: value}}
 
 
+def _multi_term_clause(field: str, value) -> Optional[Dict[str, Any]]:
+    """精确匹配维度（source/host/traceId/status）：标量走 term，数组走 terms。
+
+    与 _terms_clause 的区别：不按逗号拆分、不做字符串化，保留调用方传入的原值，
+    避免来源名/主机名本身含逗号时被误切，也避免数值型 status 被转成字符串。
+    """
+    if value is None or value == "":
+        return None
+    if isinstance(value, (list, tuple, set)):
+        vals = [v for v in value if v not in (None, "")]
+        if not vals:
+            return None
+        if len(vals) == 1:
+            return {"term": {field: vals[0]}}
+        return {"terms": {field: vals}}
+    return {"term": {field: value}}
+
+
 def build_must(time_range, filters, tenant, keyword_fulltext: bool = False) -> List[Dict[str, Any]]:
     must: List[Dict[str, Any]] = []
     tr = time_range_clause(time_range)
     if tr:
         must.append(tr)
-    if tenant and tenant not in ("all", "*", ""):
-        # 跨索引(=all)时按 tenant_id 过滤，保证行级隔离语义一致
-        pass  # 固定索引已天然隔离；all 场景如需强隔离可在此附加 term tenant_id
+    # 租户隔离说明：固定索引 logs-<tenant> 天然隔离；all → logs-* 仅 platform_admin
+    # 可用（authz.resolve_tenant 已拦截），属于管理员跨租户巡检的设计能力，
+    # 因此这里不再附加 tenant_id 过滤。
+
     if filters:
         # 来源分类维度：log_class 先于具体 source_type 收窄，OS 侧两字段都是 keyword
         # （index template 显式声明），命中走倒排，不会退化成扫描。
@@ -367,15 +386,24 @@ def build_must(time_range, filters, tenant, keyword_fulltext: bool = False) -> L
         if c:
             must.append(c)
         if filters.get("level"):
-            must.append({"term": {"level": filters["level"]}})
-        if filters.get("source"):
-            must.append({"term": {"source": filters["source"]}})
-        if filters.get("host"):
-            must.append({"term": {"host": filters["host"]}})
-        if filters.get("traceId"):
-            must.append({"term": {"traceId": filters["traceId"]}})
+            # 级别与其它维度一致：单选走 term，多选/逗号串走 terms。
+            # 直接 term 吃数组会让 ES 报 "term query does not support array of values"。
+            c = _terms_clause("level", filters.get("level"))
+            if c:
+                must.append(c)
+        c = _multi_term_clause("source", filters.get("source"))
+        if c:
+            must.append(c)
+        c = _multi_term_clause("host", filters.get("host"))
+        if c:
+            must.append(c)
+        c = _multi_term_clause("traceId", filters.get("traceId"))
+        if c:
+            must.append(c)
         if filters.get("status") is not None:
-            must.append({"term": {"status": filters["status"]}})
+            c = _multi_term_clause("status", filters.get("status"))
+            if c:
+                must.append(c)
         if filters.get("statusGte") is not None or filters.get("statusLte") is not None:
             rng: Dict[str, Any] = {}
             if filters.get("statusGte") is not None:

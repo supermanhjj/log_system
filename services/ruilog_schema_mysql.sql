@@ -224,6 +224,27 @@ CREATE TABLE IF NOT EXISTS `data_sources` (
   UNIQUE KEY `data_sources_tenant_source_key_key` (`tenant`, `source_key`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+-- 平台组件自监测事件（告警中心与自监测总览共用）。
+-- event_id 形如 <component> 或 source:<tenant>:<source_key>；数据源静默恢复后置「已恢复」。
+CREATE TABLE IF NOT EXISTS `platform_health_events` (
+  `event_id` VARCHAR(128) NOT NULL,
+  `name` TEXT NOT NULL,
+  `level` VARCHAR(16) NOT NULL,
+  `source` VARCHAR(128) NOT NULL,
+  `component` VARCHAR(64) NOT NULL,
+  `group_name` VARCHAR(32) NOT NULL DEFAULT '',
+  `health_status` VARCHAR(16) NOT NULL,
+  `detail` TEXT,
+  `status` VARCHAR(16) NOT NULL,
+  `first_seen` DATETIME(3) NOT NULL,
+  `last_seen` DATETIME(3) NOT NULL,
+  `recovered_at` DATETIME(3) NULL,
+  `updated_at` DATETIME(3) NOT NULL,
+  PRIMARY KEY (`event_id`),
+  KEY `idx_platform_health_status` (`status`),
+  KEY `idx_platform_health_source` (`source`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 CREATE TABLE IF NOT EXISTS `hosts` (
   `host` VARCHAR(191) NOT NULL,
   `tenant` VARCHAR(1024) NOT NULL,

@@ -151,13 +151,18 @@ def fetch() -> dict[str, str]:
     service = (os.getenv("SERVICE_NAME") or "").strip()
     if not service:
         raise RuntimeError("Nacos 模式必须设置 SERVICE_NAME")
+    namespace = (os.getenv("NACOS_NAMESPACE") or "").strip()
     config = {
         "dataId": os.getenv("NACOS_DATA_ID", "ruilog-application"),
         "group": os.getenv("NACOS_GROUP", "DEFAULT_GROUP"),
-        "namespaceId": os.getenv("NACOS_NAMESPACE", "public"),
+        # namespaceId 是控制台/部分网关的口径，v1 配置接口不认，保留只为兼容
+        "namespaceId": namespace or "public",
     }
-    tenant = (os.getenv("NACOS_TENANT") or "").strip()
-    if tenant:
+    # v1 /cs/configs 的命名空间参数名为 tenant（历史叫法），缺省即 public。
+    # 现场按 NACOS_TENANT 显式指定；未指定时回落到 NACOS_NAMESPACE，
+    # 这样老清单只填 NACOS_NAMESPACE 也能读到非 public 命名空间的配置。
+    tenant = (os.getenv("NACOS_TENANT") or namespace or "").strip()
+    if tenant and tenant != "public":
         config["tenant"] = tenant
 
     user = (os.getenv("NACOS_USERNAME") or "").strip()

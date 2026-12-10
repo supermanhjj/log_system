@@ -20,7 +20,7 @@
    ./scripts/cleanup-test-data.sh             # 执行删除
    ```
 
-   脚本会按 `src_file` 含 `ruilog-test` 或消息前缀删除，并在删除后回显剩余来源分布，
+   脚本按 `src_file` 是否为 `/var/log/containers/ruilog-test/` 前缀删除，并在删除后回显剩余来源分布，
    确认清单里只剩正式登记的来源。
 
 4. **不要只在页面上点「停用」**：停用只是状态覆盖，测试数据仍在索引里，

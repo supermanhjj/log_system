@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # 清理单元/回归/冒烟测试注入的数据，避免污染数据源台账与链路统计。
 #
-# 约定：测试注入统一把 src_file 指向 /var/log/containers/ruilog-test/<case>.log，
-#       message 统一带 REGRESSION- / NOCH- / SMOKE- 前缀，便于精确清理。
-#       注意：cluster_id 目前不在索引 mapping 里（不会被索引），不能用它做过滤条件。
+# 约定：测试注入统一把 src_file 指向 /var/log/containers/ruilog-test/<case>.log。
+#       清理只按这个 keyword 字段的路径前缀精确匹配，和真实容器日志区分开。
+#       注意：cluster_id 不在索引 mapping 里（不会被索引）；message 是分词后的 text，
+#       按它做 prefix/wildcard 都不可靠，均不能作为过滤条件。
 #
 # 用法：
 #   ./scripts/cleanup-test-data.sh --dry-run   # 只统计命中条数，不删除
@@ -15,7 +16,7 @@ ES_URL="${ES_URL:-http://localhost:9201}"
 ES_USER="${ES_USER:-elastic}"
 ES_PASS="${ES_PASS:-RuiLog@2026}"
 IDX="${IDX:-logs-i6000-*}"
-TEST_CLUSTER="${TEST_CLUSTER:-sgcc-test-ci}"
+TEST_SRC_PREFIX="${TEST_SRC_PREFIX:-/var/log/containers/ruilog-test/}"
 
 DRY_RUN=0
 for arg in "$@"; do
@@ -28,13 +29,13 @@ for arg in "$@"; do
   esac
 done
 
-BODY='{"query":{"bool":{"should":[{"term":{"cluster_id":"'"$TEST_CLUSTER"'"}},{"prefix":{"message":"REGRESSION-"}},{"prefix":{"message":"NOCH-"}},{"prefix":{"message":"SMOKE-"}}],"minimum_should_match":1}}}'
+BODY='{"query":{"prefix":{"src_file":"'"$TEST_SRC_PREFIX"'"}}}'
 
 AUTH=(-s -u "${ES_USER}:${ES_PASS}" --noproxy '*')
 COUNT_URL="${ES_URL}/${IDX}/_count"
 
 echo "目标索引: ${IDX}"
-echo "匹配条件: src_file 含 ruilog-test 或 message 含 REGRESSION- / NOCH- / SMOKE-"
+echo "匹配条件: src_file 前缀 = ${TEST_SRC_PREFIX}"
 
 HIT=$(curl "${AUTH[@]}" -H 'Content-Type: application/json' -X POST "$COUNT_URL" -d "$BODY" \
   | python3 -c 'import json,sys; print(json.load(sys.stdin).get("count", 0))')

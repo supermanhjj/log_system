@@ -902,7 +902,10 @@ def nl_to_ppl(
     # 模型接入为平台级配置：优先用指定接入，否则取全平台默认/首个已启用接入。
     # 租户只决定要生成哪个租户索引的语句（下方渲染），不决定用哪套模型。
     if req.provider_id:
-        rows = pg_query("SELECT * FROM ai_model_providers WHERE id=%s", (req.provider_id,))
+        rows = pg_query(
+            "SELECT * FROM ai_model_providers WHERE id=%s AND enabled=TRUE",
+            (req.provider_id,),
+        )
     else:
         rows = pg_query(
             "SELECT * FROM ai_model_providers WHERE enabled=TRUE ORDER BY is_default DESC, id LIMIT 1"
@@ -910,7 +913,7 @@ def nl_to_ppl(
     if not rows:
         return {
             "ok": False, "stage": "config", "question": q,
-            "error": "指定的模型接入不存在" if req.provider_id else "没有已启用的模型接入配置",
+            "error": "指定的模型接入不存在或已停用" if req.provider_id else "没有已启用的模型接入配置",
             "detail": "", "hint": "到「模型接入」新增或启用一个接入", "elapsedMs": 0,
         }
     try:

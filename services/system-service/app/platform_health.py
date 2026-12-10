@@ -121,8 +121,12 @@ def record_health(items: List[Dict[str, Any]], now: datetime | None = None) -> N
                  row["detail"], row["first_seen"], row["last_seen"], row["updated_at"]),
             )
 
+    # 只回收本模块负责的组件事件（health:*）。数据源静默（source:*）与
+    # 写入链路降级（mq:*）由各自模块在恢复时关闭，不能被这里的全量扫描误置为已恢复。
     for old in _query(
-        "SELECT event_id FROM platform_health_events WHERE status='告警中'"
+        "SELECT event_id FROM platform_health_events"
+        " WHERE status='告警中' AND event_id LIKE %s",
+        ("health:%",),
     ):
         eid = old.get("event_id")
         if not eid or eid in active_ids:

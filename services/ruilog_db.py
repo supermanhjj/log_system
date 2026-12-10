@@ -164,10 +164,12 @@ class CompatCursor:
         self._closed = False
 
     def execute(self, sql, params=()):
-        if self.flavor == MYSQL:
-            stmt, new_params = adapt_sql(sql, params)
-            return self.raw.execute(stmt, new_params)
-        return self.raw.execute(sql, params)
+        stmt, new_params = adapt_sql(sql, params) if self.flavor == MYSQL else (sql, params)
+        # 无参数时必须只传 SQL：psycopg2 收到空参数元组时仍会解析语句中的
+        # % 占位符，LIKE 'x:%' 这类字面量会触发 IndexError: tuple index out of range。
+        if not new_params:
+            return self.raw.execute(stmt)
+        return self.raw.execute(stmt, new_params)
 
     def executemany(self, sql, params):
         if self.flavor == MYSQL:

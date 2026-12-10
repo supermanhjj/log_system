@@ -109,7 +109,9 @@ def test_decode_mysql_boolean_fields():
 
 def test_schema_is_mysql57_compatible():
     schema = (Path(__file__).resolve().parents[1] / "ruilog_schema_mysql.sql").read_text()
-    assert schema.count("CREATE TABLE IF NOT EXISTS") == 28
+    # 29 张：新增 platform_health_events（数据源静默自监测联动告警事件）
+    assert schema.count("CREATE TABLE IF NOT EXISTS") == 29
+    assert "platform_health_events" in schema
     # MySQL 5.7 的 TEXT/JSON 不能带默认值；JSONB 已落成 VARCHAR/LONGTEXT
     assert "JSONB NOT NULL" not in schema
     assert "TIMESTAMPTZ" not in schema
