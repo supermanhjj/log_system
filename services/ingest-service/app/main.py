@@ -1,6 +1,6 @@
 """ingest-service —— 数据接入 / 数据源管理后端。
 
-对应原型 DAT-0501（prototype/data-sources.html、specs/P-DAT-0501.json）。
+对应原型 DAT-0501（老版内容/05-高保真原型/prototype/data-sources.html、specs/P-DAT-0501.json）。
 与 dashboard / alarm 服务一致：**不做任何硬编码样例数据**，全部指标来自真实环境。
 
 设计要点（为「上线后接入形态很复杂」而做）：

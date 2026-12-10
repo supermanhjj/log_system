@@ -1,6 +1,6 @@
 """agent-service —— 采集端（Fluent Bit）管控面后端。
 
-对应原型 DAT-0502（prototype/agents.html、specs/P-DAT-0502.json）。
+对应原型 DAT-0502（老版内容/05-高保真原型/prototype/agents.html、specs/P-DAT-0502.json）。
 技术路线见 docs/tech-stack-selection.md 3.2(8) / 9.1：业务主机只部署单一 Fluent Bit 进程，
 管控客户端是随包脚本（exec 插件调起）；本服务负责主机元数据、心跳超时、指令队列、升级编排。
 
