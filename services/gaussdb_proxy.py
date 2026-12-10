@@ -119,6 +119,13 @@ def log(msg: str) -> None:
     _emit(logging.INFO, msg, "gaussdb_proxy.info")
 
 
+def log_debug(msg: str, event: str = "gaussdb_proxy.connection.ok", **fields) -> None:
+    """每次连接都会发生的动作记 DEBUG：平台是一次查询一次连接，
+    这类日志按 INFO 打会以业务查询量级涌入平台，直接把代理自身日志刷成噪声。
+    排查时把 LOG_LEVEL 调成 DEBUG 即可看到逐连接明细。"""
+    _emit(logging.DEBUG, msg, event, **fields)
+
+
 def log_failed(msg: str, reason: str = "", remote_addr: str = "") -> None:
     """真实连接失败：ERROR + .failed 事件名，进入告警与检索的 ERROR 口径。"""
     _emit(logging.ERROR, msg, "gaussdb_proxy.connect.failed",
@@ -262,7 +269,8 @@ def _open_upstream(params, password: str, host: str, port: int, sslmode: str):
         rest = payload[4:]
 
         if code == 0:                                    # AuthenticationOk
-            log("上游认证通过")
+            # 逐连接成功明细只作排查用（DEBUG），INFO 留给启动、失败、降级等事件
+            log_debug("上游认证通过")
             return sock, _pack_msg(b"R", payload)
         if code == 3:                                    # 明文口令
             sock.sendall(_pack_msg(b"p", password.encode("utf-8") + b"\x00"))

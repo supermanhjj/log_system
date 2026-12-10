@@ -1235,9 +1235,52 @@ def _bootstrap_downstream() -> None:
     mq_consumer.start()
 
 
+# 平台自身服务的默认数据源登记：只补缺失（ON CONFLICT DO NOTHING），
+# 现场手工改过的名称/区域/阈值一律不覆盖。
+# GaussDB 认证代理是新形态的组成部分：业务服务连的是它而不是真实库，
+# 它不登记就会以「自动发现 / 未登记」挂在数据源页，静默也没人监测。
+BUILTIN_SOURCES = (
+    ("agent-service", "Agent管理服务"),
+    ("ai-service", "智能管理服务"),
+    ("alarm-service", "告警管理服务"),
+    ("auth-service", "鉴权管理服务"),
+    ("dashboard-service", "看板服务"),
+    ("ingest-service", "内置计算服务"),
+    ("search-service", "检索服务"),
+    ("system-service", "平台管理服务"),
+    ("gaussdb-proxy", "GaussDB认证代理"),
+)
+# 代理只在启动/失败/降级时写日志，几分钟没日志是常态，阈值给到天级，
+# 免得把"安静"误报成"静默"。
+_BUILTIN_SILENCE = {"gaussdb-proxy": (1440, 4320)}
+
+
+def seed_builtin_sources() -> None:
+    """补齐平台内置服务的数据源登记（幂等，不覆盖人工配置）。"""
+    tenant = os.getenv("PLATFORM_TENANT", "log-system")
+    for key, name in BUILTIN_SOURCES:
+        warn, offline = _BUILTIN_SILENCE.get(key, (None, None))
+        try:
+            pg_exec(
+                """INSERT INTO data_sources
+                       (tenant, source_key, display_name, ingest_type,
+                        silence_warn_min, silence_offline_min, owner, note)
+                   VALUES (%s, %s, %s, 'Agent', %s, %s, '平台', %s)
+                   ON CONFLICT (tenant, source_key) DO NOTHING""",
+                (tenant, key, name, warn, offline,
+                 "平台内置数据源，启动时自动登记" if key != "gaussdb-proxy"
+                 else "GaussDB 私有认证代理；日志量低，静默阈值按天级配置"),
+            )
+        except Exception as e:  # noqa: BLE001
+            log.warning(f"内置数据源登记失败（{key}）：{type(e).__name__}: {e}",
+                        extra={"event": "ingest.seed_source.failed", "status": 500,
+                               "source": key})
+
+
 @app.on_event("startup")
 def _startup():
     init_db()
+    seed_builtin_sources()
     # 放后台线程：/health 立刻可用，就绪门不影响探针；就绪后再拉起下游。
     threading.Thread(target=_bootstrap_downstream, daemon=True,
                      name="ingest-bootstrap").start()
