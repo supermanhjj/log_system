@@ -94,7 +94,8 @@ flowchart LR
 
 - 事件时间按 `TIME_KEYS`（`date` / `event_time` / `@timestamp` / `time`）识别并归一化成 UTC ISO 毫秒 `Z`。Fluent Bit 5.2 的 JSON 输出把时间放在 `date`（epoch 秒），不认它会全退化成采集时刻。
 - `build_message()` 兜底顺序：`message` → `request` → **`log`（CRI 正文）** → `raw`。K8s 采集端只搬原文，正文就在 `log` 里。
-- `normalize_level()` 无任何线索时返回 **UNKNOWN**，绝不兜底 INFO。
+- `normalize_level()` 无任何线索时**不再产出 UNKNOWN**（2026-12-10 调整）：先按 `INGEST_FALLBACK_LEVEL`（默认 `INFO`）兜底并写 `level_fallback=true` 标记，保证检索页没有"不表达信息"的级别分类，同时兜底量仍可核查；`level_with_source()` 会返回判定依据（explicit / severity / severity_name / level_char / http_status / event / fallback）。
+- 多行日志在归一化前先做续行合并（`merge_continuations()`）：缩进行、`at ...` 堆栈帧、`Caused by:`、`Traceback` / `File "..."` 等，且同一来源（`src_file`/`service`）时间相邻（默认 5 秒，`INGEST_CONTINUATION_WINDOW_SEC`）才并入上一条，正文上限 `INGEST_CONTINUATION_MAX_CHARS`（默认 8000）。采集侧多为行模式，这是把一条异常还原成一条记录的服务端保险。
 
 ### 3.2 服务端解析管线（`pipeline.py` + `pipeline_store.py`）
 
