@@ -15,8 +15,15 @@ data:
   MYSQL_USER: "__MYSQL_USER__"
   MYSQL_DB: "__MYSQL_DB__"
   MYSQL_SSLMODE: "__MYSQL_SSLMODE__"
-  GAUSSDB_HOST: "__GAUSSDB_HOST__"
-  GAUSSDB_PORT: "__GAUSSDB_PORT__"
+  # GaussDB 私有认证（认证码 10/11/12/13）标准驱动握手即失败，业务统一经集群内代理
+  # ruilog-gaussdb-proxy 访问；GAUSSDB_HOST/PORT 填代理地址，不是数据库地址。
+  # 真实库地址只在下面 GAUSSDB_PROXY_UPSTREAM_* 三行，仅代理读取，业务服务忽略。
+  # 换库：改 UPSTREAM 三项 -> rollout restart deploy/ruilog-gaussdb-proxy。
+  GAUSSDB_HOST: "ruilog-gaussdb-proxy"
+  GAUSSDB_PORT: "36543"
+  GAUSSDB_PROXY_UPSTREAM_HOST: "__GAUSSDB_PROXY_UPSTREAM_HOST__"
+  GAUSSDB_PROXY_UPSTREAM_PORT: "__GAUSSDB_PROXY_UPSTREAM_PORT__"
+  GAUSSDB_PROXY_UPSTREAM_SSLMODE: "__GAUSSDB_PROXY_UPSTREAM_SSLMODE__"
   GAUSSDB_USER: "__GAUSSDB_USER__"
   GAUSSDB_DB: "__GAUSSDB_DB__"
   GAUSSDB_SSLMODE: "__GAUSSDB_SSLMODE__"
@@ -233,6 +240,45 @@ stringData:
   CLICKHOUSE_PASSWORD: "__CLICKHOUSE_PASSWORD__"
   JWT_SECRET: "__JWT_SECRET__"
 ---
+# 代理自签证书：仅集群内代理监听侧使用，业务侧 GAUSSDB_SSLMODE=require 不校链。
+# 证书 10 年有效（至 2036-12-07），换证只需替换本 Secret 并重启代理。
+# ---------------------------------------------------------------------------
+# GaussDB 认证代理：GaussDB 用私有认证码（10/11/12/13），标准 libpq/psycopg2 握手就失败，
+# 由本代理完成握手后全字节透传。业务服务把 GAUSSDB_HOST 指向 ruilog-gaussdb-proxy、
+# GAUSSDB_PORT 指向 36543 即可，GAUSSDB_SSLMODE 保持 require（监听侧已开 TLS，自签不校链）。
+# 端口 36543 为 ClusterIP 内部端口，不开 NodePort，不需要防火墙放行。
+# 真实库地址在本文件顶部 ConfigMap ruilog-env 的 GAUSSDB_PROXY_UPSTREAM_* 三行，只有代理读，业务忽略。
+# ---------------------------------------------------------------------------
+apiVersion: v1
+kind: Secret
+metadata:
+  name: ruilog-gaussdb-proxy-tls
+  namespace: ruilog-managed
+  labels:
+    app.kubernetes.io/part-of: ruilog
+type: Opaque
+data:
+  tls.crt: LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCk1JSURUVENDQWpXZ0F3SUJBZ0lKQVBEUWxoZVhEQk1oTUEwR0NTcUdTSWIzRFFFQkN3VUFNQjh4SFRBYkJnTlYKQkFNTUZISjFhV3h2WnkxbllYVnpjMlJpTFhCeWIzaDVNQjRYRFRJMk1USXhNREEyTkRNeE9Gb1hEVE0yTVRJdwpOekEyTkRNeE9Gb3dIekVkTUJzR0ExVUVBd3dVY25WcGJHOW5MV2RoZFhOelpHSXRjSEp2ZUhrd2dnRWlNQTBHCkNTcUdTSWIzRFFFQkFRVUFBNElCRHdBd2dnRUtBb0lCQVFDMGtQdE1oQk1YSFR4NXdBZHQrbEQ1Qi9INityTncKdWZ2VG5PMmQ5ZlIrRlpvNmZGWktFM3UxMTN3VXNZNnVQeTdVeWJ2aDRXaUZkcVR4NXc1bVdydS81dkYyUm9EZwpjRkFvdTJBNkpsZXVLOXRydVN5K2ZpQW5nNkpsTWVtRlFTYWJOb3VaYVJJQWxwL2U4N01MQi8ybTR5aUtBWnJICmFCMDM0WE94ek0wVEYwZ1ZZMkNhMno1a09JWnA0ZmVCejZSSjJ5QUJGSFo4SHNSOFRyOTF1Q1VwYlI1V1dmSEgKM0RTUkxNT1RSejZYOTFZMzlVbDM2dDJHck02RmV6RDRvVTU2ZFFMNldUQlhaNm1IS1NNMTBsaU9QWkFrRkNWZgpIaThIY3FnUGN1Wm5HeG4zYWwzdm9YZ29wcXErOFFRMzNud1ZBTkhUNlZQNDQ1R0drcll4cS9FSkFnTUJBQUdqCmdZc3dnWWd3Z1lVR0ExVWRFUVIrTUh5Q0ZISjFhV3h2WnkxbllYVnpjMlJpTFhCeWIzaDVnaWR5ZFdsc2IyY3QKWjJGMWMzTmtZaTF3Y205NGVTNXlkV2xzYjJjdGJXRnVZV2RsWkM1emRtT0NOWEoxYVd4dlp5MW5ZWFZ6YzJSaQpMWEJ5YjNoNUxuSjFhV3h2WnkxdFlXNWhaMlZrTG5OMll5NWpiSFZ6ZEdWeUxteHZZMkZzaHdSL0FBQUJNQTBHCkNTcUdTSWIzRFFFQkN3VUFBNElCQVFCOWlWMUJBZTNsaFNKNk9GakdEU29DclNRQ29iUmJYeVpCNG9XKzB4R3UKaUY5NFB1YXV4QWNubS92ZSsvbWdGa0RhU2YrTTNlZGdoMk9GSVV5YTFJVlNWeTVZVkwvN0p0Q3lJQ0MydU90cQpjVVp4L2hjQW9wWXExdzNXS2VoV2hSSDJmMXVnWWRUQTJ5NXZvWEFhWWdnTEQ1ZzJZLzI1RnFhY1RIZENCOHVnCkt0cWVLNFcremNMVzdQbmFTek5QRGc2cU1VcEg2VWZsdUlmZFZvNy8vRHpkSGc4b2FaSTBabFZueU9ydlV2dncKZGdvQnVGRTBxMTdjWWZiVkdwQmFwc3hJTXphZFZ6MkpIYkRCTDEyVVo3alhrSExoK1JSWHFPQ3pwRkNDUjBvcwpueVdrdGdXQUVGT3ZNY1JENlpseWlKOEdvbUlMTXp5cmpDQmJubDhYaVovNQotLS0tLUVORCBDRVJUSUZJQ0FURS0tLS0tCg==
+  tls.key: LS0tLS1CRUdJTiBQUklWQVRFIEtFWS0tLS0tCk1JSUV2d0lCQURBTkJna3Foa2lHOXcwQkFRRUZBQVNDQktrd2dnU2xBZ0VBQW9JQkFRQzBrUHRNaEJNWEhUeDUKd0FkdCtsRDVCL0g2K3JOd3VmdlRuTzJkOWZSK0ZabzZmRlpLRTN1MTEzd1VzWTZ1UHk3VXlidmg0V2lGZHFUeAo1dzVtV3J1LzV2RjJSb0RnY0ZBb3UyQTZKbGV1Szl0cnVTeStmaUFuZzZKbE1lbUZRU2FiTm91WmFSSUFscC9lCjg3TUxCLzJtNHlpS0FackhhQjAzNFhPeHpNMFRGMGdWWTJDYTJ6NWtPSVpwNGZlQno2UkoyeUFCRkhaOEhzUjgKVHI5MXVDVXBiUjVXV2ZISDNEU1JMTU9UUno2WDkxWTM5VWwzNnQyR3JNNkZlekQ0b1U1NmRRTDZXVEJYWjZtSApLU00xMGxpT1BaQWtGQ1ZmSGk4SGNxZ1BjdVpuR3huM2FsM3ZvWGdvcHFxKzhRUTMzbndWQU5IVDZWUDQ0NUdHCmtyWXhxL0VKQWdNQkFBRUNnZ0VCQUowYWE5dDJLcG40MFE1cFdzMkFkb1ZHT1c4U1E1LzM0YmlMbUY3UWljcE8KQjJPTm5SSlVnMVdDeUMzRkV3eGVZdU8zSmlaeEZaelJ6cysrSmxROTY0OGJZOGx4ckY0YXVsUEdQQUk4TEJ1WgpndzdtRFowc1pkT2JmMmNtbHpSZXJEVnRydVpxZWNSVFNZUVZheGxVK1lnRHF0andibmZEQ1hEK1VzaEhGY0xlCkRhT2lhQWpCNm02elMrbEUxQURlRDJTenFTM1NVbmZNQ1pHV1AxME9XU25BdWpYVS85ayt4YlltcnRlL1RZSVEKL1pudnQ0ZEQ1VytvRXhUak85aGowSmYvRW9xek1QWGFlWmxONm1VM2IwUW11cUtReWRLaWNoSTV0V0pQWmRYego4eENWL0pzb3NCU29IR2FuZ2dnQ3ljTnF2WE1YVko1NGwwK1ZSTVRwMk1VQ2dZRUE3c2lCNTR6UzI1OG1iUWMvCkV6U09DQXN1SjBrU2gxOEk4czlmWHloUGxhV3J6NWxTaUZaVFlHVXVmVXFueklmK1JvWm5Rbjl4YWl4amZEYTIKeE8yUHdpcSswckNwVmY5bURlZ3VndVJsSXJIT3VzcW03SUkrYmVYMGFpRUZUM1QxUkRTaDkyWng2b2g4S1JtMQpIeXNXaFd2RnVLalNxaFJvNGM4U0pCaHhKL2NDZ1lFQXdaWG1JNWN1TklQMGc3Mmkrdm02UEN0RVdmOG45SGJ6ClpWVzJZc0NZSUd5WUNQczdKck5NcWdtY1BxWkVCZkZjV1llSkVybHhnV0ZQYi85V0dMRUZ6dFJxZnhsTjBmR08KaGswUFY2MFptQ3FveUFKdEFCbGxrNU9jTUdycm8yVFc0K2UxbHA1YVQ1UUVNbGFTa21VQWhqRWJCVm9pd1YrMQpSK0s1cWJ3L2J2OENnWUFtRWgvc0hCN09WMXlZQzR5NThpb25EQ2xLcURMbEZIam54YnB1QUk1WHpMZE0vU1FVCmlyYjJhb3R6L0lBdWN3eE9rRVZNYStkWVIwV0JXM1BlaUFYZ3JsSUlZNVJNR3RGWnJFZ21KR1lmbHZ2ZitrbU0KOGVNa1FJS3NuU0VzbnZndjdMaGFLcUpGQTRmUVFjSUgreVczRmd6TE9WZUZPSVhVWXVDQWtza1Axd0tCZ1FDQQpHSmFPbW0waXB1WlhmbGFvU0RNcHVWK2pSYW5FcENsdXRvYlhWYVhVWHNkRHVpcHI4MTBaYnY2S25pNkkyQ3RKCnV0dkRIaDZ6aEJheWYzMFRIYUJBT21LMTg2S0E5NXhkMWdQKytqWGpjT2I2WWxDS0xrUCtvVUJLOFpVM0szVGUKbmVhVTRmZlVqSmN5VUFMeENCQ091MU9yK1BiaWlsaEVWd3lQK2xibk5RS0JnUURxak1DQkhSMzRsYU4rbTZPcQplU05IYUl5K3lSbFMrNlMzaGQ2N3lleTZ0ckprcTBrQ1RrNWtVck5jZkFUcmcrWnM4Y0piWnZqN2ludURRTUNJCkVzcWI0UHNmMXByQ2M5Tk9kVVR2K0wrQ0ZwWEE3WW11SjdGc3dKc05PSTVsd042QllDQTV2dXZNaG5pVmNCbXYKVElKZmRpYXowSXBPUHFqT29CVkxtaEROR1E9PQotLS0tLUVORCBQUklWQVRFIEtFWS0tLS0tCg==
+---
+# 代理 Service：ClusterIP，仅集群内可达，不开 NodePort、不需要防火墙放行
+apiVersion: v1
+kind: Service
+metadata:
+  name: ruilog-gaussdb-proxy
+  namespace: ruilog-managed
+  labels:
+    app: ruilog-gaussdb-proxy
+    app.kubernetes.io/part-of: ruilog
+spec:
+  type: ClusterIP
+  ports:
+  - name: pg
+    port: 36543
+    targetPort: pg
+  selector:
+    app: ruilog-gaussdb-proxy
+---
 apiVersion: v1
 kind: Service
 metadata:
@@ -341,6 +387,104 @@ spec:
   selector:
     app: web
   type: ClusterIP
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ruilog-gaussdb-proxy
+  namespace: ruilog-managed
+  labels:
+    app: ruilog-gaussdb-proxy
+    app.kubernetes.io/part-of: ruilog
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: ruilog-gaussdb-proxy
+  template:
+    metadata:
+      labels:
+        app: ruilog-gaussdb-proxy
+    spec:
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - weight: 100
+            podAffinityTerm:
+              topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  app: ruilog-gaussdb-proxy
+      containers:
+      - name: gaussdb-proxy
+        image: __REGISTRY__/ruilog-backend:__TAG__
+        imagePullPolicy: IfNotPresent
+        # 用 args 而不是 command：让镜像入口脚本照常启动（它会按需读 Nacos；
+        # ConfigMap 路线不设 NACOS_*，配置直接从 ruilog-env 注入）。
+        args: ["python", "/app/services/gaussdb_proxy.py"]
+        # ConfigMap 路线：配置来自 ruilog-env（Nacos 路线是 ruilog-nacos）
+        envFrom:
+        - configMapRef:
+            name: ruilog-env
+        env:
+        - name: SERVICE_NAME
+          value: ruilog-gaussdb-proxy
+        - name: GAUSSDB_PROXY_LISTEN_HOST
+          value: "0.0.0.0"
+        # 显式声明「允许非回环监听」，缺了这行代理会拒绝启动
+        - name: GAUSSDB_PROXY_ALLOW_REMOTE
+          value: "1"
+        - name: GAUSSDB_PROXY_PORT
+          value: "36543"
+        # 生产端口必须报备，禁止随机漂移；绑不上让 Pod 直接报错
+        - name: GAUSSDB_PROXY_ALLOW_FALLBACK
+          value: "0"
+        # 真实库地址不写在这里：来自 ruilog-env 的 GAUSSDB_PROXY_UPSTREAM_HOST/PORT/SSLMODE
+        - name: GAUSSDB_PROXY_TLS_CERT
+          value: /etc/ruilog/tls/tls.crt
+        - name: GAUSSDB_PROXY_TLS_KEY
+          value: /etc/ruilog/tls/tls.key
+        - name: GAUSSDB_PROXY_DEBUG
+          value: "0"
+        ports:
+        - name: pg
+          containerPort: 36543
+        readinessProbe:
+          exec:
+            command:
+            - python
+            - -c
+            - "import socket,struct,ssl;s=socket.create_connection(('127.0.0.1',36543),2);s.sendall(struct.pack('!II',8,80877103));assert s.recv(1)==b'S';c=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT);c.check_hostname=False;c.verify_mode=ssl.CERT_NONE;c.wrap_socket(s).close()"
+          initialDelaySeconds: 3
+          periodSeconds: 10
+          timeoutSeconds: 5
+        livenessProbe:
+          exec:
+            command:
+            - python
+            - -c
+            - "import socket,struct,ssl;s=socket.create_connection(('127.0.0.1',36543),2);s.sendall(struct.pack('!II',8,80877103));assert s.recv(1)==b'S';c=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT);c.check_hostname=False;c.verify_mode=ssl.CERT_NONE;c.wrap_socket(s).close()"
+          initialDelaySeconds: 15
+          periodSeconds: 20
+          timeoutSeconds: 5
+        resources:
+          requests:
+            cpu: 50m
+            memory: 64Mi
+          limits:
+            cpu: 500m
+            memory: 256Mi
+        volumeMounts:
+        - name: tls
+          mountPath: /etc/ruilog/tls
+          readOnly: true
+      volumes:
+      - name: tls
+        secret:
+          secretName: ruilog-gaussdb-proxy-tls
 ---
 apiVersion: apps/v1
 kind: Deployment

@@ -53,7 +53,9 @@ if [ "$DB_DIALECT" = "mysql" ]; then
     [ -n "$v" ] || { echo "[render] MySQL 现场缺少必填项 $key" >&2; exit 2; }
   done
 else
-  for key in GAUSSDB_HOST GAUSSDB_PORT GAUSSDB_USER GAUSSDB_DB GAUSSDB_PASSWORD; do
+  # 业务连的是集群内代理，真实库地址必须体现在 UPSTREAM 三项，否则代理起不来
+  for key in GAUSSDB_PROXY_UPSTREAM_HOST GAUSSDB_PROXY_UPSTREAM_PORT \
+             GAUSSDB_PROXY_UPSTREAM_SSLMODE GAUSSDB_USER GAUSSDB_DB GAUSSDB_PASSWORD; do
     eval "v=\${$key-}"
     [ -n "$v" ] || { echo "[render] GaussDB 现场缺少必填项 $key" >&2; exit 2; }
   done
@@ -83,6 +85,7 @@ SEARCH_REPLICAS=${SEARCH_REPLICAS:-1}
 for key in \
   MYSQL_HOST MYSQL_PORT MYSQL_USER MYSQL_DB MYSQL_SSLMODE MYSQL_PASSWORD \
   GAUSSDB_HOST GAUSSDB_PORT GAUSSDB_USER GAUSSDB_DB GAUSSDB_SSLMODE GAUSSDB_PASSWORD \
+  GAUSSDB_PROXY_UPSTREAM_HOST GAUSSDB_PROXY_UPSTREAM_PORT GAUSSDB_PROXY_UPSTREAM_SSLMODE \
   SEARCH_USER SEARCH_INSECURE SEARCH_SHARDS SEARCH_REPLICAS \
   ROCKETMQ_NAMESRV KAFKA_BROKER KAFKA_SECURITY_PROTOCOL KAFKA_SASL_MECHANISM KAFKA_SSL_CA_LOCATION KAFKA_SASL_PASSWORD \
   ACTIVEMQ_HOST ACTIVEMQ_PORT ACTIVEMQ_USER ACTIVEMQ_QUEUE ACTIVEMQ_DEST_TYPE ACTIVEMQ_SSL ACTIVEMQ_PASSWORD \
@@ -104,6 +107,24 @@ else
   ' "$OUT" > "$OUT.tmp"
   mv "$OUT.tmp" "$OUT"
   echo "[render] PULL_SECRET 为空，已移除 imagePullSecrets"
+fi
+
+# 非 GaussDB 现场（PolarDB MySQL）不需要认证代理：删掉代理三个对象和 UPSTREAM 三行，
+# 否则会多起 2 个连不上库的 Pod。GaussDB 现场原样保留。
+if [ "$DB_DIALECT" != "gaussdb" ]; then
+  awk '
+    function flush(){ if (buf != "" && buf !~ /name: ruilog-gaussdb-proxy/) printf "%s", buf; buf="" }
+    /^---[[:space:]]*$/ { flush(); buf = $0 "\n"; next }
+    { buf = buf $0 "\n" }
+    END { flush() }
+  ' "$OUT" > "$OUT.tmp"
+  mv "$OUT.tmp" "$OUT"
+  sed -e '/# GaussDB 私有认证/,/# 换库：改 UPSTREAM 三项/d' \
+      -e '/GAUSSDB_PROXY_UPSTREAM_/d' \
+      -e 's|^  GAUSSDB_HOST: "ruilog-gaussdb-proxy"|  GAUSSDB_HOST: ""|' \
+      -e 's|^  GAUSSDB_PORT: "36543"|  GAUSSDB_PORT: "8000"|' "$OUT" > "$OUT.tmp"
+  mv "$OUT.tmp" "$OUT"
+  echo "[render] DB_DIALECT=${DB_DIALECT}，已移除 GaussDB 认证代理（Secret/Service/Deployment）"
 fi
 
 # __RESOLVER__ / __NAMESPACE__ 是 web 网关在容器启动时渲染的，不能在这里替换
