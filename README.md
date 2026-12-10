@@ -4,7 +4,7 @@
 
 > 当前形态：**Vue3 前端 + 9 个 FastAPI 微服务（含 GaussDB 认证代理）+ Nacos 配置中心 + 华为云 CCE / 本地 K8s 部署**，关系库为 GaussDB / PolarDB MySQL / PostgreSQL，检索走 Elasticsearch 8，消息侧 ActiveMQ / Kafka / RocketMQ 可切。
 >
-> ⚠️ 目录里的 `docker-compose`、`prototype`、`flink-jobs`、kustomize/EDAS 清单一类内容已归档到 **`老版内容/`**，那是历史形态，不代表现状；本 README 的「目录结构」「镜像构建」只描述当前有效路径。
+> ⚠️ 目录里的 `docker-compose`、`prototype`、UI 设计稿与旧设计令牌、`flink-jobs`、kustomize/EDAS 清单一类内容已归档到 **`老版内容/`**，那是历史形态，不代表现状；本 README 的「目录结构」「镜像构建」只描述当前有效路径。
 >
 > 项目定位：对标日志易 / 云智慧 DOLA 的**商用日志分析平台**，本地 Docker 只是开发验证环境；技术方案按「上云、接真实各类系统」的标准设计，不以「本地能演示」为上限。
 
@@ -71,9 +71,8 @@
 ├── docs/                # 当前架构与模块文档（更新中）
 ├── scripts/             # 单测入口、全链路自检、测试数据清理
 ├── tools/               # 日志生成器、Kafka/回填等运维工具
-├── design/              # UI 设计资产
 ├── 瑞行·日志_云上部署交付包_0.9.3_V1.6/   # 整体交付包（镜像/手册/清单/初始化），不入库
-└── 老版内容/             # 历史形态归档（Compose、kustomize/离线包、EDAS、原型、Flink、旧打包脚本），不入库
+└── 老版内容/             # 历史形态归档（Compose、kustomize/离线包、EDAS、原型、设计稿与令牌、Flink、旧打包脚本），不入库
 ```
 
 ## 交付包
