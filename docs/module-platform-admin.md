@@ -1,5 +1,7 @@
 # 平台管理 · 登录与用户角色（SYS-0601 / AUTH-0100）
 
+> 归档提示：本文引用的 `tech-stack-selection.md`、`service-inventory.md`、`ingestion-pipeline-design.md`、`log-ingestion-model.md` 已移到 `老版内容/12-旧架构设计文档/`（旧架构口径，仅作溯源）；现行架构见 `docs/current-architecture.md`。
+
 > 本文记录 2026-11-16 落地的「登录 + 平台管理-用户与角色 + 顶栏真实登录用户」实现现状。
 > 对应原型：`prototype/settings.html`（P-SYS-0601）、登录规格 `prototype/specs/P-AUTH-0100.json`（原型无 login 页面文件，样式按 `frontend/src/styles/tokens.css` 令牌自建）。
 > 规划依据：`docs/tech-stack-selection.md` 3.2(1)、3.2(9)、6.2。

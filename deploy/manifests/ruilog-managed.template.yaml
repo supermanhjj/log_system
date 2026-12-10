@@ -19,8 +19,8 @@ data:
   # ruilog-gaussdb-proxy 访问；GAUSSDB_HOST/PORT 填代理地址，不是数据库地址。
   # 真实库地址只在下面 GAUSSDB_PROXY_UPSTREAM_* 三行，仅代理读取，业务服务忽略。
   # 换库：改 UPSTREAM 三项 -> rollout restart deploy/ruilog-gaussdb-proxy。
-  GAUSSDB_HOST: "ruilog-gaussdb-proxy"
-  GAUSSDB_PORT: "36543"
+  GAUSSDB_HOST: "__GAUSSDB_HOST__"
+  GAUSSDB_PORT: "__GAUSSDB_PORT__"
   GAUSSDB_PROXY_UPSTREAM_HOST: "__GAUSSDB_PROXY_UPSTREAM_HOST__"
   GAUSSDB_PROXY_UPSTREAM_PORT: "__GAUSSDB_PROXY_UPSTREAM_PORT__"
   GAUSSDB_PROXY_UPSTREAM_SSLMODE: "__GAUSSDB_PROXY_UPSTREAM_SSLMODE__"

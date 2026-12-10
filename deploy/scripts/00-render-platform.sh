@@ -52,8 +52,16 @@ if [ "$DB_DIALECT" = "mysql" ]; then
     eval "v=\${$key-}"
     [ -n "$v" ] || { echo "[render] MySQL 现场缺少必填项 $key" >&2; exit 2; }
   done
+elif [ "$DB_DIALECT" = "postgres" ]; then
+  # 本地 / 已具备标准协议握手的 PG 现场：直连，不经代理
+  for key in GAUSSDB_HOST GAUSSDB_PORT GAUSSDB_USER GAUSSDB_DB GAUSSDB_PASSWORD; do
+    eval "v=\${$key-}"
+    [ -n "$v" ] || { echo "[render] postgres 现场缺少必填项 $key" >&2; exit 2; }
+  done
 else
-  # 业务连的是集群内代理，真实库地址必须体现在 UPSTREAM 三项，否则代理起不来
+  # GaussDB 私有认证现场：业务连集群内代理，真实库地址必须体现在 UPSTREAM 三项，否则代理起不来
+  [ "${GAUSSDB_HOST-}" = "ruilog-gaussdb-proxy" ] || {
+    echo "[render] GaussDB 现场 GAUSSDB_HOST 必须是 ruilog-gaussdb-proxy（当前：${GAUSSDB_HOST-}），真实库地址填 GAUSSDB_PROXY_UPSTREAM_HOST" >&2; exit 2; }
   for key in GAUSSDB_PROXY_UPSTREAM_HOST GAUSSDB_PROXY_UPSTREAM_PORT \
              GAUSSDB_PROXY_UPSTREAM_SSLMODE GAUSSDB_USER GAUSSDB_DB GAUSSDB_PASSWORD; do
     eval "v=\${$key-}"

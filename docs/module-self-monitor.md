@@ -1,5 +1,7 @@
 # 自监测总览
 
+> 归档提示：本文引用的 `tech-stack-selection.md`、`service-inventory.md`、`ingestion-pipeline-design.md`、`log-ingestion-model.md` 已移到 `老版内容/12-旧架构设计文档/`（旧架构口径，仅作溯源）；现行架构见 `docs/current-architecture.md`。
+
 面向平台管理员和运维值班的自监测入口，菜单位于「概览 → 自监测总览」，路由 `/monitor`。
 
 ## 权限

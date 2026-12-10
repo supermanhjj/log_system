@@ -1,5 +1,7 @@
 # 日志空间管理模块 · 建设思路与实现
 
+> 归档提示：本文引用的 `tech-stack-selection.md`、`service-inventory.md`、`ingestion-pipeline-design.md`、`log-ingestion-model.md` 已移到 `老版内容/12-旧架构设计文档/`（旧架构口径，仅作溯源）；现行架构见 `docs/current-architecture.md`。
+
 > 快照日期：2026-11-19（GMT+8）｜基于当前工作区真实代码整理，行号随代码变动可能偏移
 > 入口：`/settings/storage`（平台管理 → 日志空间，页面大标题「日志空间管理」，四个 Tab）
 > 关联文档：[平台管理模块](module-platform-admin.md) · [用户与角色模块（system-service）](service-system.md) · [运行总览](module-overview.md) · [服务清单](service-inventory.md)

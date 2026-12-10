@@ -1,5 +1,7 @@
 # 数据接入模块 · 建设思路与开发进展
 
+> 归档提示：本文引用的 `tech-stack-selection.md`、`service-inventory.md`、`ingestion-pipeline-design.md`、`log-ingestion-model.md` 已移到 `老版内容/12-旧架构设计文档/`（旧架构口径，仅作溯源）；现行架构见 `docs/current-architecture.md`。
+
 > 快照日期：2026-11-18（GMT+8）｜基于当前工作区真实代码整理，行号随代码变动可能偏移
 > 关联模块：[运行总览](module-overview.md) · [日志分析](module-log-search.md) · [告警中心](module-alarm-center.md)
 > 设计基线：[技术栈选型与方案设计](tech-stack-selection.md) · [服务清单](service-inventory.md)｜实现分析另见仓库根目录 `code-data.md`

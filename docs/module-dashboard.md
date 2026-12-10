@@ -1,5 +1,7 @@
 # 仪表盘模块 · 建设思路与开发进展
 
+> 归档提示：本文引用的 `tech-stack-selection.md`、`service-inventory.md`、`ingestion-pipeline-design.md`、`log-ingestion-model.md` 已移到 `老版内容/12-旧架构设计文档/`（旧架构口径，仅作溯源）；现行架构见 `docs/current-architecture.md`。
+
 > 快照日期：2026-11-17（GMT+8）｜基于当前工作区真实代码整理
 > 关联原型：`prototype/dashboards.html`（P-DSH-0301 列表）、`prototype/dashboard-detail.html`（P-DSH-0302 详情）
 > 关联模块：[运行总览](module-overview.md)（共用 OpenSearch 聚合原语与租户路由）
