@@ -71,7 +71,7 @@ flowchart LR
 
 两个 INPUT 都补 `Record host ${NODE_NAME}`（容器日志正文里没有主机概念，靠 `fieldRef spec.nodeName` 注入），并打 `cluster_id`。两个 Pod 均注入 `TZ=Asia/Shanghai`。
 
-部署方式：`deploy/k8s/collector`（DaemonSet + ConfigMap + Secret），测试系统清单在 `deploy/k8s/i6000-demo/`。
+部署方式：`deploy/k8s/collector`（DaemonSet + ConfigMap + Secret），测试系统清单在 `老版内容/02-K8s老清单与离线包/i6000-demo/`（老版演示清单，已归档）。
 
 ### 2.2 Docker 平面（平台自身组件）
 

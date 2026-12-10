@@ -21,7 +21,7 @@ WORKDIR /app
 COPY --from=builder /opt/venv /opt/venv
 COPY services /app/services
 # Nacos 模式的 web initContainer 使用同一 backend 镜像，模板随镜像走
-COPY deploy/k8s/platform/base/nginx-k8s.conf /app/config/nginx-k8s.conf
+COPY deploy/release/config/nginx-k8s.conf /app/config/nginx-k8s.conf
 COPY deploy/release/dockerfiles/ruilog-entrypoint.sh /usr/local/bin/ruilog-entrypoint
 RUN chmod 755 /usr/local/bin/ruilog-entrypoint
 # 非 root 运行

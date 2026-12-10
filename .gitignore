@@ -50,15 +50,12 @@ docs/**/*.docx
 docs/screenshots/
 
 # ---- 离线交付包与重打工作目录（镜像/压缩包体积过大，不入库）----
-deploy/k8s/offline-bundle/
-deploy/k8s/ruilog-offline-bundle-*.tar.gz
-deploy/k8s/.rebundle_work/
+# 老版内容整体不入库：里面是历史部署清单、离线包、原型、临时工作目录，
+# 只作为归档保留在本地磁盘，避免大二进制进版本库、也避免模型把旧路径当现状。
+老版内容/
 deploy/k8s/.manual_work/
+deploy/k8s/.rebundle_work/
 deploy/k8s/platform/rendered/
-.tmp_ruilog_manual/
-.tmp_deploy_review/
-.tmp_product_manual/
-frontend.zip
 .buildx/
 
 # ---- Java / Flink 构建产物（源码入库，jar 由 maven 构建）----

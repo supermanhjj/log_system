@@ -1,8 +1,10 @@
 # log_system
 
-**RuiLog 日志分析平台**（Vibe_Coding 工作区；产品品牌 RuiLog，2026-11-18 定名）。初始化于 2026-11-11，最近更新 2026-11-19。
+**RuiLog 日志分析平台**（Vibe_Coding 工作区；产品品牌 RuiLog，2026-11-18 定名）。初始化于 2026-11-11，最近更新 2026-12-10。
 
-> 从「高保真原型 + Docker 骨架」推进到「Vue3 前端 + 8 个 FastAPI 微服务 + 真实采集/检索/告警链路 + 登录与 RBAC + **多租户隔离**」；当前为**本地开发与验证环境**，18 个容器 running。
+> 当前形态：**Vue3 前端 + 9 个 FastAPI 微服务（含 GaussDB 认证代理）+ Nacos 配置中心 + 华为云 CCE / 本地 K8s 部署**，关系库为 GaussDB / PolarDB MySQL / PostgreSQL，检索走 Elasticsearch 8，消息侧 ActiveMQ / Kafka / RocketMQ 可切。
+>
+> ⚠️ 目录里的 `docker-compose`、`prototype`、`flink-jobs`、kustomize/EDAS 清单一类内容已归档到 **`老版内容/`**，那是历史形态，不代表现状；本 README 的「目录结构」「镜像构建」只描述当前有效路径。
 >
 > 项目定位：对标日志易 / 云智慧 DOLA 的**商用日志分析平台**，本地 Docker 只是开发验证环境；技术方案按「上云、接真实各类系统」的标准设计，不以「本地能演示」为上限。
 
@@ -42,59 +44,59 @@
 | [service-auth.md](docs/service-auth.md) | 登录与鉴权模块（auth-service）：开发内容、登录链路、JWT 与权限下发、失败语义、踩坑与边界 |
 | [service-system.md](docs/service-system.md) | 用户、角色与日志空间（system-service）：九表与种子、用户管理、权限矩阵、日志空间真实取数、保护性约束、审计 |
 | [tech-stack-selection.md](docs/tech-stack-selection.md) | 技术栈选型与功能点 × 技术栈映射（设计基线 v1.5） |
-| [container-deployment.md](docs/container-deployment.md) | 容器化部署、镜像与运行服务现状（第 4 章含 ai-service 与 NL→PPL 运行时） |
 | [service-inventory.md](docs/service-inventory.md) | 服务清单、端口、nginx 路由、索引现状 |
 
-根目录 `code-search.md` / `code-data.md` 为检索与接入模块的早期实现分析。
+早期实现分析（`code-search.md` / `code-data.md`）与容器化部署说明已归档到 `老版内容/06-早期设计文档/`。
 
-## 目录结构（按部署方式归类）
+## 目录结构（当前有效路径）
 
 ```
 .
-├── docker-compose.yml / compose.override.yml / docker-compose.prod.yml   # 容器部署入口（保留在根目录）
+├── services/            # 9 个 FastAPI 服务源码 + 共享模块（gaussdb_proxy.py 即认证代理）
+├── frontend/            # Vue3 前端源码（构建产物 frontend/dist 不入库）
 ├── deploy/
-│   ├── docker/     # 仅容器部署：nginx 反代与静态托管、fluentbit 采集器、OpenSearch Dashboards 配置
-│   ├── k8s/        # 仅 K8s 部署：platform（kustomize base + overlays/local、cloud、cloud-ha）、collector（Helm DaemonSet）、i6000-demo（演示业务清单）
-│   ├── shared/     # 两种部署共用：clickhouse 建表/迁移、opensearch 索引模板与 ISM、kafka/opensearch 运维脚本
-│   └── release/    # 发布：dockerfiles（backend/web/flink-job）、build-images.sh、load-images.sh、package.sh
-├── services/ frontend/ flink-jobs/ tools/   # 业务源码（与部署方式无关）
-└── scripts/validate-chain.sh                # 全链路自检
+│   ├── release/
+│   │   ├── dockerfiles/ # backend / web 两个镜像定义 + 容器入口脚本
+│   │   ├── config/      # 网关配置模板 nginx-k8s.conf（web Pod initContainer 渲染用）
+│   │   └── manifests/   # 集群内 TLS 证书等随仓库走的清单物料
+│   ├── shared/          # ES/OpenSearch 索引模板与运维脚本
+│   ├── sql/             # 初始化 schema（PG 兼容 / MySQL）
+│   ├── k8s/collector/   # K8s 采集器 Helm Chart（DaemonSet）
+│   └── cloud/           # gaussdb / polardb 兼容自检、nacos 接入样例
+├── docs/                # 当前架构与模块文档（更新中）
+├── scripts/             # 单测入口、全链路自检、测试数据清理
+├── tools/               # 日志生成器、Kafka/回填等运维工具
+├── design/              # UI 设计资产
+└── 老版内容/             # 历史形态归档（Compose、kustomize/离线包、EDAS、原型、Flink、旧打包脚本），不入库
 ```
 
-| 场景 | 命令 |
-|---|---|
-| 容器部署（本地开发） | `docker compose up -d --build` |
-| K8s 部署（本地 Docker Desktop） | 镜像统一为 `ruilog-<组件>`：`ruilog-backend:k8s`、`ruilog-web:k8s`、`ruilog-flink:1.18`、`ruilog-flink-job:k8s`。构建后执行 `sh deploy/release/load-images.sh` → `sh deploy/k8s/apply.sh local` |
-| K8s 部署（云上测试） | 修改 `deploy/k8s/platform/overlays/cloud/kustomization.yaml` 的镜像仓库/StorageClass/PVC → `sh deploy/k8s/apply.sh cloud`；采集器用 `-f deploy/k8s/collector/values-cloud.yaml` |
-| K8s 部署（3 节点生产形态） | `sh deploy/k8s/apply.sh cloud-ha`（前提：Kafka/OS 已扩到 3 节点） |
-| 发布（多架构镜像推送） | `REGISTRY=<registry> TAG=1.0.0 sh deploy/release/build-images.sh` |
-| 发布（交付包归档） | `VERSION=1.0.0 sh deploy/release/package.sh` → `dist/ruilog-deploy-1.0.0.tar.gz` |
-
-## 本地启动
+## 镜像构建与本地运行
 
 ```bash
-# 1. 准备配置（.env 已被 .gitignore 忽略，绝不入库）
-cp .env.example .env
+# 构建后后端镜像（amd64 / arm64 分别打，tag 与现场清单一致）
+docker buildx build --platform linux/amd64 -f deploy/release/dockerfiles/backend.Dockerfile \
+  -t ruilog-backend:0.9.3-amd64 --load .
+docker buildx build --platform linux/arm64 -f deploy/release/dockerfiles/backend.Dockerfile \
+  -t ruilog-backend:0.9.3-arm64 --load .
 
-# 2. 构建前端（产物 frontend/dist 由 web 容器托管，dist/ 不入库）
-npm --prefix frontend install
-npm --prefix frontend run build
+# 前端镜像（先 npm --prefix frontend run build）
+docker buildx build --platform linux/arm64 -f deploy/release/dockerfiles/web.Dockerfile \
+  -t ruilog-web:0.9.2-arm64 --load .
 
-# 3. 启动全部容器（开发期自动叠加 compose.override.yml）
-docker compose up -d --build
-
-# 4. 访问
-#    前端            http://localhost:8080        （需登录：admin / Admin@123）
-#    租户管理        http://localhost:8080/settings/tenants
-#    后端 Swagger    http://localhost:8001..8008/docs
-#    OS Dashboards   http://localhost:5601 或 http://localhost:8080/osd/
-#    Flink Web UI    http://localhost:8081
-
-# 5. 重置环境（会清空数据卷）
-docker compose down -v
+# 导入本地 K8s 节点后滚动升级（docker-desktop 集群）
+docker save ruilog-backend:0.9.3-arm64 | \
+  docker exec -i desktop-control-plane ctr -n k8s.io images import -
+kubectl -n ruilog-managed rollout restart deploy/ingest-service
 ```
 
-开发期后端源码经 bind mount 热更（`uvicorn --reload`）；生产/演示编排见 `docker-compose.prod.yml`（数据层改为云托管，前端 dist 需另行处理）。
+部署清单（10 Deployment + Service + ConfigMap + Secret、Nacos 配置草稿）不放在仓库里，随 `瑞行·日志_*` 交付包下发。
+
+## 单元测试与回归
+
+```bash
+PYTHON_BIN=<python> sh scripts/run-unit-tests.sh   # 按 shared-db + 7 个服务目录分别跑
+bash scripts/validate-chain.sh                     # 全链路自检（需服务已起）
+```
 
 ## 已知边界
 
@@ -104,7 +106,7 @@ docker compose down -v
 - AI 自然语言转 PPL 的**生成端点、配置页预览与检索页「智能检索 · ChatPPL」弹窗均已可用**；时间范围在 `source` 段后作为独立 `where` 注入，与关键字检索口径一致。
 - 智能检索的**租户维度随检索范围变化**：单租户范围租户是检索上下文（出现即剥除）；「全部租户」范围可用虚拟字段 `tenant`（如 `stats count() by tenant, level`、`where tenant = '总部生产'`），由检索网关翻译为物理字段并在结果中显示租户中文名。详见 `docs/module-log-search.md` 第 9 章。
 - 模型接入只支持**商用 API** 与**本地自定义**（Ollama / oMLX，走 OpenAI 兼容 HTTP）；WorkBuddy / CodeBuddy CLI 接入方式已于 2026-11-17 下线，容器不再挂载宿主 CLI。
-- Kafka / Flink 为设计稿链路；当前采集链路是 Fluent Bit → `POST /ingest/collector` → OpenSearch（服务端统一接入，便于按来源判定租户）。`logs-template` 索引模板已由 `system-service` 的 `ensure_tenant_index()` 显式建 mapping，新建租户自动就绪。
+- 采集链路：Fluent Bit / 主机 Agent → `POST /ingest/collector` → 服务端归一 + 解析管线 + 租户裁决 → ES 8（MQ 可用 ActiveMQ / Kafka / RocketMQ，失败自动降级直写 ES）。Flink 已不在当前形态内，归档在 `老版内容/07-流计算Flink/`。`logs-template` 索引模板已由 `system-service` 的 `ensure_tenant_index()` 显式建 mapping，新建租户自动就绪。
 - 日志空间管理的**总容量/租户配额是配置值**，日志已用与索引数据来自 OpenSearch 真实取数；物理卷读数仅供参考。总容量未配置时如实显示「未配置」，不回落成 Docker 虚拟磁盘大小。容量趋势在每日快照攒满 2 个点前为「按真实日志量推算」，页面已标注来源。清理只在手动触发时按保留期执行，**未接定时任务与 ISM 策略**。
 - 日志源为 `log-generator` 模拟数据，非生产日志。
 
