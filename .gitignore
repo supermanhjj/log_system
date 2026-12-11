@@ -77,3 +77,6 @@ flink-jobs/java/target/
 
 # 采集器分发包（fluent-bit deb/rpm，约 200MB）：随交付包分发，不入库
 deploy/host-agent/packages/
+
+# 整体交付包压缩包（单文件几百 MB，超 GitHub 上限）：不入库
+瑞行·日志_云上部署交付包_*.zip
