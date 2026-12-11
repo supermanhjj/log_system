@@ -15,8 +15,9 @@ common:
   # ---- 平台身份 ----
   PLATFORM_TENANT: "log-system"
 
-  # ---- 数据库：阿里云 PolarDB（PostgreSQL / MySQL 按现场选一种）----
-  # DB_FLAVOR=polardb 走标准 PostgreSQL 协议；polardb-mysql 走 MySQL 协议
+  # ---- 数据库：阿里云 PolarDB PostgreSQL 版（当前 Java 版只实现 PG 协议）----
+  # 需注意：Java 版镜像只内置 PostgreSQL 驱动，PolarDB MySQL 版暂不支持；
+  # 若现场只有 MySQL 版 PolarDB，先用 PG 版或 RDS PostgreSQL，MySQL 适配另行排期。
   DB_FLAVOR: polardb
   DB_DIALECT: postgres
   POLARDB_HOST: "<polardb-host>"
