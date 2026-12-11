@@ -20,6 +20,8 @@ COPY ruilog-auth-service/pom.xml /src/ruilog-auth-service/pom.xml
 COPY ruilog-system-service/pom.xml /src/ruilog-system-service/pom.xml
 COPY ruilog-ingest-service/pom.xml /src/ruilog-ingest-service/pom.xml
 COPY ruilog-search-service/pom.xml /src/ruilog-search-service/pom.xml
+COPY ruilog-dashboard-service/pom.xml /src/ruilog-dashboard-service/pom.xml
+COPY ruilog-alarm-service/pom.xml /src/ruilog-alarm-service/pom.xml
 RUN mvn -B -q -f /src/pom.xml dependency:go-offline || true
 
 COPY ruilog-common/src /src/ruilog-common/src
@@ -27,6 +29,8 @@ COPY ruilog-auth-service/src /src/ruilog-auth-service/src
 COPY ruilog-system-service/src /src/ruilog-system-service/src
 COPY ruilog-ingest-service/src /src/ruilog-ingest-service/src
 COPY ruilog-search-service/src /src/ruilog-search-service/src
+COPY ruilog-dashboard-service/src /src/ruilog-dashboard-service/src
+COPY ruilog-alarm-service/src /src/ruilog-alarm-service/src
 RUN mvn -B -f /src/pom.xml -DskipTests package
 
 # 运行阶段：所有服务 jar 放 /app/services，SERVICE_NAME 选启动项
@@ -40,6 +44,8 @@ COPY --from=build /src/ruilog-auth-service/target/ruilog-auth-service.jar /app/s
 COPY --from=build /src/ruilog-system-service/target/ruilog-system-service.jar /app/services/
 COPY --from=build /src/ruilog-ingest-service/target/ruilog-ingest-service.jar /app/services/
 COPY --from=build /src/ruilog-search-service/target/ruilog-search-service.jar /app/services/
+COPY --from=build /src/ruilog-dashboard-service/target/ruilog-dashboard-service.jar /app/services/
+COPY --from=build /src/ruilog-alarm-service/target/ruilog-alarm-service.jar /app/services/
 COPY --from=build /root/.m2/repository/org/postgresql/postgresql/*/postgresql-*.jar /app/ext/postgres/
 COPY --from=build /root/.m2/repository/com/huawei/gaussdb/gsjdbc4/1.0.0/gsjdbc4-1.0.0.jar /app/ext/gaussdb/
 COPY docker-entrypoint.sh /app/docker-entrypoint.sh

@@ -24,6 +24,8 @@
     <module>ruilog-system-service</module>
     <module>ruilog-ingest-service</module>
     <module>ruilog-search-service</module>
+    <module>ruilog-dashboard-service</module>
+    <module>ruilog-alarm-service</module>
   </modules>
 
   <properties>

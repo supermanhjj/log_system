@@ -71,7 +71,9 @@ docker save ruilog-java/backend:0.2.0 \
 | system-service | 37 | ✅ 已完成，36 个端点本地实测通过（健康/用户/租户/角色/参数/审计/存储/自监测），ES 相关端点依赖缺失时按 503 如实降级 |
 | ingest-service | 18 + 12 | ✅ 已完成，本地实测通过（写入→ES、自动发现、解析管线预览/重放、数据源 CRUD、主机台账、安全审计） |
 | search-service | 9 | ✅ 已完成，本地实测通过（列表检索/直方图/PPL 统计与租户维度改写/上下文/保存视图/租户越权拦截/检索指标写 ES） |
-| 其余 4 个服务 | 46 | 待启动 |
+| dashboard-service | 10 | ✅ 已完成，本地实测通过（运行总览 30s 缓存/P95 目标即时生效/写入趋势与来源健康度/看板 CRUD 与租户 404 隔离/配置驱动聚合 8 类图表 + 明细表/单图降级） |
+| alarm-service | 20 | ✅ 已完成，本地实测通过（模板 15 条种子与幂等补齐/模板拉取规则/规则 CRUD 与启停/事件实时判定与 15s 缓存/关闭与维护状态流转/平台自监测事件合并/关联检索 PQL 按真实 mapping 生成） |
+| 其余 2 个服务 | 36 | 待启动 |
 
 详见 `docs/迁移计划.md`。
 
@@ -84,4 +86,5 @@ GaussDB 驱动 `gsjdbc4` 与标准 PostgreSQL 驱动 **不进 fat jar**，运行
 
 这样同一镜像既能连 GaussDB，也能在本地用 PostgreSQL 验证；镜像启动日志会打印 `[ruilog] driver=...`。
 
-注意：父 POM 已用 `excludeGroupIds` 明确把 `com.huawei.gaussdb` 排除出所有 fat jar（spring-boot repackage 默认会把 provided 依赖也打进去）。否则本地跑 PostgreSQL 时 gsjdbc4 会抢先接管 `jdbc:postgresql://`，表现为 `Protocol error. Session setup failed.`
+注意（踩过的坑）：父 POM 里配 `excludeGroupIds` **不生效**——spring-boot repackage 会把 `provided` 作用域的依赖一并打进 `BOOT-INF/lib`。只在父 POM 排除时，本地连 PostgreSQL 仍会报 `Protocol error. Session setup failed.`（gsjdbc4 抢先接管 `jdbc:postgresql://`，把 SCRAM 当 GaussDB 私有认证解析）。
+最终做法：**各服务 pom 不声明 gsjdbc4 依赖**，代码只用 JDBC 标准 API（不 `instanceof PGobject`），镜像里两份驱动都放 `/app/ext` 按需挂载。
