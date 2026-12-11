@@ -81,21 +81,25 @@
 ## 镜像构建与本地运行
 
 ```bash
-# 构建后后端镜像（amd64 / arm64 分别打，tag 与现场清单一致）
+# 构建后端镜像（amd64 / arm64 分别打，tag 与现场清单一致）
 docker buildx build --platform linux/amd64 -f deploy/release/dockerfiles/backend.Dockerfile \
   -t ruilog-backend:0.9.3-amd64 --load .
 docker buildx build --platform linux/arm64 -f deploy/release/dockerfiles/backend.Dockerfile \
   -t ruilog-backend:0.9.3-arm64 --load .
 
 # 前端镜像（先 npm --prefix frontend run build）
+docker buildx build --platform linux/amd64 -f deploy/release/dockerfiles/web.Dockerfile \
+  -t ruilog-web:0.9.3-amd64 --load .
 docker buildx build --platform linux/arm64 -f deploy/release/dockerfiles/web.Dockerfile \
-  -t ruilog-web:0.9.2-arm64 --load .
+  -t ruilog-web:0.9.3-arm64 --load .
 
 # 导入本地 K8s 节点后滚动升级（docker-desktop 集群）
 docker save ruilog-backend:0.9.3-arm64 | \
   docker exec -i desktop-control-plane ctr -n k8s.io images import -
 kubectl -n ruilog-managed rollout restart deploy/ingest-service
 ```
+
+环境变量：K8s 部署的唯一来源是 `deploy/deploy.env.local`（由 `deploy.env.example.local` 复制后改），`00-render-platform.sh` 渲染进 ConfigMap；本机直接起单个服务调试时自行 `export`。仓库根不再保留 `.env` / `.env.example`（旧 Compose 开发栈版本已归档到 `老版内容/13-旧开发环境变量/`），避免出现第三套配置口径。
 
 部署清单在 `deploy/manifests/`（ConfigMap 模板 + 阿里云/华为云 Nacos 启动 YAML），与交付包同名目录保持一致；镜像与手册只在交付包里。
 
