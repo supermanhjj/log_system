@@ -1,5 +1,6 @@
 package com.nari.ruilog.common.db;
 
+import com.nari.ruilog.common.config.Config;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -41,19 +42,19 @@ public class RuiLogDataSourceConfig {
 
     static String buildJdbcUrl(String service) {
         String override = firstNonBlank(
-                System.getenv(serviceEnvKey(service) + "_JDBC_URL"),
-                System.getenv("DATABASE_URL"),
-                System.getenv("PG_JDBC_URL"));
+                Config.get(serviceEnvKey(service) + "_JDBC_URL"),
+                Config.get("DATABASE_URL"),
+                Config.get("PG_JDBC_URL"));
         if (override != null && override.startsWith("jdbc:")) {
             return override;
         }
 
-        String flavor = System.getenv().getOrDefault("DB_FLAVOR", "").trim().toLowerCase();
+        String flavor = Config.get("DB_FLAVOR").toLowerCase().toLowerCase();
         if (!"polardb".equals(flavor) && !"gaussdb".equals(flavor)) {
-            flavor = isBlank(System.getenv("GAUSSDB_HOST")) ? "polardb" : "gaussdb";
+            flavor = isBlank(Config.get("GAUSSDB_HOST")) ? "polardb" : "gaussdb";
         }
         String prefix = "gaussdb".equals(flavor) ? "GAUSSDB" : "POLARDB";
-        String cloudHost = trimToNull(System.getenv(prefix + "_HOST"));
+        String cloudHost = trimToNull(Config.get(prefix + "_HOST"));
 
         String host = cloudHost != null ? cloudHost : envOr("POSTGRES_HOST", "postgres");
         String port = cloudHost != null ? envOr(prefix + "_PORT", "5432") : envOr("POSTGRES_PORT", "5432");
@@ -64,7 +65,7 @@ public class RuiLogDataSourceConfig {
         params.add("ApplicationName=ruilog-" + service);
         if (cloudHost != null) {
             params.add("sslmode=" + envOr(prefix + "_SSLMODE", "require"));
-            String rootCert = trimToNull(System.getenv(prefix + "_SSLROOTCERT"));
+            String rootCert = trimToNull(Config.get(prefix + "_SSLROOTCERT"));
             if (rootCert != null) {
                 params.add("sslrootcert=" + rootCert);
             }
@@ -77,24 +78,24 @@ public class RuiLogDataSourceConfig {
 
     /** 连接口令单独取，避免把密码拼进 URL 被日志带出。 */
     public static String password() {
-        String flavor = System.getenv().getOrDefault("DB_FLAVOR", "").trim().toLowerCase();
+        String flavor = Config.get("DB_FLAVOR").toLowerCase().toLowerCase();
         if (!"polardb".equals(flavor) && !"gaussdb".equals(flavor)) {
-            flavor = isBlank(System.getenv("GAUSSDB_HOST")) ? "polardb" : "gaussdb";
+            flavor = isBlank(Config.get("GAUSSDB_HOST")) ? "polardb" : "gaussdb";
         }
         String prefix = "gaussdb".equals(flavor) ? "GAUSSDB" : "POLARDB";
-        if (!isBlank(System.getenv(prefix + "_HOST"))) {
+        if (!isBlank(Config.get(prefix + "_HOST"))) {
             return envOr(prefix + "_PASSWORD", "");
         }
         return envOr("POSTGRES_PASSWORD", "");
     }
 
     public static String username() {
-        String flavor = System.getenv().getOrDefault("DB_FLAVOR", "").trim().toLowerCase();
+        String flavor = Config.get("DB_FLAVOR").toLowerCase().toLowerCase();
         if (!"polardb".equals(flavor) && !"gaussdb".equals(flavor)) {
-            flavor = isBlank(System.getenv("GAUSSDB_HOST")) ? "polardb" : "gaussdb";
+            flavor = isBlank(Config.get("GAUSSDB_HOST")) ? "polardb" : "gaussdb";
         }
         String prefix = "gaussdb".equals(flavor) ? "GAUSSDB" : "POLARDB";
-        if (!isBlank(System.getenv(prefix + "_HOST"))) {
+        if (!isBlank(Config.get(prefix + "_HOST"))) {
             return envOr(prefix + "_USER", "loguser");
         }
         return envOr("POSTGRES_USER", "loguser");
@@ -105,7 +106,7 @@ public class RuiLogDataSourceConfig {
     }
 
     private static String envOr(String key, String fallback) {
-        String v = trimToNull(System.getenv(key));
+        String v = trimToNull(Config.get(key));
         return v == null ? fallback : v;
     }
 

@@ -1,5 +1,6 @@
 package com.nari.ruilog.dashboard.ch;
 
+import com.nari.ruilog.common.config.Config;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -61,8 +62,7 @@ public class ChClient {
     }
 
     private static String env(String name, String fallback) {
-        String v = System.getenv(name);
-        return v == null || v.trim().isEmpty() ? fallback : v.trim();
+        return Config.get(name, fallback);
     }
 
     public String engine() {

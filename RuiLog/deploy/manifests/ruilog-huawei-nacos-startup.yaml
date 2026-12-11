@@ -1,126 +1,43 @@
-# 瑞行·日志 Java 版 华为云 CCE 启动清单
-# 适用：CCE + GaussDB（PG 兼容）+ 华为云 CSS Elasticsearch 8.x + Kafka / ActiveMQ
-# 对象：1 ConfigMap + 1 Secret + 9 Service + 9 Deployment（8 服务 + 前端），无 PVC
+# 瑞行·日志 Java 版 华为云 CCE + Nacos 启动清单
+# 适用：CCE + Nacos 2.x + GaussDB（PG 兼容）+ 华为云 CSS ES8 + ActiveMQ
+# 对象：1 ConfigMap + 9 Service + 9 Deployment（8 服务 + 前端），无 PVC
+# 配置全在 Nacos：dataId=ruilog-application，group=<NACOS_GROUP>，namespace=<NACOS_NAMESPACE>
+# 清单里只有「怎么连 Nacos」和镜像地址，业务键（库/ES/Redis/MQ/口令）改 Nacos 即可
 #
-# 上线前只需改两处：
-#   * 全局替换 <IMAGE_PREFIX> 与 <TAG>（缺省 ruilog-java）
-#   * 按现场填 <GAUSSDB_*> / <SEARCH_*> / <REDIS_*> / <MQ_*> 与 Secret 里的口令
+# 上线前两步：
+#   1) 全局替换 <IMAGE_PREFIX> 与 <TAG>（缺省 ruilog-java）
+#   2) 填 <NACOS_*>，把 nacos/ruilog-application-huawei.yaml 发布到对应 Data ID
 #
-# GaussDB 直连说明：Java 版用 gsjdbc4 原生完成私有认证码握手，
-# 因此 GAUSSDB_HOST/PORT 填数据库真实地址，端口一般是 8000（不是代理的 36543）。
+# 测试环境口径：ActiveMQ（STOMP 61613）、Redis 用云上 DCS、ES 用 CSS，均不在集群内起容器。
+# GaussDB 直连：Java 版用 gsjdbc4 原生完成私有认证码握手，
+# GAUSSDB_HOST/PORT 填数据库真实地址（一般 8000），不是代理的 36543。
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: ruilog-env
+  name: ruilog-nacos
   namespace: ruilog-managed
   labels:
     app.kubernetes.io/part-of: ruilog
 data:
-  # 时区
-  TZ: "Asia/Shanghai"
-  # 留空自动取 Pod 的 /etc/resolv.conf；集群 DNS 固定地址时才显式填
-  NGINX_RESOLVER: ""
-  # 平台自身租户 code
-  PLATFORM_TENANT: "log-system"
-  # gaussdb=华为云 GaussDB（直连，原生驱动走私有认证码）；polardb=标准 PostgreSQL 协议
-  DB_FLAVOR: "<DB_FLAVOR>"
-  # GaussDB 真实地址（Java 版直连，不再经认证代理）
-  GAUSSDB_HOST: "<GAUSSDB_HOST>"
-  GAUSSDB_PORT: "<GAUSSDB_PORT>"
-  GAUSSDB_USER: "<GAUSSDB_USER>"
-  GAUSSDB_DB: "<GAUSSDB_DB>"
-  # require=加密不校链；verify-full=校链
-  GAUSSDB_SSLMODE: "<GAUSSDB_SSLMODE>"
-  # DB_FLAVOR=polardb 时生效，其余留空
-  POLARDB_HOST: "<POLARDB_HOST>"
-  POLARDB_PORT: "<POLARDB_PORT>"
-  POLARDB_USER: "<POLARDB_USER>"
-  POLARDB_DB: "<POLARDB_DB>"
-  POLARDB_SSLMODE: "<POLARDB_SSLMODE>"
-  # 每服务连接池上限
-  DB_POOL_MAX: "10"
-  DB_POOL_MIN: "1"
-  # ES 8.x 地址，带协议与端口
-  SEARCH_URL: "<SEARCH_URL>"
-  SEARCH_USER: "<SEARCH_USER>"
-  # 自签证书或内网 HTTP 时填 true
-  SEARCH_INSECURE: "<SEARCH_INSECURE>"
-  # 单次请求超时（秒）
-  SEARCH_TIMEOUT: "30"
-  # 启动时就绪等待上限（秒）
-  SEARCH_READY_TIMEOUT: "60"
-  # 索引分片数
-  SEARCH_SHARDS: "<SEARCH_SHARDS>"
-  # 索引副本数
-  SEARCH_REPLICAS: "<SEARCH_REPLICAS>"
-  # 聚合引擎：es（默认）或 ch
-  AGG_ENGINE: "es"
-  # AGG_ENGINE=ch 时才需要
-  CLICKHOUSE_HTTP_URL: "<CLICKHOUSE_HTTP_URL>"
-  CLICKHOUSE_DB: "ruilog"
-  CLICKHOUSE_USER: "<CLICKHOUSE_USER>"
-  # 缓存：心跳计数、事件判定缓存
-  REDIS_HOST: "<REDIS_HOST>"
-  REDIS_PORT: "<REDIS_PORT>"
-  REDIS_DB: "0"
-  # kafka / rocketmq / activemq，三选一
-  MQ_TYPE: "<MQ_TYPE>"
-  ROCKETMQ_NAMESRV: "<ROCKETMQ_NAMESRV>"
-  ROCKETMQ_TOPIC: "ruilog.logs.raw"
-  ROCKETMQ_GROUP: "ruilog-ingest"
-  KAFKA_BROKER: "<KAFKA_BROKER>"
-  KAFKA_TOPIC_RAW: "ruilog.logs.raw"
-  # PLAINTEXT / SASL_SSL
-  KAFKA_SECURITY_PROTOCOL: "<KAFKA_SECURITY_PROTOCOL>"
-  KAFKA_SASL_MECHANISM: "<KAFKA_SASL_MECHANISM>"
-  KAFKA_SSL_CA_LOCATION: "<KAFKA_SSL_CA_LOCATION>"
-  ACTIVEMQ_HOST: "<ACTIVEMQ_HOST>"
-  ACTIVEMQ_PORT: "<ACTIVEMQ_PORT>"
-  ACTIVEMQ_QUEUE: "<ACTIVEMQ_QUEUE>"
-  # queue / topic
-  ACTIVEMQ_DEST_TYPE: "<ACTIVEMQ_DEST_TYPE>"
-  # kafka=网关写 MQ 再回写 ES；es=直写 ES；dual=两边都写
-  INGEST_STORAGE_MODE: "kafka"
-  # 0=关闭内置 MQ 消费端（只写不读，排障用）
-  MQ_CONSUMER_ENABLED: "1"
-  # 环境变量采集器凭证（逗号分隔，整串比对）。正式接入请用界面签发的台账凭证
-  INGEST_COLLECTOR_KEYS: ""
-  # 环境变量接入 key（k=租户，逗号分隔），仅兼容旧采集端
-  INGEST_API_KEYS: ""
-  # 单批最多条数
-  INGEST_MAX_BATCH: "500"
-  # 单条最大字节
-  INGEST_MAX_PAYLOAD: "1048576"
-  # ingest 反查采集端健康与台账
-  AGENT_SERVICE_URL: "http://agent-service:8000"
-  # 数据源静默巡检间隔
-  SOURCE_HEALTH_INTERVAL_SEC: "300"
-
----
-apiVersion: v1
-kind: Secret
-metadata:
-  name: ruilog-secret
-  namespace: ruilog-managed
-  labels:
-    app.kubernetes.io/part-of: ruilog
-type: Opaque
-# stringData 直接写明文，apply 前替换成现场口令；也可以改成 data + base64。
-stringData:
-  GAUSSDB_PASSWORD: "<GAUSSDB_PASSWORD>"
-  POLARDB_PASSWORD: "<POLARDB_PASSWORD>"
-  SEARCH_PASSWORD: "<SEARCH_PASSWORD>"
-  REDIS_PASSWORD: "<REDIS_PASSWORD>"
-  JWT_SECRET: "<JWT_SECRET>"
-  ACCESS_TOKEN_EXPIRE_MINUTES: "1440"
-  AUTH_SEED_ADMIN_PASSWORD: "<ADMIN_PASSWORD>"
-  CLICKHOUSE_PASSWORD: "<CLICKHOUSE_PASSWORD>"
-  ROCKETMQ_ACCESS_KEY: ""
-  ROCKETMQ_SECRET_KEY: ""
-  KAFKA_SASL_USERNAME: ""
-  KAFKA_SASL_PASSWORD: ""
-  ACTIVEMQ_USER: ""
-  ACTIVEMQ_PASSWORD: ""
+  # env=只用清单里的键值；nacos=启动时从配置中心加载
+  CONFIG_SOURCE: "nacos"
+  # 多个地址逗号分隔，按顺序回落；可写 host:8848，自动补 http:// 与 /nacos
+  NACOS_SERVER_ADDR: "<NACOS_SERVER_ADDR>"
+  # 命名空间 ID
+  NACOS_NAMESPACE: "<NACOS_NAMESPACE>"
+  # v1 接口的命名空间参数名（历史叫法），与 NAMESPACE 同值
+  NACOS_TENANT: "<NACOS_TENANT>"
+  # 配置分组
+  NACOS_GROUP: "<NACOS_GROUP>"
+  # 一个 Data ID 装全部服务配置
+  NACOS_DATA_ID: "ruilog-application"
+  NACOS_USERNAME: "<NACOS_USERNAME>"
+  NACOS_PASSWORD: "<NACOS_PASSWORD>"
+  # 开了鉴权的 Nacos 填 true
+  NACOS_AUTH_ENABLED: "<NACOS_AUTH_ENABLED>"
+  NACOS_CONFIG_FORMAT: "yaml"
+  # 拉配置超时（秒）
+  NACOS_TIMEOUT: "10"
 
 ---
 apiVersion: v1
@@ -320,9 +237,7 @@ spec:
               name: http
           envFrom:
             - configMapRef:
-                name: ruilog-env
-            - secretRef:
-                name: ruilog-secret
+                name: ruilog-nacos
           env:
             # 同一个镜像靠这个变量选择启动哪个服务
             - name: SERVICE_NAME
@@ -397,9 +312,7 @@ spec:
               name: http
           envFrom:
             - configMapRef:
-                name: ruilog-env
-            - secretRef:
-                name: ruilog-secret
+                name: ruilog-nacos
           env:
             # 同一个镜像靠这个变量选择启动哪个服务
             - name: SERVICE_NAME
@@ -474,9 +387,7 @@ spec:
               name: http
           envFrom:
             - configMapRef:
-                name: ruilog-env
-            - secretRef:
-                name: ruilog-secret
+                name: ruilog-nacos
           env:
             # 同一个镜像靠这个变量选择启动哪个服务
             - name: SERVICE_NAME
@@ -551,9 +462,7 @@ spec:
               name: http
           envFrom:
             - configMapRef:
-                name: ruilog-env
-            - secretRef:
-                name: ruilog-secret
+                name: ruilog-nacos
           env:
             # 同一个镜像靠这个变量选择启动哪个服务
             - name: SERVICE_NAME
@@ -628,9 +537,7 @@ spec:
               name: http
           envFrom:
             - configMapRef:
-                name: ruilog-env
-            - secretRef:
-                name: ruilog-secret
+                name: ruilog-nacos
           env:
             # 同一个镜像靠这个变量选择启动哪个服务
             - name: SERVICE_NAME
@@ -705,9 +612,7 @@ spec:
               name: http
           envFrom:
             - configMapRef:
-                name: ruilog-env
-            - secretRef:
-                name: ruilog-secret
+                name: ruilog-nacos
           env:
             # 同一个镜像靠这个变量选择启动哪个服务
             - name: SERVICE_NAME
@@ -782,9 +687,7 @@ spec:
               name: http
           envFrom:
             - configMapRef:
-                name: ruilog-env
-            - secretRef:
-                name: ruilog-secret
+                name: ruilog-nacos
           env:
             # 同一个镜像靠这个变量选择启动哪个服务
             - name: SERVICE_NAME
@@ -859,9 +762,7 @@ spec:
               name: http
           envFrom:
             - configMapRef:
-                name: ruilog-env
-            - secretRef:
-                name: ruilog-secret
+                name: ruilog-nacos
           env:
             # 同一个镜像靠这个变量选择启动哪个服务
             - name: SERVICE_NAME
@@ -931,9 +832,6 @@ spec:
           image: '<IMAGE_PREFIX>/backend:<TAG>'
           imagePullPolicy: IfNotPresent
           command: ["/bin/sh", "/app/config/render-nginx.sh"]
-          envFrom:
-            - configMapRef:
-                name: ruilog-env
           env:
             - name: POD_NAMESPACE
               valueFrom:

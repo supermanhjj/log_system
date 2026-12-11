@@ -369,7 +369,7 @@ public class MqConsumer {
                 StompConnection conn = null;
                 try {
                     conn = new StompConnection(MqRouter.ACTIVEMQ_HOST, MqRouter.ACTIVEMQ_PORT,
-                            MqRouter.ACTIVEMQ_USER, MqRouter.ACTIVEMQ_PASSWORD, 5000);
+                            MqRouter.ACTIVEMQ_USER, MqRouter.ACTIVEMQ_PASSWORD, 5000, 30000);
                     conn.subscribe(TOPIC, "client");
                     synchronized (stats) {
                         stats.put("queues", 1);
@@ -378,7 +378,13 @@ public class MqConsumer {
                         }
                     }
                     while (!stop.get()) {
-                        StompConnection.Frame frame = conn.readMessage();
+                        StompConnection.Frame frame;
+                        try {
+                            frame = conn.readMessage();
+                        } catch (java.net.SocketTimeoutException idle) {
+                            // 30s 没有消息属正常空闲，不算故障
+                            continue;
+                        }
                         if (frame == null) {
                             continue;
                         }

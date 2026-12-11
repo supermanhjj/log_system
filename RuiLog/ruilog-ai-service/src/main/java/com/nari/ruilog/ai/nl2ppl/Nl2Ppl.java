@@ -1,5 +1,6 @@
 package com.nari.ruilog.ai.nl2ppl;
 
+import com.nari.ruilog.common.config.Config;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -948,8 +949,7 @@ public final class Nl2Ppl {
     // 工具
     // ==================================================================
     private static String env(String name, String fallback) {
-        String v = System.getenv(name);
-        return v == null || v.trim().isEmpty() ? fallback : v.trim();
+        return Config.get(name, fallback);
     }
 
     static String str(Object v) {

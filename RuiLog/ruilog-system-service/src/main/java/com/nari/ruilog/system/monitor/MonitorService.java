@@ -1,5 +1,6 @@
 package com.nari.ruilog.system.monitor;
 
+import com.nari.ruilog.common.config.Config;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.URI;
@@ -93,8 +94,7 @@ public class MonitorService {
     // ------------------------------------------------------------------ 配置工具
 
     private static String env(String name, String def) {
-        String v = System.getenv(name);
-        return v == null || v.trim().isEmpty() ? def : v.trim();
+        return Config.get(name, def);
     }
 
     private static String envLower(String name) {
@@ -102,8 +102,7 @@ public class MonitorService {
     }
 
     private static String envDefault(String name, String def) {
-        String v = System.getenv(name);
-        return v == null || v.trim().isEmpty() ? def : v.trim();
+        return Config.get(name, def);
     }
 
     private static String resolveDbFlavor() {

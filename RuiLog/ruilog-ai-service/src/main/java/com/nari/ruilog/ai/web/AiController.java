@@ -1,5 +1,6 @@
 package com.nari.ruilog.ai.web;
 
+import com.nari.ruilog.common.config.Config;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.net.http.HttpClient;
@@ -983,8 +984,7 @@ public class AiController {
     }
 
     private static String env(String name, String fallback) {
-        String v = System.getenv(name);
-        return v == null || v.trim().isEmpty() ? fallback : v.trim();
+        return Config.get(name, fallback);
     }
 
     private static Map<String, String> kind(String key, String label, String desc, String hint) {

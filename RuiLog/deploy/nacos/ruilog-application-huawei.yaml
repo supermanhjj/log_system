@@ -1,0 +1,119 @@
+# 瑞行·日志 Java 版 华为云 CCE + Nacos 配置（一个 Data ID）
+# Nacos: namespace=<nacos-namespace>  group=<nacos-group>  dataId=ruilog-application  format=YAML
+#
+# 约定：
+#   common            8 个服务共享
+#   services.<名称>   当前服务专属，覆盖 common 同名键
+#   键名就是程序读的环境变量名，启动时由 NacosEnvironmentPostProcessor 注入。
+# 所有组件密码按现场要求放在本文件；启动 YAML 只保留 Nacos 连接账号。
+#
+# 注意：<...> 必须替换为现场真实值；密码字段不要留在交付包里。
+
+common:
+  TZ: Asia/Shanghai
+
+  # ---- 平台身份 ----
+  PLATFORM_TENANT: "log-system"
+
+  # ---- 数据库：华为云 GaussDB（PostgreSQL 兼容模式）----
+  # Java 版用 gsjdbc4 驱动直连，驱动自己完成 GaussDB 私有认证码握手，
+  # 不再有 Python 版的 ruilog-gaussdb-proxy，也不需要 36543 中转端口。
+  # 因此 GAUSSDB_HOST / GAUSSDB_PORT 填数据库真实地址（端口一般 8000）。
+  DB_FLAVOR: gaussdb
+  DB_DIALECT: gaussdb
+  GAUSSDB_HOST: "<gaussdb-host>"
+  GAUSSDB_PORT: "8000"
+  GAUSSDB_USER: "ruilog"
+  GAUSSDB_DB: "ruilog"
+  GAUSSDB_SSLMODE: "require"
+  GAUSSDB_PASSWORD: "<gaussdb-password>"
+  DB_POOL_MAX: "10"
+  DB_POOL_MIN: "1"
+
+  # 标准 PostgreSQL / PolarDB 占位，华为云留空
+  POLARDB_HOST: ""
+  POLARDB_PORT: "5432"
+  POLARDB_USER: ""
+  POLARDB_DB: ""
+  POLARDB_SSLMODE: "disable"
+  POLARDB_PASSWORD: ""
+
+  # ---- Redis：华为云 DCS Redis（云上组件，不在集群内起容器）----
+  REDIS_HOST: "<dcs-redis-host>"
+  REDIS_PORT: "6379"
+  REDIS_DB: "0"
+  REDIS_PASSWORD: "<redis-password>"
+
+  # ---- Elasticsearch：华为云 CSS ES 8.x（7.x 也能直连，后端自动识别版本）----
+  SEARCH_URL: "https://<css-es-host>:9200"
+  SEARCH_USER: "admin"
+  SEARCH_PASSWORD: "<search-password>"
+  SEARCH_INSECURE: "false"               # 自签证书或内网 HTTP 时改 true
+  SEARCH_SHARDS: "3"
+  SEARCH_REPLICAS: "1"
+  SEARCH_TIMEOUT: "30"
+  SEARCH_READY_TIMEOUT: "60"
+
+  # ---- 消息队列：华为云测试环境用 ActiveMQ（STOMP 61613）----
+  MQ_TYPE: "activemq"
+  ACTIVEMQ_HOST: "<activemq-host>"
+  ACTIVEMQ_PORT: "61613"
+  ACTIVEMQ_USER: "admin"
+  ACTIVEMQ_PASSWORD: "<activemq-password>"
+  ACTIVEMQ_QUEUE: "ruilog.logs.raw"
+  ACTIVEMQ_DEST_TYPE: "queue"
+  ACTIVEMQ_SSL: "0"
+  ACTIVEMQ_PERSISTENT: "true"
+  MQ_CONSUMER_ENABLED: "1"
+  MQ_CONSUMER_START: "latest"
+  MQ_CONSUMER_BATCH: "128"
+  MQ_CONSUMER_GROUP: "ruilog-ingest"
+  INGEST_STORAGE_MODE: "kafka"
+
+  # ---- Kafka：与 ActiveMQ 二选一；切 Kafka 时 MQ_TYPE 改 kafka 并补齐下面几项 ----
+  KAFKA_BROKER: ""
+  KAFKA_TOPIC_RAW: "ruilog.logs.raw"
+  KAFKA_SECURITY_PROTOCOL: ""
+  KAFKA_SASL_MECHANISM: ""
+  KAFKA_SASL_USERNAME: ""
+  KAFKA_SASL_PASSWORD: ""
+
+  # ---- RocketMQ：华为云不用，留空 ----
+  ROCKETMQ_NAMESRV: ""
+  ROCKETMQ_TOPIC: "ruilog-logs-raw"
+  ROCKETMQ_GROUP: "ruilog-ingest"
+
+  # ---- 聚合：未部署 ClickHouse 时固定走 ES ----
+  AGG_ENGINE: "es"
+  CLICKHOUSE_HTTP_URL: ""
+  CLICKHOUSE_DB: "ruilog"
+  CLICKHOUSE_USER: ""
+  CLICKHOUSE_PASSWORD: ""
+
+  # ---- 接入与运行参数 ----
+  INGEST_MAX_BATCH: "1000"
+  INGEST_MAX_PAYLOAD: "1048576"
+  INGEST_COLLECTOR_KEYS: ""
+  INGEST_API_KEYS: "<key>=<租户编码>"
+  AGENT_SERVICE_URL: "http://agent-service:8000"
+  SOURCE_HEALTH_INTERVAL_SEC: "300"
+
+  # ---- 认证 ----
+  JWT_SECRET: "<jwt-secret>"
+  JWT_ALGORITHM: "HS256"
+  ACCESS_TOKEN_EXPIRE_MINUTES: "1440"
+  AUTH_SEED_ADMIN_PASSWORD: "<admin-password>"
+
+services:
+  # 8 个后端服务当前共用 common；需要服务级覆盖时在对应段内加键
+  auth-service: {}
+  search-service: {}
+  dashboard-service: {}
+  alarm-service: {}
+  ingest-service: {}
+  agent-service: {}
+  system-service: {}
+  ai-service: {}
+  # web 只读 NGINX_RESOLVER：留空即自动取 Pod 的 /etc/resolv.conf
+  web:
+    NGINX_RESOLVER: ""

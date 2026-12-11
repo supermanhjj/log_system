@@ -1,5 +1,6 @@
 package com.nari.ruilog.search.web;
 
+import com.nari.ruilog.common.config.Config;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneId;
@@ -91,8 +92,7 @@ public class SearchController {
     }
 
     private static String env(String name, String fallback) {
-        String v = System.getenv(name);
-        return v == null || v.trim().isEmpty() ? fallback : v.trim();
+        return Config.get(name, fallback);
     }
 
     // ------------------------------------------------------------------

@@ -1,5 +1,6 @@
 package com.nari.ruilog.search.es;
 
+import com.nari.ruilog.common.config.Config;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.net.http.HttpClient;
@@ -70,8 +71,7 @@ public class EsClient {
     // ------------------------------------------------------------------ 配置
 
     private static String env(String name) {
-        String v = System.getenv(name);
-        return v == null ? "" : v.trim();
+        return Config.get(name);
     }
 
     private static String firstEnv(String... names) {

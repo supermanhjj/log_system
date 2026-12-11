@@ -324,17 +324,26 @@ public class MqRouter {
             long deadline = System.currentTimeMillis()
                     + (long) (Env.getDouble("ACTIVEMQ_RECEIPT_TIMEOUT", 8) * 1000);
             conn.setTimeout(1500);
-            while (got < expected && System.currentTimeMillis() < deadline) {
-                try {
-                    StompConnection.Frame frame = conn.readFrame();
-                    if ("RECEIPT".equals(frame.command())) {
-                        got++;
-                    } else if ("ERROR".equals(frame.command())) {
-                        throw new IllegalStateException("ActiveMQ 返回错误："
-                                + frame.headers().getOrDefault("message", ""));
+            try {
+                while (got < expected && System.currentTimeMillis() < deadline) {
+                    try {
+                        StompConnection.Frame frame = conn.readFrame();
+                        if ("RECEIPT".equals(frame.command())) {
+                            got++;
+                        } else if ("ERROR".equals(frame.command())) {
+                            throw new IllegalStateException("ActiveMQ 返回错误："
+                                    + frame.headers().getOrDefault("message", ""));
+                        }
+                    } catch (java.net.SocketTimeoutException ex) {
+                        // 没等到回执，继续在超时窗口内轮询
                     }
-                } catch (java.net.SocketTimeoutException ex) {
-                    // 继续等
+                }
+            } finally {
+                // 恢复连接读超时，避免影响后续复用
+                try {
+                    conn.setTimeout(30000);
+                } catch (IOException ignored) {
+                    // 连接已不可用时由重连兜底
                 }
             }
             if (got < expected) {

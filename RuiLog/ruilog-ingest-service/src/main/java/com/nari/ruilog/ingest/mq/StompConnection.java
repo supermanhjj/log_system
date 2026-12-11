@@ -33,9 +33,18 @@ public class StompConnection implements AutoCloseable {
 
     public StompConnection(String host, int port, String login, String passcode, int timeoutMs)
             throws IOException {
+        this(host, port, login, passcode, timeoutMs, 30000);
+    }
+
+    /**
+     * @param connectTimeoutMs 建连超时
+     * @param readTimeoutMs    读超时：消费端应设为「心跳周期 + 余量」，空闲超时属于正常现象，由调用方忽略
+     */
+    public StompConnection(String host, int port, String login, String passcode,
+                           int connectTimeoutMs, int readTimeoutMs) throws IOException {
         socket = new Socket();
-        socket.connect(new InetSocketAddress(host, port), timeoutMs);
-        socket.setSoTimeout(timeoutMs);
+        socket.connect(new InetSocketAddress(host, port), connectTimeoutMs);
+        socket.setSoTimeout(readTimeoutMs);
         in = new BufferedInputStream(socket.getInputStream());
         out = socket.getOutputStream();
         StringBuilder connect = new StringBuilder("CONNECT\n");
@@ -45,7 +54,8 @@ public class StompConnection implements AutoCloseable {
             connect.append("login:").append(login).append('\n');
             connect.append("passcode:").append(passcode == null ? "" : passcode).append('\n');
         }
-        connect.append("heart-beat:0,0\n\n").append('\0');
+        // 0,10000：客户端不发心跳，要求 broker 每 10s 发一次；配合读超时即可发现半开连接
+        connect.append("heart-beat:0,10000\n\n").append('\0');
         out.write(connect.toString().getBytes(StandardCharsets.UTF_8));
         out.flush();
         Frame frame = readFrame();

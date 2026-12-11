@@ -1,18 +1,20 @@
 package com.nari.ruilog.ingest;
 
-/** 环境变量读取口径与 Python 版 os.getenv 一致：缺省返回给定值，空串按缺省处理。 */
+import com.nari.ruilog.common.config.Config;
+
+/**
+ * 配置读取口径与 Python 版 os.getenv 一致：缺省返回给定值，空串按缺省处理。
+ *
+ * <p>CONFIG_SOURCE=nacos 时，Nacos 拉到的值优先于容器环境变量
+ * ——与 Python 版把 Nacos 拍平进 os.environ 的优先级相同。
+ */
 public final class Env {
 
     private Env() {
     }
 
     public static String get(String key, String fallback) {
-        String v = System.getenv(key);
-        if (v == null) {
-            return fallback;
-        }
-        v = v.trim();
-        return v.isEmpty() ? fallback : v;
+        return Config.get(key, fallback);
     }
 
     public static String first(String... keys) {

@@ -173,8 +173,8 @@ def build_deploy_manual(out: Path) -> None:
               "三个环境共用一套清单模板与一组镜像，差异只体现在数据库、检索、消息队列的参数上：")
     table(doc,
           ["环境", "容器平台", "数据库", "检索", "消息队列", "清单文件"],
-          [["华为云", "CCE", "GaussDB（PG 兼容）", "CSS Elasticsearch 8.x", "Kafka / ActiveMQ", "ruilog-huawei-startup.yaml"],
-           ["阿里云", "ACK", "PolarDB（PG / MySQL）", "阿里云 ES 8.x", "RocketMQ", "ruilog-ack-startup.yaml"],
+          [["华为云", "CCE", "GaussDB（PG 兼容）", "CSS Elasticsearch 8.x", "ActiveMQ（STOMP 61613）", "ruilog-huawei-nacos-startup.yaml"],
+           ["阿里云", "ACK", "PolarDB（PG / MySQL）", "阿里云 ES 8.x", "RocketMQ", "ruilog-ack-nacos-startup.yaml"],
            ["本地/通用", "Docker Desktop / EDAS / ServiceStage", "PostgreSQL 16 / PolarDB", "ES 8.x", "Kafka", "ruilog-managed.template.yaml"]],
           [2.0, 4.2, 3.6, 3.4, 2.8, 4.6])
 
@@ -185,8 +185,9 @@ def build_deploy_manual(out: Path) -> None:
     bullet(doc, "**一个后端镜像跑 8 个服务**：镜像内是 /app/services/ruilog-<服务>.jar，"
                 "k8s 里仍是 8 个独立 Deployment，靠环境变量 SERVICE_NAME 选择启动哪个 jar；"
                 "不是每个服务一个镜像。前端仍是独立的一个 nginx 镜像。")
-    bullet(doc, "**启动配置来自 ConfigMap**：Java 版直接读环境变量，不再依赖 Nacos 配置中心，"
-                "少一层启动期外部依赖；参数名与 Python 版保持一致，换实现不改现场习惯。")
+    bullet(doc, "**配置仍是 Nacos（云上）**：华为云/阿里云两份清单只带 Nacos 连接信息，"
+                "业务键（库、ES、Redis、MQ、口令）写在 Nacos 的 ruilog-application 里，与 Python 版同一套配置；"
+                "本地/EDAS 场景可用通用模板的 ConfigMap 方式，两种模式靠 CONFIG_SOURCE 切换。")
 
     h1(doc, "二、前置检查")
     steps(doc, [
@@ -231,25 +232,38 @@ def build_deploy_manual(out: Path) -> None:
           [6.4, 7.4, 5.0])
 
     h1(doc, "五、填写配置")
-    h2(doc, "5.1 云上两份清单（推荐）")
-    para(doc, "ruilog-huawei-startup.yaml 与 ruilog-ack-startup.yaml 是「改两处即可上」的形态："
-              "全局替换 <IMAGE_PREFIX> 与 <TAG>，再按现场填 ConfigMap 里的地址与 Secret 里的口令。"
-              "替换后先做一次客户端校验，避免把拼写错误带到集群里：")
-    code(doc, "kubectl apply --dry-run=client -f ruilog-huawei-startup.yaml")
-    h2(doc, "5.2 通用模板 + deploy.env")
+    h2(doc, "5.1 云上两份清单（Nacos 模式，推荐）")
+    para(doc, "ruilog-huawei-nacos-startup.yaml 与 ruilog-ack-nacos-startup.yaml 都是「Nacos 模式」："
+              "清单里只有 ConfigMap ruilog-nacos（怎么连 Nacos）与镜像地址，业务配置全在 Nacos。"
+              "上线只需两步：全局替换 <IMAGE_PREFIX> 与 <TAG>；填 <NACOS_SERVER_ADDR>、<NACOS_NAMESPACE>、"
+              "<NACOS_TENANT>、<NACOS_GROUP>、<NACOS_USERNAME>、<NACOS_PASSWORD>、<NACOS_AUTH_ENABLED>。")
+    code(doc, "kubectl apply --dry-run=client -f ruilog-huawei-nacos-startup.yaml")
+    h2(doc, "5.2 发布 Nacos 配置（关键一步）")
+    para(doc, "把包里 nacos/ruilog-application-huawei.yaml（或 -aliyun）发布到 Nacos："
+              "Data ID 固定 ruilog-application，Group 与命名空间与清单里的 NACOS_GROUP / NACOS_NAMESPACE 一致，格式 YAML。"
+              "文件里的 <...> 必须逐个替换，尤其是 GAUSSDB_HOST（填库真实地址与 8000 端口）、"
+              "ACTIVEMQ_HOST、REDIS_HOST、SEARCH_URL、JWT_SECRET。")
+    code(doc, "curl -X POST 'http://<nacos>:8848/nacos/v1/cs/configs' \\\n"
+              "  -d 'dataId=ruilog-application' -d 'group=<NACOS_GROUP>' -d 'tenant=<NACOS_NAMESPACE>' \\\n"
+              "  -d 'type=yaml' --data-urlencode \"content@nacos/ruilog-application-huawei.yaml\"")
+    para(doc, "Java 版在启动时加载 Nacos，不做运行期热更新；改完配置要滚动重启对应服务。"
+              "Nacos 读不到会直接启动失败（Pod 反复重启并打印 [nacos] 读取失败原因），不会带着默认配置假启动。")
+    h2(doc, "5.3 通用模板 + deploy.env（本地 / EDAS）")
     para(doc, "本地或 EDAS/ServiceStage 场景用模板渲染：")
     code(doc, "cp deploy.env.example deploy.env\n"
               "vi deploy.env          # 填镜像前缀、数据库、ES、Redis、MQ、口令\n"
               "cd scripts && sh 00-render-platform.sh ../deploy.env")
     para(doc, "脚本会把模板里的 __TOKEN__ 全部替换，替换不干净会直接失败退出，不会产出半成品清单。")
-    h2(doc, "5.3 必填参数")
+    h2(doc, "5.4 必填参数")
     table(doc, ["参数", "含义", "备注"],
           [["IMAGE_PREFIX / TAG", "镜像前缀与标签", "本机导入填 ruilog-java；推仓库填 <仓库>/ruilog-java"],
+           ["CONFIG_SOURCE", "env 或 nacos", "云上清单固定 nacos；通用模板默认 env"],
+           ["NACOS_SERVER_ADDR", "Nacos 地址", "可写 host:8848，自动补 http:// 与 /nacos；多地址逗号分隔"],
            ["DB_FLAVOR", "gaussdb 或 polardb", "gaussdb 走原生私有认证；polardb 走标准 PG 协议"],
            ["GAUSSDB_HOST / PORT", "数据库真实地址", "华为云一般为 8000 端口；不需要再填代理端口"],
            ["GAUSSDB_SSLMODE", "require / verify-full / disable", "require=加密不校链，现场最常用"],
            ["SEARCH_URL / USER / PASSWORD", "ES 地址与账号", "自签证书时 SEARCH_INSECURE=true"],
-           ["REDIS_HOST / PORT", "缓存地址", "只用到 INCR/EXPIRE，Redis 4.0 以上即可"],
+           ["REDIS_HOST / PORT", "云上 Redis 地址", "华为云 DCS / 阿里云 Tair，集群内不部署 Redis；只用到 INCR/EXPIRE"],
            ["MQ_TYPE 及对应三段", "消息队列", "kafka / rocketmq / activemq 三选一"],
            ["JWT_SECRET", "令牌签名口令", "所有服务必须一致；上线后不要再改"],
            ["ADMIN_PASSWORD", "首次播种的 admin 口令", "库里已有 admin 时不覆盖"]],
@@ -264,7 +278,7 @@ def build_deploy_manual(out: Path) -> None:
     h1(doc, "七、部署与验收")
     h2(doc, "7.1 部署")
     code(doc, "kubectl create ns ruilog-managed        # 已存在则跳过\n"
-              "kubectl apply -f ruilog-huawei-startup.yaml\n"
+              "kubectl apply -f ruilog-huawei-nacos-startup.yaml\n"
               "kubectl -n ruilog-managed get pods -w")
     para(doc, "9 个 Pod 全部 Running 即部署完成。后端启动顺序无强依赖，冷却时间约 15~40 秒。")
     h2(doc, "7.2 冒烟检查")
@@ -304,7 +318,9 @@ def build_deploy_manual(out: Path) -> None:
            ["GaussDB 报认证失败", "确认用 gsjdbc4（镜像已内置，按 DB_FLAVOR=gaussdb 自动选）；端口是数据库端口不是代理端口"],
            ["ES 报证书错误", "自签证书把 SEARCH_INSECURE 置 true；有可信 CA 时留空"],
            ["页面 502", "看 web 的 initContainer 日志是否有 rendered；再看对应服务 Pod 是否 Ready"],
-           ["心跳 degraded 含 redis", "Redis 地址不可达（注意集群里 host.docker.internal 可能只解析到 IPv6），换集群内 Service 名"],
+           ["启动报 Nacos 读取失败", "看 Pod 日志 [nacos] 行：地址/命名空间/账号/Data ID 逐项核对；NACOS_TENANT 与 NACOS_NAMESPACE 要填同一个命名空间 ID"],
+           ["改了 Nacos 配置没生效", "Java 版启动时加载，需 kubectl rollout restart 对应 Deployment"],
+           ["心跳 degraded 含 redis", "REDIS_HOST 填云上 Redis 内网地址；本地验证时注意集群里 host.docker.internal 可能只解析到 IPv6"],
            ["写入返回 401 采集器凭证无效", "界面签发的是 rk_ 开头台账凭证；INGEST_COLLECTOR_KEYS 是旧式整串比对，二者不要混用"],
            ["MQ 不可用时写入仍成功但 degraded=true", "这是设计行为：网关降级直写 ES，恢复后自动回到 MQ 链路"]],
           [7.0, 11.8])
@@ -315,7 +331,8 @@ def build_deploy_manual(out: Path) -> None:
               "├── 交付清单.md               文件级清单与校验\n"
               "├── deploy.env.example        通用模板参数\n"
               "├── init/                     建表与兼容性自检 SQL\n"
-              "├── manifests/                三套清单 + 说明\n"
+              "├── manifests/                三套清单（云上两份 Nacos 模式 + 通用模板）\n"
+              "├── nacos/                    两份 Nacos 配置模板（华为云 / 阿里云）\n"
               "├── scripts/                  渲染 / 导入 / 初始化 / 验收\n"
               "├── images/                   双架构离线镜像\n"
               "├── collector/                集群内采集器清单模板\n"
@@ -389,6 +406,7 @@ def build_feature_manual(out: Path) -> None:
     table(doc, ["维度", "说明"],
           [["技术栈", "Spring Boot 3.2 + MyBatis-Plus + JDK 17；每服务一个 Maven 模块，共用一个后端镜像"],
            ["数据库", "GaussDB 用 gsjdbc4 原生驱动（私有认证码 10/11/12），PolarDB/PG 用标准驱动；按 DB_FLAVOR 切换"],
+           ["配置", "云上用 Nacos 单 Data ID（common + services.<服务>），本地可用 ConfigMap；启动时加载"],
            ["检索", "手写 ES HTTP 客户端，请求体与旧版同源，PPL 与聚合 DSL 可直接对照排障"],
            ["可观测", "每请求 traceId；/health 供探针；管理端点 /actuator/health、/actuator/info"],
            ["契约", "路径、方法、请求体、返回字段与错误结构（detail）与 Python 版逐一对齐，前端零改动"],
@@ -397,8 +415,8 @@ def build_feature_manual(out: Path) -> None:
 
     h1(doc, "五、版本说明与已知限制")
     para(doc, "本版为 0.2.0（交付版 V1.0），覆盖 Python 版全部 149 个端点。"
-              "相对 Python 版的部署侧变化：去掉 GaussDB 认证代理、配置不再经 Nacos、"
-              "单镜像多服务。功能侧保持对齐，未新增业务功能。")
+              "相对 Python 版的部署侧变化：去掉 GaussDB 认证代理、配置仍走 Nacos、单镜像多服务。"
+              "功能侧保持对齐，未新增业务功能。")
     bullet(doc, "已知限制：集群内 Redis 若只暴露 IPv4，而集群 DNS 把 host.docker.internal 解析为 IPv6，心跳会降级；请用集群内 Service 名。")
     bullet(doc, "已知限制：MQ 不可用时网关降级直写 ES，写入结果里 degraded=true，恢复后自动回切。")
     bullet(doc, "已知限制：AI 能力依赖外部模型服务可达，内网不通时只有规则类功能可用。")

@@ -1,5 +1,6 @@
 package com.nari.ruilog.system.storage;
 
+import com.nari.ruilog.common.config.Config;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -82,7 +83,7 @@ public class StorageService {
     public StorageService(JdbcTemplate jdbc, EsClient es) {
         this.jdbc = jdbc;
         this.es = es;
-        String engine = System.getenv("AGG_ENGINE");
+        String engine = Config.get("AGG_ENGINE");
         this.aggEngine = engine == null || engine.trim().isEmpty() ? "os" : engine.trim().toLowerCase();
         this.chActive = "ch".equals(this.aggEngine);
     }
@@ -530,8 +531,7 @@ public class StorageService {
     }
 
     private static String envOr(String name, String def) {
-        String v = System.getenv(name);
-        return v == null || v.trim().isEmpty() ? def : v.trim();
+        return Config.get(name, def);
     }
 
     public Map<String, Object> clickhouseStatus(boolean force) {

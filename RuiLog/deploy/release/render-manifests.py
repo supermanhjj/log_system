@@ -89,6 +89,24 @@ ENV_ITEMS = [
     ("SOURCE_HEALTH_INTERVAL_SEC", "300", "数据源静默巡检间隔"),
 ]
 
+# 云上（华为云/阿里云）模式：配置在 Nacos，清单只带"怎么连 Nacos"与镜像信息。
+# 业务键（库、ES、Redis、MQ、口令）全在 Nacos 的 ruilog-application 里，
+# 与 Python 版 ruilog-huawei-nacos-startup.yaml 的部署口径一致，现场既有配置可直接复用。
+NACOS_ITEMS = [
+    ("CONFIG_SOURCE", "nacos", "env=只用清单里的键值；nacos=启动时从配置中心加载"),
+    ("NACOS_SERVER_ADDR", "@@NACOS_SERVER_ADDR@@",
+     "多个地址逗号分隔，按顺序回落；可写 host:8848，自动补 http:// 与 /nacos"),
+    ("NACOS_NAMESPACE", "@@NACOS_NAMESPACE@@", "命名空间 ID"),
+    ("NACOS_TENANT", "@@NACOS_TENANT@@", "v1 接口的命名空间参数名（历史叫法），与 NAMESPACE 同值"),
+    ("NACOS_GROUP", "@@NACOS_GROUP@@", "配置分组"),
+    ("NACOS_DATA_ID", "ruilog-application", "一个 Data ID 装全部服务配置"),
+    ("NACOS_USERNAME", "@@NACOS_USERNAME@@", ""),
+    ("NACOS_PASSWORD", "@@NACOS_PASSWORD@@", ""),
+    ("NACOS_AUTH_ENABLED", "@@NACOS_AUTH_ENABLED@@", "开了鉴权的 Nacos 填 true"),
+    ("NACOS_CONFIG_FORMAT", "yaml", ""),
+    ("NACOS_TIMEOUT", "10", "拉配置超时（秒）"),
+]
+
 SECRET_ITEMS = [
     ("GAUSSDB_PASSWORD", "@@GAUSSDB_PASSWORD@@"),
     ("POLARDB_PASSWORD", "@@POLARDB_PASSWORD@@"),
@@ -145,7 +163,25 @@ def header(title: str, lines: list[str]) -> str:
     return f"# {title}\n{body}\n"
 
 
-def configmap(title: str) -> str:
+def nacos_configmap() -> str:
+    out = [
+        "apiVersion: v1",
+        "kind: ConfigMap",
+        "metadata:",
+        "  name: ruilog-nacos",
+        f"  namespace: {NAMESPACE}",
+        "  labels:",
+        "    app.kubernetes.io/part-of: ruilog",
+        "data:",
+    ]
+    for key, val, note in NACOS_ITEMS:
+        if note:
+            out.append(f"  # {note}")
+        out.append(f'  {key}: "{val}"')
+    return "\n".join(out) + "\n"
+
+
+def env_configmap() -> str:
     out = [
         "apiVersion: v1",
         "kind: ConfigMap",
@@ -205,7 +241,21 @@ def service(name: str) -> str:
     ]) + "\n"
 
 
-def backend_deployment(name: str, desc: str) -> str:
+def backend_deployment(name: str, desc: str, mode: str = "env") -> str:
+    if mode == "nacos":
+        env_from = [
+            "          envFrom:",
+            "            - configMapRef:",
+            "                name: ruilog-nacos",
+        ]
+    else:
+        env_from = [
+            "          envFrom:",
+            "            - configMapRef:",
+            "                name: ruilog-env",
+            "            - secretRef:",
+            "                name: ruilog-secret",
+        ]
     return "\n".join([
         "---",
         "apiVersion: apps/v1",
@@ -241,11 +291,7 @@ def backend_deployment(name: str, desc: str) -> str:
         "          ports:",
         "            - containerPort: 8000",
         "              name: http",
-        "          envFrom:",
-        "            - configMapRef:",
-        "                name: ruilog-env",
-        "            - secretRef:",
-        "                name: ruilog-secret",
+        *env_from,
         "          env:",
         "            # 同一个镜像靠这个变量选择启动哪个服务",
         "            - name: SERVICE_NAME",
@@ -286,7 +332,7 @@ def backend_deployment(name: str, desc: str) -> str:
     ]) + "\n"
 
 
-def web_deployment() -> str:
+def web_deployment(mode: str = "env") -> str:
     return "\n".join([
         "---",
         "apiVersion: apps/v1",
@@ -319,9 +365,9 @@ def web_deployment() -> str:
         "          image: '@@IMAGE_PREFIX@@/backend:@@TAG@@'",
         "          imagePullPolicy: IfNotPresent",
         "          command: [\"/bin/sh\", \"/app/config/render-nginx.sh\"]",
-        "          envFrom:",
-        "            - configMapRef:",
-        "                name: ruilog-env",
+        # nacos 模式下网关不读业务配置：resolver 自动取 /etc/resolv.conf，命名空间走 downward API
+        *(["          envFrom:", "            - configMapRef:", "                name: ruilog-env"]
+          if mode == "env" else []),
         "          env:",
         "            - name: POD_NAMESPACE",
         "              valueFrom:",
@@ -372,14 +418,14 @@ def web_deployment() -> str:
     ]) + "\n"
 
 
-def body() -> str:
-    parts = [configmap("env"), secret()]
+def body(mode: str = "env") -> str:
+    parts = [nacos_configmap()] if mode == "nacos" else [env_configmap(), secret()]
     for name, _ in SERVICES:
         parts.append(service(name))
     parts.append(service("web"))
     for name, desc in SERVICES:
-        parts.append(backend_deployment(name, desc))
-    parts.append(web_deployment())
+        parts.append(backend_deployment(name, desc, mode))
+    parts.append(web_deployment(mode))
     return "\n".join(parts)
 
 
@@ -396,40 +442,44 @@ MANAGED_HEAD = header("瑞行·日志 Java 版 通用部署清单模板（本地
     "  * web 的 nginx 配置由 initContainer 渲染，DNS/命名空间运行期注入",
 ])
 
-ACK_HEAD = header("瑞行·日志 Java 版 阿里云 ACK 启动清单", [
-    "适用：ACK + PolarDB MySQL / PostgreSQL + 阿里云 ES 8.x + RocketMQ",
-    "对象：1 ConfigMap + 1 Secret + 9 Service + 9 Deployment（8 服务 + 前端），无 PVC",
+ACK_HEAD = header("瑞行·日志 Java 版 阿里云 ACK + Nacos 启动清单", [
+    "适用：ACK + Nacos 2.x + PolarDB + 阿里云 ES 8.x + RocketMQ / ActiveMQ",
+    "对象：1 ConfigMap + 9 Service + 9 Deployment（8 服务 + 前端），无 PVC",
+    "配置全在 Nacos：dataId=ruilog-application，group=<NACOS_GROUP>，namespace=<NACOS_NAMESPACE>",
+    "清单里只有「怎么连 Nacos」和镜像地址，业务键（库/ES/Redis/MQ/口令）改 Nacos 即可",
     "",
-    "上线前只需改两处：",
-    "  * 全局替换 <IMAGE_PREFIX> 与 <TAG>（缺省 ruilog-java）",
-    "  * 按现场填 <GAUSSDB_*> / <SEARCH_*> / <REDIS_*> / <MQ_*> 与 Secret 里的口令",
+    "上线前两步：",
+    "  1) 全局替换 <IMAGE_PREFIX> 与 <TAG>（缺省 ruilog-java）",
+    "  2) 填 <NACOS_*>，把 nacos/ruilog-application-aliyun.yaml 发布到对应 Data ID",
     "",
-    "与 Python 版清单的差异：没有 ruilog-gaussdb-proxy；配置来自 ConfigMap 而不是 Nacos。",
+    "与 Python 版清单的差异：没有 ruilog-gaussdb-proxy，GaussDB 由 gsjdbc4 驱动直连。",
 ])
 
-HUAWEI_HEAD = header("瑞行·日志 Java 版 华为云 CCE 启动清单", [
-    "适用：CCE + GaussDB（PG 兼容）+ 华为云 CSS Elasticsearch 8.x + Kafka / ActiveMQ",
-    "对象：1 ConfigMap + 1 Secret + 9 Service + 9 Deployment（8 服务 + 前端），无 PVC",
+HUAWEI_HEAD = header("瑞行·日志 Java 版 华为云 CCE + Nacos 启动清单", [
+    "适用：CCE + Nacos 2.x + GaussDB（PG 兼容）+ 华为云 CSS ES8 + ActiveMQ",
+    "对象：1 ConfigMap + 9 Service + 9 Deployment（8 服务 + 前端），无 PVC",
+    "配置全在 Nacos：dataId=ruilog-application，group=<NACOS_GROUP>，namespace=<NACOS_NAMESPACE>",
+    "清单里只有「怎么连 Nacos」和镜像地址，业务键（库/ES/Redis/MQ/口令）改 Nacos 即可",
     "",
-    "上线前只需改两处：",
-    "  * 全局替换 <IMAGE_PREFIX> 与 <TAG>（缺省 ruilog-java）",
-    "  * 按现场填 <GAUSSDB_*> / <SEARCH_*> / <REDIS_*> / <MQ_*> 与 Secret 里的口令",
+    "上线前两步：",
+    "  1) 全局替换 <IMAGE_PREFIX> 与 <TAG>（缺省 ruilog-java）",
+    "  2) 填 <NACOS_*>，把 nacos/ruilog-application-huawei.yaml 发布到对应 Data ID",
     "",
-    "GaussDB 直连说明：Java 版用 gsjdbc4 原生完成私有认证码握手，",
-    "因此 GAUSSDB_HOST/PORT 填数据库真实地址，端口一般是 8000（不是代理的 36543）。",
+    "测试环境口径：ActiveMQ（STOMP 61613）、Redis 用云上 DCS、ES 用 CSS，均不在集群内起容器。",
+    "GaussDB 直连：Java 版用 gsjdbc4 原生完成私有认证码握手，",
+    "GAUSSDB_HOST/PORT 填数据库真实地址（一般 8000），不是代理的 36543。",
 ])
 
 
 def main() -> int:
     OUT.mkdir(parents=True, exist_ok=True)
-    raw = body()
     targets = [
-        ("ruilog-managed.template.yaml", MANAGED_HEAD, "under"),
-        ("ruilog-ack-startup.yaml", ACK_HEAD, "angle"),
-        ("ruilog-huawei-startup.yaml", HUAWEI_HEAD, "angle"),
+        ("ruilog-managed.template.yaml", MANAGED_HEAD, "under", "env"),
+        ("ruilog-ack-nacos-startup.yaml", ACK_HEAD, "angle", "nacos"),
+        ("ruilog-huawei-nacos-startup.yaml", HUAWEI_HEAD, "angle", "nacos"),
     ]
-    for fname, head, style in targets:
-        text = head + fill(raw, style)
+    for fname, head, style, mode in targets:
+        text = head + fill(body(mode), style)
         (OUT / fname).write_text(text, encoding="utf-8")
         print(f"[render] {OUT / fname}")
     return 0

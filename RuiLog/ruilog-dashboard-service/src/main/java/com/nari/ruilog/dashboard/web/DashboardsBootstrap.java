@@ -1,5 +1,6 @@
 package com.nari.ruilog.dashboard.web;
 
+import com.nari.ruilog.common.config.Config;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -69,8 +70,7 @@ public class DashboardsBootstrap implements ApplicationRunner {
     }
 
     private static String env(String name, String fallback) {
-        String v = System.getenv(name);
-        return v == null || v.trim().isEmpty() ? fallback : v.trim();
+        return Config.get(name, fallback);
     }
 
     private static String json(Object value) {
