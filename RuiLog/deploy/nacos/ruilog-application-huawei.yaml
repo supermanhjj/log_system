@@ -98,6 +98,19 @@ common:
   AGENT_SERVICE_URL: "http://agent-service:8000"
   SOURCE_HEALTH_INTERVAL_SEC: "300"
 
+  # ---- 服务间地址（集群内 DNS，前缀与 Service 名一致）----
+  AI_INGEST_META_URL: "http://ingest-service:8000/meta"
+  ALARM_SERVICE_URL: "http://alarm-service:8000"
+  AGENT_INGEST_URL: "http://ingest-service:8000"
+
+  # ---- 可选微调（不填走程序默认值，现场排障时再动）----
+  SEARCH_ENGINE: "elasticsearch"          # 搜索后端类型：elasticsearch / opensearch
+  ACTIVEMQ_RECEIPT_TIMEOUT: "8"           # 等 broker 持久化回执的超时（秒）
+  SOURCE_EVENT_STALE_HOURS: "24"          # 源事件多久没更新算陈旧
+  INGEST_FALLBACK_LEVEL: "INFO"           # 日志级别无法识别时的兜底级别
+  CLICKHOUSE_HOST: ""                     # 未部署 ClickHouse 时留空
+  CLICKHOUSE_PORT: "8123"
+
   # ---- 认证 ----
   JWT_SECRET: "<jwt-secret>"
   JWT_ALGORITHM: "HS256"

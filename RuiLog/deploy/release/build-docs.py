@@ -19,7 +19,7 @@ from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_LINE_SPACING
 from docx.oxml.ns import qn
 from docx.shared import Cm, Pt, RGBColor
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 DOC_VERSION = "V1.0"
 DATE = "2026-12-11"
 
