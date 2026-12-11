@@ -74,3 +74,6 @@ flink-jobs/java/target/
 瑞行·日志_现场修复包_*/
 瑞行·日志_现场*.tar.gz
 瑞行·日志_现场*.zip
+
+# 采集器分发包（fluent-bit deb/rpm，约 200MB）：随交付包分发，不入库
+deploy/host-agent/packages/
