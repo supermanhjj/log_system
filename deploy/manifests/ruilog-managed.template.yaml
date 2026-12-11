@@ -27,6 +27,9 @@ data:
   GAUSSDB_USER: "__GAUSSDB_USER__"
   GAUSSDB_DB: "__GAUSSDB_DB__"
   GAUSSDB_SSLMODE: "__GAUSSDB_SSLMODE__"
+  # 业务侧建连超时（秒，0.9.4 起可配，默认 5）：给代理的认证计算留出余量，
+  # 避免代理还在算、业务已超时走人，只剩无主连接。库端认证偏慢时优先放宽这里。
+  RUILOG_DB_CONNECT_TIMEOUT: "10"
   # ---- 缓存：云 Redis（4.0/5.0 均可，只用 INCR/EXPIRE）----
   REDIS_HOST: "__REDIS_HOST__"
   REDIS_PORT: "__REDIS_PORT__"
@@ -450,6 +453,10 @@ spec:
         # 上游建连超时：认证慢时让代理先放弃，避免连接挂着而业务已超时走人
         - name: GAUSSDB_PROXY_CONNECT_TIMEOUT
           value: "5"
+        # 上游认证超时：GaussDB 按 auth_iteration_count 计算 PBKDF2，迭代数偏大时
+        # 10 秒默认值会在算完前放弃，日志只剩“认证超时”，反而更难定位。
+        - name: GAUSSDB_PROXY_UPSTREAM_AUTH_TIMEOUT
+          value: "30"
         # 并发连接上限：打满时快速失败，不再无限起线程把 Pod 拖死
         - name: GAUSSDB_PROXY_MAX_CONN
           value: "256"
