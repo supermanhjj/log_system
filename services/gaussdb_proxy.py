@@ -36,6 +36,7 @@ import binascii
 import errno
 import hashlib
 import hmac
+import itertools
 import json
 import logging
 import os
@@ -64,8 +65,29 @@ TLS_CERT = os.getenv("GAUSSDB_PROXY_TLS_CERT", "").strip()
 TLS_KEY = os.getenv("GAUSSDB_PROXY_TLS_KEY", "").strip()
 
 UP_CONNECT_TIMEOUT = float(os.getenv("GAUSSDB_PROXY_CONNECT_TIMEOUT", "10"))
-AUTH_TIMEOUT = float(os.getenv("GAUSSDB_PROXY_AUTH_TIMEOUT", "10"))
+# 客户端等口令、上游认证两段语义不同，分开配：现场调上游超时不该牵连客户端。
+CLIENT_AUTH_TIMEOUT = float(os.getenv("GAUSSDB_PROXY_CLIENT_AUTH_TIMEOUT")
+                             or os.getenv("GAUSSDB_PROXY_AUTH_TIMEOUT", "10"))
+UP_AUTH_TIMEOUT = float(os.getenv("GAUSSDB_PROXY_UPSTREAM_AUTH_TIMEOUT")
+                        or os.getenv("GAUSSDB_PROXY_AUTH_TIMEOUT", "10"))
+AUTH_TIMEOUT = UP_AUTH_TIMEOUT          # 兼容旧引用
 DEBUG = os.getenv("GAUSSDB_PROXY_DEBUG", "0") == "1"
+
+# 认证报文迭代数：GaussDB 的 auth_iteration_count 允许 2048~134217728。
+# 现场内核版本会在令牌后追加签名字段，偏移并不固定（实测按 body[72:76] 读出来
+# 每条连接都不同、还能超过上限），所以这里按区间扫描一次并缓存偏移，不写死。
+ITER_MIN = 2048
+ITER_MAX = 134217728
+ITER_SLOW_WARN = int(os.getenv("GAUSSDB_PROXY_ITER_WARN", "1000000"))
+_ITER_OFFSET_HINT = os.getenv("GAUSSDB_PROXY_ITER_OFFSET", "").strip()
+_ITER_OFFSET_CACHE = None
+
+# 并发与慢连接阈值：连接数打满要快速失败，不能靠无限起线程把 Pod 拖死。
+MAX_CONN = int(os.getenv("GAUSSDB_PROXY_MAX_CONN", "256"))
+SLOW_MS = int(os.getenv("GAUSSDB_PROXY_SLOW_MS", "2000"))
+_CONN_SLOTS = threading.BoundedSemaphore(MAX_CONN)
+_CONN_SEQ = itertools.count(1)
+_REJECT_TS = 0.0
 
 # 只有 Pod 内模式才需要把实际端口回传给入口脚本；独立部署不写文件。
 _PORT_FILE = os.getenv("GAUSSDB_PROXY_PORT_FILE", "").strip()
@@ -273,10 +295,70 @@ def gauss_password_digest(password: str, scheme: str, ctx, salt: bytes = b"") ->
 # ---------------------------------------------------------------------------
 # 上游（GaussDB）握手
 # ---------------------------------------------------------------------------
-def _open_upstream(params, password: str, host: str, port: int, sslmode: str):
+_HEX_BYTES = set(b"0123456789abcdefABCDEF")
+
+
+def _hex_text(raw: bytes, field: str) -> str:
+    """盐/令牌在报文里是十六进制文本，长度对但内容非 hex 说明偏移已经错了。"""
+    if not raw or any(b not in _HEX_BYTES for b in raw):
+        raise ConnectionError(
+            f"认证报文 {field} 不是十六进制文本（{raw[:16]!r}），报文布局与预期不符")
+    return raw.decode("ascii")
+
+
+def parse_sha256_challenge(body: bytes) -> tuple[str, str, int]:
+    """解析认证码 10/12 的报文体，返回 (盐, 令牌, 迭代数)。
+
+    社区 openGauss 的布局是 盐(64) + 令牌(8) + 迭代数(4)，但 GaussDB 内核在
+    令牌后还带一段签名字段，迭代数整体后移，写死 body[72:76] 会读到签名字节：
+    表现为“迭代数每条连接都不一样、还经常超过 134217728 上限”，进而 PBKDF2
+    跑几分钟、连接挂死且不产生任何失败日志。
+
+    因此这里改为：盐 64 位、令牌 8 位做格式校验，然后在剩余字节里按 4 字节
+    对齐扫描，取落在合法区间且最靠后的候选（迭代数位于报文尾部）；命中后缓存
+    偏移，后续连接不再扫描。运维可用 GAUSSDB_PROXY_ITER_OFFSET 直接钉死。
+    """
+    global _ITER_OFFSET_CACHE
+    if len(body) < 76:
+        raise ConnectionError(f"认证报文过短（{len(body)} 字节），无法解析")
+    random64 = _hex_text(body[:64], "盐")
+    token = _hex_text(body[64:72], "令牌")
+
+    if _ITER_OFFSET_CACHE is not None and _ITER_OFFSET_CACHE + 4 <= len(body):
+        offsets = [_ITER_OFFSET_CACHE]
+    elif _ITER_OFFSET_HINT.isdigit():
+        offsets = [int(_ITER_OFFSET_HINT)]
+    else:
+        scanned = [
+            off for off in range(72, len(body) - 3, 4)
+            if ITER_MIN <= struct.unpack("!I", body[off:off + 4])[0] <= ITER_MAX
+        ]
+        offsets = scanned[-1:]                  # 迭代数一般在报文尾部
+    if not offsets:
+        raise ConnectionError(
+            f"认证报文里找不到合法迭代数（长度 {len(body)}，原文 {body.hex()[:160]}）")
+
+    offset = offsets[0]
+    if offset + 4 > len(body):
+        raise ConnectionError(f"迭代数偏移 {offset} 超出报文长度 {len(body)}")
+    (iterations,) = struct.unpack("!I", body[offset:offset + 4])
+    if not ITER_MIN <= iterations <= ITER_MAX:
+        _ITER_OFFSET_CACHE = None
+        raise ConnectionError(
+            f"迭代数 {iterations} 超出 GaussDB 允许范围 {ITER_MIN}~{ITER_MAX}，已拒绝")
+
+    if _ITER_OFFSET_CACHE is None:
+        _ITER_OFFSET_CACHE = offset
+        log(f"认证报文解析完成：报文长度={len(body)} 迭代数偏移={offset} 迭代数={iterations}")
+    if iterations > ITER_SLOW_WARN:
+        log(f"迭代数偏大（{iterations}）：单次认证可能耗时数秒，请核对 auth_iteration_count")
+    return random64, token, iterations
+
+
+def _open_upstream(params, password: str, host: str, port: int, sslmode: str, remote: str = ""):
     """连上游并完成认证，返回 (socket, 认证通过后需要回灌给应用的字节)。"""
     sock = socket.create_connection((host, port), UP_CONNECT_TIMEOUT)
-    sock.settimeout(AUTH_TIMEOUT)
+    sock.settimeout(UP_AUTH_TIMEOUT)
 
     if sslmode != "disable":
         sock.sendall(struct.pack("!II", 8, 80877103))   # SSLRequest
@@ -296,7 +378,7 @@ def _open_upstream(params, password: str, host: str, port: int, sslmode: str):
             sock = ctx.wrap_socket(sock, server_hostname=host)
         elif sslmode in ("require", "verify-ca", "verify-full"):
             raise ConnectionError(f"上游不接受 SSL，但配置要求 sslmode={sslmode}")
-    sock.settimeout(AUTH_TIMEOUT)
+    sock.settimeout(UP_AUTH_TIMEOUT)
 
     startup = struct.pack("!I", 196608)
     for key, value in params.items():
@@ -309,6 +391,11 @@ def _open_upstream(params, password: str, host: str, port: int, sslmode: str):
         mtype, payload = _recv_msg(sock)
 
         if mtype == b"E":
+            # 认证被拒：如果用了自动扫描出来的偏移，说明它可能是错的，
+            # 清掉缓存让下一条连接重新扫描（只在真的失败时付这个代价）。
+            if _ITER_OFFSET_CACHE is not None:
+                log(f"上游拒绝认证，清空迭代数偏移缓存（原偏移 {_ITER_OFFSET_CACHE}），下条连接重新探测")
+                globals()["_ITER_OFFSET_CACHE"] = None
             raise ConnectionError("上游拒绝连接：" + _parse_error(payload))
         if mtype != b"R":
             raise ConnectionError(f"认证阶段收到意外报文类型 {mtype!r}")
@@ -345,14 +432,7 @@ def _open_upstream(params, password: str, host: str, port: int, sslmode: str):
                 sock.sendall(_pack_msg(b"p", digest.encode() + b"\x00"))
                 continue
             if stored_method in (0, 2, 6):               # RFC5802 变形
-                random64 = body[:64].decode()
-                token = body[64:72].decode()
-                if len(body) >= 140:                     # 老协议带 64 字节服务端签名
-                    iterations = 2048
-                else:
-                    (iterations,) = struct.unpack("!I", body[72:76])
-                if iterations <= 0:
-                    iterations = 2048
+                random64, token, iterations = parse_sha256_challenge(body)
                 if DEBUG:
                     log(f"认证参数 存储方式={stored_method} 迭代={iterations} "
                         f"随机码={random64[:8]}… 令牌={token}")
@@ -394,21 +474,29 @@ def _drain_until_ready(sock) -> bytes:
 # ---------------------------------------------------------------------------
 # 双向转发
 # ---------------------------------------------------------------------------
-def _pump(src, dst) -> None:
+def _pump(src, dst, conn_id: str = "-", direction: str = "") -> int:
+    """双向转发。中断必须留痕：排查时要能分清是业务先断还是上游先断。"""
+    total = 0
     try:
         while True:
             data = src.recv(65536)
             if not data:
                 break
+            total += len(data)
             dst.sendall(data)
-    except Exception:
-        pass
+    except Exception as exc:                          # noqa: BLE001
+        if not _is_probe_disconnect(exc):
+            _emit(logging.WARNING,
+                  f"转发中断 conn={conn_id} 方向={direction} 已转发 {total} 字节：{exc}",
+                  "gaussdb_proxy.forward.warn", conn_id=conn_id,
+                  direction=direction, bytes=total)
     finally:
         for sock in (src, dst):
             try:
                 sock.shutdown(socket.SHUT_RDWR)
             except Exception:
                 pass
+    return total
 
 
 def _parse_startup(version: int, rest: bytes) -> dict:
@@ -472,43 +560,71 @@ class Proxy:
     def handle(self, client) -> None:
         upstream = None
         peer = client.getpeername()
+        src = peer[0] if peer else "?"
+        conn_id = f"{int(time.time()) % 100000}-{next(_CONN_SEQ)}"
+        params: dict = {}
+        stage = "accept"
+        t0 = time.monotonic()
         try:
-            client.settimeout(AUTH_TIMEOUT)
+            client.settimeout(CLIENT_AUTH_TIMEOUT)
             # 协议层协商：先接 SSLRequest 并回 'S'，之后才是 TLS 握手与 startup
+            stage = "negotiate"
             client, params = _negotiate(client, self.tls_ctx)
+            wait_ms = int((time.monotonic() - t0) * 1000)
 
             # 对客户端：代理在协议层要口令（明文口令只在本跳的 TLS 里跑，
             # 上游那一段由代理自己重新走 TLS 认证）。
+            stage = "client_password"
             client.sendall(_pack_msg(b"R", struct.pack("!I", 3)))
             mtype, payload = _recv_msg(client)
             if mtype != b"p":
                 raise ConnectionError(f"期待口令报文，收到 {mtype!r}")
             password = payload.split(b"\x00")[0].decode("utf-8", "replace")
 
+            stage = "upstream_auth"
+            t_up = time.monotonic()
             upstream, auth_ok = _open_upstream(
-                params, password, self.up_host, self.up_port, self.sslmode)
+                params, password, self.up_host, self.up_port, self.sslmode, src)
+            upstream_ms = int((time.monotonic() - t_up) * 1000)
+
+            stage = "forward"
             client.sendall(auth_ok + _drain_until_ready(upstream))
+            total_ms = int((time.monotonic() - t0) * 1000)
             note_traffic(True)
+            self._log_ok(conn_id, src, params, wait_ms, upstream_ms, total_ms)
 
             client.settimeout(None)
             upstream.settimeout(None)
 
-            back = threading.Thread(target=_pump, args=(client, upstream), daemon=True)
+            back = threading.Thread(target=_pump, args=(client, upstream, conn_id, "上游→业务"),
+                                    daemon=True)
             back.start()
-            _pump(upstream, client)
+            _pump(upstream, client, conn_id, "业务→上游")
         except ClientGone:
             pass                                  # 探针/端口探测，正常现象，不记日志
         except Exception as exc:                      # noqa: BLE001 - 统一回错误给应用
-            src = peer[0] if peer else "?"
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
             reason = f"{type(exc).__name__}: {exc}"
-            if _is_probe_disconnect(exc):
-                # 客户端连上后立刻断开（健康探针/端口探测），回错误报文时
-                # 才抛 Broken pipe——不是 GaussDB 连不上，降噪且不进 ERROR。
+            # 只有“刚连上就断”才算探针噪音；撑了 1 秒以上才断，是业务侧真的
+            # 等到超时走人，这条证据必须留下（之前正是被当噪音吞掉的）。
+            if _is_probe_disconnect(exc) and elapsed_ms < 1000:
                 log_probe(f"探针连接提前断开（来源 {src}），已忽略", remote_addr=src)
+            elif _is_probe_disconnect(exc):
+                note_traffic(False)
+                _emit(logging.WARNING,
+                      f"客户端在认证完成前断开 conn={conn_id} 阶段={stage} "
+                      f"耗时={elapsed_ms}ms 应用={params.get('application_name', '-')}"
+                      f"（多半是业务 connect_timeout 先到）",
+                      "gaussdb_proxy.client.timeout", conn_id=conn_id, stage=stage,
+                      elapsed_ms=elapsed_ms, remote_addr=src)
             else:
                 note_traffic(False)
-                log_failed(f"连接失败（来源 {src}）：{exc}",
-                           reason=reason, remote_addr=src)
+                _emit(logging.ERROR,
+                      f"连接失败 conn={conn_id} 阶段={stage} 耗时={elapsed_ms}ms "
+                      f"来源={src} 应用={params.get('application_name', '-')}：{exc}",
+                      "gaussdb_proxy.connect.failed", status=500, conn_id=conn_id,
+                      stage=stage, elapsed_ms=elapsed_ms, reason=reason[:500],
+                      remote_addr=src, app=params.get("application_name", "-"))
             try:
                 message = str(exc).encode("utf-8")[:200]
                 client.sendall(_pack_msg(
@@ -523,6 +639,26 @@ class Proxy:
                     except Exception:
                         pass
 
+    def _log_ok(self, conn_id: str, src: str, params: dict,
+                wait_ms: int, upstream_ms: int, total_ms: int) -> None:
+        """成功也要留一条 INFO：之前成功路径只有 DEBUG，现场等于全黑。"""
+        app = params.get("application_name") or "-"
+        user = params.get("user") or "-"
+        db = params.get("database") or "-"
+        _emit(logging.INFO,
+              f"连接建立成功 conn={conn_id} 来源={src} 应用={app} 用户={user} 库={db} "
+              f"耗时 等待客户端={wait_ms}ms 上游认证={upstream_ms}ms 合计={total_ms}ms",
+              "gaussdb_proxy.connection.ok", conn_id=conn_id, status=200,
+              app=app, db_user=user, db=db,
+              wait_client_ms=wait_ms, upstream_ms=upstream_ms, total_ms=total_ms,
+              remote_addr=src)
+        if total_ms >= SLOW_MS:
+            _emit(logging.WARNING,
+                  f"连接建立偏慢 conn={conn_id} 应用={app} 合计={total_ms}ms"
+                  f"（上游认证 {upstream_ms}ms），超过阈值 {SLOW_MS}ms",
+                  "gaussdb_proxy.connection.slow", conn_id=conn_id, status=200,
+                  app=app, total_ms=total_ms, upstream_ms=upstream_ms)
+
     def serve(self, server: socket.socket) -> None:
         """在已绑定的监听 socket 上循环接受连接。"""
         while not self._stop.is_set():
@@ -530,7 +666,37 @@ class Proxy:
                 client, _ = server.accept()
             except OSError:
                 continue
-            threading.Thread(target=self.handle, args=(client,), daemon=True).start()
+            if not _CONN_SLOTS.acquire(blocking=False):
+                # 连接数打满时快速失败，而不是无限起线程把整个 Pod 拖死
+                _reject_busy(client)
+                continue
+            threading.Thread(target=self._run, args=(client,), daemon=True).start()
+
+    def _run(self, client) -> None:
+        try:
+            self.handle(client)
+        finally:
+            _CONN_SLOTS.release()
+
+
+def _reject_busy(client) -> None:
+    global _REJECT_TS
+    try:
+        client.settimeout(2)
+        msg = f"代理连接数已达上限 {MAX_CONN}，请稍后重试".encode("utf-8")
+        client.sendall(_pack_msg(b"E", b"SERROR\x00C53300\x00M" + msg + b"\x00\x00"))
+    except Exception:
+        pass
+    finally:
+        try:
+            client.close()
+        except Exception:
+            pass
+    now = time.time()
+    if now - _REJECT_TS >= 5:                  # 拒绝每 5 秒最多记一条，避免刷屏
+        _REJECT_TS = now
+        _emit(logging.WARNING, f"并发连接数达到上限 {MAX_CONN}，已拒绝新连接",
+              "gaussdb_proxy.busy", status=503)
 
 
 # ---------------------------------------------------------------------------
