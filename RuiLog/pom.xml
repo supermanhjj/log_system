@@ -26,6 +26,8 @@
     <module>ruilog-search-service</module>
     <module>ruilog-dashboard-service</module>
     <module>ruilog-alarm-service</module>
+    <module>ruilog-ai-service</module>
+    <module>ruilog-agent-service</module>
   </modules>
 
   <properties>
