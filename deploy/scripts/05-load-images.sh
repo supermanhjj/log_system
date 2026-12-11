@@ -36,8 +36,8 @@ docker images | grep -E 'ruilog-(backend|web|fluent-bit)' | head
 
 if [ -n "$TARGET" ]; then
   for repo in ruilog-backend ruilog-web ruilog-fluent-bit; do
-    src="$repo:0.9.3-$IMG_ARCH"
-    dst="$TARGET/$repo:0.9.3"
+    src="$repo:0.9.4-$IMG_ARCH"
+    dst="$TARGET/$repo:0.9.4"
     echo "[tag] $src -> $dst"
     docker tag "$src" "$dst"
     if [ "${PUSH:-0}" = "1" ]; then
