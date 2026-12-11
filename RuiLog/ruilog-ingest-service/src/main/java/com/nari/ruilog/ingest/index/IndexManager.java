@@ -1,0 +1,221 @@
+package com.nari.ruilog.ingest.index;
+
+import java.time.ZoneOffset;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.stereotype.Component;
+
+import com.nari.ruilog.ingest.Env;
+import com.nari.ruilog.ingest.es.EsClient;
+
+/**
+ * 索引生命周期写入侧：按天建索引 + 读写别名维护（Python index_manager.py 移植）。
+ *
+ * <p>索引与别名约定：
+ * <ul>
+ *   <li>日志索引 logs-&lt;tenant&gt;-YYYY.MM.DD</li>
+ *   <li>写别名 logs-&lt;tenant&gt;-write，只指向当天索引</li>
+ *   <li>读别名 logs-&lt;tenant&gt;，指向该租户所有日期索引</li>
+ * </ul>
+ * 日期取 UTC，与 @timestamp 的 UTC 语义一致。
+ *
+ * <p>降级策略：别名维护失败不阻断写入——返回当天日期索引名让 bulk 直接写死索引。
+ * 日志丢失比索引名不规范严重得多，后续请求会重试别名维护自愈。
+ */
+@Component
+public class IndexManager {
+
+    private static final Logger log = LoggerFactory.getLogger(IndexManager.class);
+
+    private static final DateTimeFormatter DATE_FMT = DateTimeFormatter.ofPattern("yyyy.MM.dd").withZone(ZoneOffset.UTC);
+    private static final double FAIL_LOG_INTERVAL = Env.getDouble("INDEX_ALIAS_FAIL_LOG_INTERVAL", 60);
+    private static final int RETRY_ATTEMPTS = Env.getInt("INDEX_ALIAS_RETRY_ATTEMPTS", 4);
+    private static final double RETRY_BASE = Env.getDouble("INDEX_ALIAS_RETRY_BASE", 1.0);
+    private static final double RETRY_MAX = Env.getDouble("INDEX_ALIAS_RETRY_MAX", 5.0);
+
+    private final Map<String, String> ready = new ConcurrentHashMap<>();
+    private final Map<String, Long> failLogAt = new ConcurrentHashMap<>();
+    private final Object lock = new Object();
+
+    public static class IndexException extends RuntimeException {
+        public IndexException(String message) {
+            super(message);
+        }
+    }
+
+    public static String indexDate() {
+        return DATE_FMT.format(ZonedDateTime.now(ZoneOffset.UTC));
+    }
+
+    public static String normalizeTenant(String tenant) {
+        if (tenant == null || tenant.isBlank() || "all".equals(tenant) || "*".equals(tenant)) {
+            throw new IndexException("写入需要明确的租户编码，收到 " + tenant
+                    + "；无法归属的日志应在入口拒收，不允许兜底落库");
+        }
+        return tenant;
+    }
+
+    public static String writeAlias(String tenant) {
+        return "logs-" + normalizeTenant(tenant) + "-write";
+    }
+
+    public static String readAlias(String tenant) {
+        return "logs-" + normalizeTenant(tenant);
+    }
+
+    public static String dailyIndex(String tenant, String date) {
+        return "logs-" + normalizeTenant(tenant) + "-" + (date == null ? indexDate() : date);
+    }
+
+    /** 连接级失败（对端没起来/被端口代理掐断）值得重试；语义错误重试无意义。 */
+    public static boolean isTransient(RuntimeException ex) {
+        if (ex instanceof EsClient.EsException es) {
+            return es.getStatus() == 0 || es.getStatus() >= 500;
+        }
+        String name = ex.getClass().getSimpleName();
+        return List.of("ConnectException", "HttpConnectTimeoutException",
+                "HttpTimeoutException", "SocketException", "IOException").contains(name);
+    }
+
+    @FunctionalInterface
+    public interface Action {
+        void run() throws Exception;
+    }
+
+    /** 对连接级失败做指数退避重试；非连接类异常立即抛出。 */
+    public static void retryTransient(Action action) {
+        double delay = RETRY_BASE;
+        RuntimeException last = null;
+        for (int attempt = 0; attempt < Math.max(1, RETRY_ATTEMPTS); attempt++) {
+            try {
+                action.run();
+                return;
+            } catch (RuntimeException ex) {
+                if (!isTransient(ex)) {
+                    throw ex;
+                }
+                last = ex;
+            } catch (Exception ex) {
+                throw new IndexException(ex.getMessage());
+            }
+            if (attempt == RETRY_ATTEMPTS - 1) {
+                break;
+            }
+            try {
+                Thread.sleep((long) (delay * 1000));
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+            delay = Math.min(delay * 2, RETRY_MAX);
+        }
+        if (last != null) {
+            throw last;
+        }
+    }
+
+    /** 确保当天索引存在且读写别名就绪，返回可安全写入的目标名（幂等）。 */
+    public String ensureWriteTarget(EsClient client, String tenant) {
+        String t = normalizeTenant(tenant);
+        String date = indexDate();
+        synchronized (lock) {
+            String wa = writeAlias(t);
+            if (date.equals(ready.get(t))) {
+                try {
+                    if (client.existsAlias(wa)) {
+                        return wa;
+                    }
+                } catch (RuntimeException ignored) {
+                    // 探测失败 → 缓存失效，走下方重建
+                }
+                ready.remove(t);
+            }
+
+            String idx = dailyIndex(t, date);
+            String ra = readAlias(t);
+
+            try {
+                retryTransient(() -> setup(client, wa, ra, idx));
+                ready.put(t, date);
+                if (failLogAt.remove(t) != null) {
+                    log.info("租户 {} 的索引别名已恢复，指向 {}", t, wa);
+                }
+                return wa;
+            } catch (RuntimeException ex) {
+                ready.remove(t);
+                long now = System.currentTimeMillis();
+                long last = failLogAt.getOrDefault(t, Long.MIN_VALUE);
+                if (now - last >= FAIL_LOG_INTERVAL * 1000) {
+                    failLogAt.put(t, now);
+                    log.warn("租户 {} 索引别名维护失败，降级写日期索引 {}：{}: {}", t, idx,
+                            ex.getClass().getSimpleName(), ex.getMessage());
+                }
+                return idx;
+            }
+        }
+    }
+
+    private void setup(EsClient client, String wa, String ra, String idx) {
+        // 0) 自愈：写别名名若已被误建成真实索引，必须先删掉才能建同名别名
+        try {
+            if (client.existsIndex(wa) && !client.existsAlias(wa)) {
+                client.deleteIndex(wa, true);
+                log.info("清理了与写别名同名的残留索引：{}", wa);
+            }
+        } catch (RuntimeException ignored) {
+            // 删不掉就让别名维护去失败，最终降级写日期索引
+        }
+
+        // 1) 建当天索引；mapping 由模板负责，这里只绑 ILM 策略
+        if (!client.existsIndex(idx)) {
+            try {
+                Map<String, Object> body = new LinkedHashMap<>();
+                body.put("settings", Map.of("index.lifecycle.name", EsClient.DETAIL_RETENTION_POLICY));
+                client.createIndex(idx, body);
+            } catch (EsClient.EsException ex) {
+                if (!String.valueOf(ex.getMessage()).toLowerCase(Locale.ROOT)
+                        .contains("resource_already_exists")) {
+                    throw ex;
+                }
+            }
+        }
+
+        // 2) 原子地把写别名切到今天，并把读别名也指过来
+        Map<String, Object> aliasRes = client.getAlias(wa, true);
+        List<String> old = new ArrayList<>();
+        for (String key : aliasRes.keySet()) {
+            if (key.startsWith("logs-")) {
+                old.add(key);
+            }
+        }
+        List<Map<String, Object>> actions = new ArrayList<>();
+        actions.add(Map.of("add", Map.of("index", idx, "alias", wa)));
+        actions.add(Map.of("add", Map.of("index", idx, "alias", ra)));
+        for (String oldIdx : old) {
+            if (!oldIdx.equals(idx)) {
+                actions.add(Map.of("remove", Map.of("index", oldIdx, "alias", wa)));
+            }
+        }
+        client.updateAliases(Map.of("actions", actions));
+    }
+
+    /** 清除缓存：租户注销、索引被外部删除或测试时调用。 */
+    public void forget(String tenant) {
+        synchronized (lock) {
+            if (tenant == null) {
+                ready.clear();
+            } else {
+                ready.remove(normalizeTenant(tenant));
+            }
+        }
+    }
+}

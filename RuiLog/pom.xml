@@ -1,0 +1,78 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+
+  <parent>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-parent</artifactId>
+    <version>3.2.5</version>
+    <relativePath/>
+  </parent>
+
+  <groupId>com.nari.ruilog</groupId>
+  <artifactId>ruilog-parent</artifactId>
+  <version>1.0.0-SNAPSHOT</version>
+  <packaging>pom</packaging>
+  <name>RuiLog</name>
+  <description>瑞行·日志 Java 版（与 Python 版功能对齐）</description>
+
+  <modules>
+    <module>ruilog-common</module>
+    <module>ruilog-auth-service</module>
+    <module>ruilog-system-service</module>
+    <module>ruilog-ingest-service</module>
+    <module>ruilog-search-service</module>
+  </modules>
+
+  <properties>
+    <java.version>17</java.version>
+    <maven.compiler.release>17</maven.compiler.release>
+    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+    <mybatis-plus.version>3.5.7</mybatis-plus.version>
+    <gaussdb.driver.version>1.0.0</gaussdb.driver.version>
+  </properties>
+
+  <dependencyManagement>
+    <dependencies>
+      <dependency>
+        <groupId>com.nari.ruilog</groupId>
+        <artifactId>ruilog-common</artifactId>
+        <version>${project.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>com.baomidou</groupId>
+        <artifactId>mybatis-plus-spring-boot3-starter</artifactId>
+        <version>${mybatis-plus.version}</version>
+      </dependency>
+      <!-- 华为 GaussDB JDBC 驱动（gsjdbc4.jar 本地安装，见 scripts/install-gaussdb-driver.sh） -->
+      <dependency>
+        <groupId>com.huawei.gaussdb</groupId>
+        <artifactId>gsjdbc4</artifactId>
+        <version>${gaussdb.driver.version}</version>
+      </dependency>
+    </dependencies>
+  </dependencyManagement>
+
+  <build>
+    <pluginManagement>
+      <plugins>
+        <plugin>
+          <groupId>org.springframework.boot</groupId>
+          <artifactId>spring-boot-maven-plugin</artifactId>
+          <configuration>
+            <!-- GaussDB 驱动只从 /app/ext 挂载，绝不进 fat jar：否则本地 PG 会被 gsjdbc4 抢先接管 -->
+            <excludeGroupIds>com.huawei.gaussdb</excludeGroupIds>
+            <excludes>
+              <exclude>
+                <groupId>org.projectlombok</groupId>
+                <artifactId>lombok</artifactId>
+              </exclude>
+            </excludes>
+          </configuration>
+        </plugin>
+      </plugins>
+    </pluginManagement>
+  </build>
+</project>

@@ -1,0 +1,48 @@
+# 单后端镜像（与 Python 版同形态）：一个镜像内含全部服务，
+# k8s 里用 SERVICE_NAME 选择启动哪个服务，而不是每个服务一个镜像。
+FROM maven:3.9-eclipse-temurin-17 AS build
+WORKDIR /src
+
+COPY settings.xml /root/.m2/settings.xml
+
+COPY gsjdbc4.jar /tmp/gsjdbc4.jar
+RUN mvn -q -B install:install-file \
+      -Dfile=/tmp/gsjdbc4.jar \
+      -DgroupId=com.huawei.gaussdb \
+      -DartifactId=gsjdbc4 \
+      -Dversion=1.0.0 \
+      -Dpackaging=jar
+
+# 先只拷 POM 预热依赖缓存
+COPY pom.xml /src/pom.xml
+COPY ruilog-common/pom.xml /src/ruilog-common/pom.xml
+COPY ruilog-auth-service/pom.xml /src/ruilog-auth-service/pom.xml
+COPY ruilog-system-service/pom.xml /src/ruilog-system-service/pom.xml
+COPY ruilog-ingest-service/pom.xml /src/ruilog-ingest-service/pom.xml
+COPY ruilog-search-service/pom.xml /src/ruilog-search-service/pom.xml
+RUN mvn -B -q -f /src/pom.xml dependency:go-offline || true
+
+COPY ruilog-common/src /src/ruilog-common/src
+COPY ruilog-auth-service/src /src/ruilog-auth-service/src
+COPY ruilog-system-service/src /src/ruilog-system-service/src
+COPY ruilog-ingest-service/src /src/ruilog-ingest-service/src
+COPY ruilog-search-service/src /src/ruilog-search-service/src
+RUN mvn -B -f /src/pom.xml -DskipTests package
+
+# 运行阶段：所有服务 jar 放 /app/services，SERVICE_NAME 选启动项
+FROM docker.m.daocloud.io/library/eclipse-temurin:17-jre
+ENV TZ=Asia/Shanghai \
+    LANG=C.UTF-8 \
+    SERVICE_NAME=auth-service \
+    JAVA_OPTS="-XX:MaxRAMPercentage=70 -XX:+ExitOnOutOfMemoryError"
+WORKDIR /app
+COPY --from=build /src/ruilog-auth-service/target/ruilog-auth-service.jar /app/services/
+COPY --from=build /src/ruilog-system-service/target/ruilog-system-service.jar /app/services/
+COPY --from=build /src/ruilog-ingest-service/target/ruilog-ingest-service.jar /app/services/
+COPY --from=build /src/ruilog-search-service/target/ruilog-search-service.jar /app/services/
+COPY --from=build /root/.m2/repository/org/postgresql/postgresql/*/postgresql-*.jar /app/ext/postgres/
+COPY --from=build /root/.m2/repository/com/huawei/gaussdb/gsjdbc4/1.0.0/gsjdbc4-1.0.0.jar /app/ext/gaussdb/
+COPY docker-entrypoint.sh /app/docker-entrypoint.sh
+RUN chmod +x /app/docker-entrypoint.sh
+EXPOSE 8000
+ENTRYPOINT ["/app/docker-entrypoint.sh"]

@@ -1,0 +1,127 @@
+package com.nari.ruilog.common.security;
+
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
+import java.util.Base64;
+import java.util.LinkedHashMap;
+import java.util.Map;
+
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
+
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.stereotype.Component;
+
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
+
+/**
+ * HS256 JWT，payload 与 Python 版（python-jose）逐字段一致：
+ * sub / account / name / role / tenant / iat / exp。
+ *
+ * <p>刻意不用 jjwt 的强密钥校验：现场 JWT_SECRET 可能短于 32 字节，
+ * python-jose 不做长度限制，这里直接用原始密钥字节做 HMAC，保证两边 Token 互通。
+ */
+@Component
+public class JwtService {
+
+    private static final DateTimeFormatter CST =
+            DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss").withZone(ZoneId.of("Asia/Shanghai"));
+    private static final Base64.Encoder B64 = Base64.getUrlEncoder().withoutPadding();
+    private static final Base64.Decoder B64D = Base64.getUrlDecoder();
+
+    private final ObjectMapper mapper = new ObjectMapper();
+    private final byte[] keyBytes;
+    private final String algorithm;
+    private final long expireMinutes;
+
+    public JwtService(
+            @Value("${ruilog.jwt.secret:${JWT_SECRET:dev-only-not-secret}}") String secret,
+            @Value("${ruilog.jwt.algorithm:${JWT_ALGORITHM:HS256}}") String algorithm,
+            @Value("${ruilog.jwt.expire-minutes:${ACCESS_TOKEN_EXPIRE_MINUTES:1440}}") long expireMinutes) {
+        if (!"HS256".equalsIgnoreCase(algorithm)) {
+            throw new IllegalStateException("当前仅支持 HS256，收到：" + algorithm);
+        }
+        this.keyBytes = secret.getBytes(StandardCharsets.UTF_8);
+        this.algorithm = "HS256";
+        this.expireMinutes = expireMinutes;
+    }
+
+    public long expireMinutes() {
+        return expireMinutes;
+    }
+
+    public Map<String, Object> createToken(Map<String, Object> user) {
+        Instant now = Instant.now();
+        Instant exp = now.plusSeconds(expireMinutes * 60);
+
+        Map<String, Object> claims = new LinkedHashMap<>();
+        claims.put("sub", String.valueOf(user.get("id")));
+        claims.put("account", user.get("account"));
+        claims.put("name", user.get("name"));
+        claims.put("role", user.get("role_key"));
+        claims.put("tenant", user.get("tenant_code"));
+        claims.put("iat", now.getEpochSecond());
+        claims.put("exp", exp.getEpochSecond());
+
+        String token = sign(claims);
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("token", token);
+        out.put("expiresIn", expireMinutes * 60);
+        out.put("expiresAt", CST.format(exp));
+        return out;
+    }
+
+    public Map<String, Object> parse(String token) {
+        try {
+            String[] parts = token.split("\\.");
+            if (parts.length != 3) {
+                throw new InvalidTokenException("Token 结构不合法");
+            }
+            byte[] expected = hmac((parts[0] + "." + parts[1]).getBytes(StandardCharsets.US_ASCII));
+            byte[] actual = B64D.decode(parts[2]);
+            if (!MessageDigest.isEqual(expected, actual)) {
+                throw new InvalidTokenException("Token 签名不匹配");
+            }
+            Map<String, Object> claims = mapper.readValue(B64D.decode(parts[1]),
+                    new TypeReference<Map<String, Object>>() {
+                    });
+            Object exp = claims.get("exp");
+            if (exp instanceof Number n && n.longValue() < Instant.now().getEpochSecond()) {
+                throw new InvalidTokenException("Token 已过期");
+            }
+            return claims;
+        } catch (InvalidTokenException ex) {
+            throw ex;
+        } catch (Exception ex) {
+            throw new InvalidTokenException("Token 解析失败", ex);
+        }
+    }
+
+    private String sign(Map<String, Object> claims) {
+        try {
+            String headerJson = "{\"alg\":\"HS256\",\"typ\":\"JWT\"}";
+            String header = B64.encodeToString(headerJson.getBytes(StandardCharsets.UTF_8));
+            byte[] payloadBytes = mapper.writeValueAsBytes(claims);
+            String payload = B64.encodeToString(payloadBytes);
+            String signingInput = header + "." + payload;
+            String signature = B64.encodeToString(hmac(signingInput.getBytes(StandardCharsets.US_ASCII)));
+            return signingInput + "." + signature;
+        } catch (Exception ex) {
+            throw new IllegalStateException("Token 签发失败", ex);
+        }
+    }
+
+    private byte[] hmac(byte[] data) {
+        try {
+            Mac mac = Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(keyBytes, "HmacSHA256"));
+            return mac.doFinal(data);
+        } catch (Exception ex) {
+            throw new IllegalStateException("HMAC 计算失败", ex);
+        }
+    }
+}

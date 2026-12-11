@@ -1,0 +1,87 @@
+# RuiLog（瑞行·日志 Java 版）
+
+与 Python 版（`../services`）功能对齐的 Java 重构工程。**源码只在宿主机，编译与运行全部在容器内完成**，与 Python 版的交付逻辑一致：Dockerfile 内部构建 → 打镜像 → 本地 k8s / 现场 k8s 用同一套清单。
+
+## 技术栈
+
+| 项 | 选型 | 说明 |
+|---|---|---|
+| 运行时 | JDK 17 (Temurin) | 现场/测试环境以 Java 为主，运维成熟 |
+| 框架 | Spring Boot 3.2.5 | Web / Validation / Actuator |
+| 构建 | Maven 3.9 + 阿里云镜像 | 构建阶段在 `maven:3.9-eclipse-temurin-17` 容器内 |
+| 数据库 | GaussDB（gsjdbc4） | **驱动原生支持认证码 10/12，不再需要 `ruilog-gaussdb-proxy`** |
+| ORM | MyBatis-Plus | 复杂 SQL 用 XML，简单 CRUD 用 Wrapper |
+| 前端 | 沿用现有 Vue（`../frontend`） | API 契约冻结，前端代码零改动 |
+
+## 交付形态（与 Python 版一致）
+
+- **只有一个后端镜像**：`ruilog-java/backend:<tag>`，内含全部服务 jar（`/app/services/ruilog-<服务>.jar`）。
+- k8s 里各服务是不同的 Deployment/Service，用 `SERVICE_NAME` 选择启动项，**不是每个服务一个镜像**。
+- **前端仍是一个镜像**，上线经 nginx 反向代理，前端代码零改动。
+- 代码侧仍是**每个服务一个 Maven 模块**，互不合并；只是构建产物打进同一个镜像。
+
+## 与 Python 版的关键差异
+
+1. **代理下线**：Python 版的 `gaussdb_proxy` 是为了让 psycopg2 能过 GaussDB 私有认证而写的中间层，也是本次现场故障的根源。Java 侧用官方 `gsjdbc4.jar` 直连，认证由驱动完成，代理、TLS 双跳、PBKDF2 偏移解析全部消失。
+2. **服务拓扑不变**：仍是 8 个服务，端口统一 8000，Service 名称、路径、返回结构保持不变。
+3. **部署清单同构**：沿用 `deploy/manifests` 的结构，只替换镜像与去掉代理段。
+
+## 目录
+
+```
+RuiLog/
+├── pom.xml                     # 父 POM（版本、依赖管理）
+├── settings.xml                # 容器内 Maven 镜像配置
+├── gsjdbc4.jar                 # 华为 GaussDB JDBC 驱动
+├── ruilog-common/              # 统一异常、分页、JWT、口令、数据源
+├── ruilog-auth-service/        # 登录 / JWT / 当前用户
+├── ruilog-system-service/      # 系统管理
+├── Dockerfile.backend          # 单后端镜像（多服务，SERVICE_NAME 选择）
+├── docker-entrypoint.sh        # 入口：选服务 + 选驱动
+└── docs/                       # 迁移计划、接口对照
+```
+
+## 本地构建与运行（不在宿主机装 JDK/Maven）
+
+```bash
+# 构建单后端镜像（容器内编译全部模块）
+cd RuiLog
+docker build -f Dockerfile.backend -t ruilog-java/backend:0.2.0 .
+
+# 同一个镜像，SERVICE_NAME 决定跑哪个服务
+docker run -d -p 18011:8000 -e SERVICE_NAME=auth-service ruilog-java/backend:0.2.0
+curl -s localhost:18011/health
+
+docker run -d -p 18012:8000 -e SERVICE_NAME=system-service ruilog-java/backend:0.2.0
+curl -s localhost:18012/health
+```
+
+跑进本地 k8s 时，与 Python 版一样需要先把镜像导入 `desktop-control-plane` 的 containerd：
+
+```bash
+docker save ruilog-java/backend:0.2.0 \
+  | docker exec -i desktop-control-plane ctr -n k8s.io images import -
+```
+
+## 迁移进度
+
+| 服务 | 端点数 | 状态 |
+|---|---|---|
+| auth-service | 7 | ✅ 已完成，本地登录/鉴权链路验证通过 |
+| system-service | 37 | ✅ 已完成，36 个端点本地实测通过（健康/用户/租户/角色/参数/审计/存储/自监测），ES 相关端点依赖缺失时按 503 如实降级 |
+| ingest-service | 18 + 12 | ✅ 已完成，本地实测通过（写入→ES、自动发现、解析管线预览/重放、数据源 CRUD、主机台账、安全审计） |
+| search-service | 9 | ✅ 已完成，本地实测通过（列表检索/直方图/PPL 统计与租户维度改写/上下文/保存视图/租户越权拦截/检索指标写 ES） |
+| 其余 4 个服务 | 46 | 待启动 |
+
+详见 `docs/迁移计划.md`。
+
+### 驱动策略（重要）
+
+GaussDB 驱动 `gsjdbc4` 与标准 PostgreSQL 驱动 **不进 fat jar**，运行时按 `DB_FLAVOR` 外挂：
+
+- `DB_FLAVOR=gaussdb` → `/app/ext/gaussdb`（gsjdbc4，支持认证码 10/12）
+- 其他（polardb / 本地 PG） → `/app/ext/postgres`（标准 pgjdbc）
+
+这样同一镜像既能连 GaussDB，也能在本地用 PostgreSQL 验证；镜像启动日志会打印 `[ruilog] driver=...`。
+
+注意：父 POM 已用 `excludeGroupIds` 明确把 `com.huawei.gaussdb` 排除出所有 fat jar（spring-boot repackage 默认会把 provided 依赖也打进去）。否则本地跑 PostgreSQL 时 gsjdbc4 会抢先接管 `jdbc:postgresql://`，表现为 `Protocol error. Session setup failed.`

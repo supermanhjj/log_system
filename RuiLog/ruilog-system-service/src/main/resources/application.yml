@@ -1,0 +1,25 @@
+server:
+  port: ${SERVER_PORT:8000}
+  shutdown: graceful
+
+spring:
+  application:
+    name: ruilog-system-service
+  jackson:
+    # 不做 null 裁剪：Python 版接口里 null 字段是契约的一部分（前端按 key 判断）
+    default-property-inclusion: always
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+  endpoint:
+    health:
+      probes:
+        enabled: true
+
+logging:
+  level:
+    root: INFO
+    com.nari.ruilog: INFO

@@ -1,0 +1,419 @@
+package com.nari.ruilog.ingest.mq;
+
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Properties;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import org.apache.kafka.clients.producer.KafkaProducer;
+import org.apache.kafka.clients.producer.ProducerConfig;
+import org.apache.kafka.clients.producer.ProducerRecord;
+import org.apache.kafka.common.serialization.StringSerializer;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.stereotype.Component;
+
+import com.nari.ruilog.ingest.Env;
+import com.nari.ruilog.ingest.schema.LogSchema;
+import com.nari.ruilog.ingest.util.Json;
+
+/**
+ * MQ 多协议写入层（Python mq_writer / kafka_writer / mq_activemq / mq_rocketmq 的合并实现）。
+ *
+ * <p>现场/云平台给的消息中间件不统一——阿里云是 RocketMQ，华为云是 Kafka(DMS)
+ * 或 ActiveMQ。业务代码只认 MQ_TYPE，切产品不改一行写入逻辑。
+ *
+ * <p>写入模式由 INGEST_STORAGE_MODE 控制：direct 仅写 ES；dual 双写；kafka 仅写 MQ
+ * （由内置消费端或 Flink 回写 ES/CH）。
+ */
+@Component
+public class MqRouter {
+
+    private static final Logger log = LoggerFactory.getLogger(MqRouter.class);
+
+    public static final String TOPIC_RAW = Env.get("KAFKA_TOPIC_RAW", "ruilog.logs.raw");
+    public static final String KAFKA_BROKER = Env.get("KAFKA_BROKER", "kafka:9092");
+    public static final String MQ_TYPE = Env.get("MQ_TYPE", "kafka").toLowerCase(Locale.ROOT);
+    public static final String ROCKETMQ_NAMESRV = Env.get("ROCKETMQ_NAMESRV", "rmqnamesrv:9876");
+    public static final String ROCKETMQ_GROUP = Env.get("ROCKETMQ_GROUP", "ruilog-ingest");
+    public static final String ROCKETMQ_TOPIC = Env.get("ROCKETMQ_TOPIC", normalizeTopic(TOPIC_RAW));
+    public static final String ACTIVEMQ_QUEUE = Env.first("ACTIVEMQ_QUEUE").isEmpty()
+            ? TOPIC_RAW : Env.get("ACTIVEMQ_QUEUE", TOPIC_RAW);
+    public static final String ACTIVEMQ_HOST = Env.get("ACTIVEMQ_HOST", "activemq");
+    public static final int ACTIVEMQ_PORT = Env.getInt("ACTIVEMQ_PORT", 61613);
+    public static final String ACTIVEMQ_USER = Env.get("ACTIVEMQ_USER", "admin");
+    public static final String ACTIVEMQ_PASSWORD = Env.get("ACTIVEMQ_PASSWORD", "admin");
+    public static final String ACTIVEMQ_DEST_TYPE = Env.get("ACTIVEMQ_DEST_TYPE", "queue").toLowerCase(Locale.ROOT);
+    public static final boolean ACTIVEMQ_PERSISTENT = Env.flag("ACTIVEMQ_PERSISTENT", true);
+
+    private static final String STORAGE_MODE = Env.get("INGEST_STORAGE_MODE", "dual").toLowerCase(Locale.ROOT);
+
+    private final Object kafkaLock = new Object();
+    private volatile KafkaProducer<String, String> producer;
+    private volatile String lastError;
+    private final AtomicInteger delivered = new AtomicInteger();
+    private final AtomicInteger failed = new AtomicInteger();
+
+    private final Object rocketLock = new Object();
+    private volatile org.apache.rocketmq.client.producer.DefaultMQProducer rocketProducer;
+
+    private final Object stompLock = new Object();
+    private volatile StompConnection stomp;
+
+    public static String normalizeTopic(String topic) {
+        return (topic == null ? "" : topic).replace('.', '-');
+    }
+
+    /** 账面模式：direct / dual / kafka。 */
+    public String mode() {
+        return List.of("direct", "dual", "kafka").contains(STORAGE_MODE) ? STORAGE_MODE : "dual";
+    }
+
+    public boolean useKafka() {
+        return List.of("dual", "kafka").contains(mode());
+    }
+
+    public boolean useOpensearch() {
+        return List.of("direct", "dual").contains(mode());
+    }
+
+    public String backend() {
+        return switch (MQ_TYPE) {
+            case "rocketmq" -> "rocketmq";
+            case "activemq" -> "activemq";
+            default -> "kafka";
+        };
+    }
+
+    public String topicFor() {
+        return switch (backend()) {
+            case "rocketmq" -> ROCKETMQ_TOPIC;
+            case "activemq" -> ACTIVEMQ_QUEUE;
+            default -> TOPIC_RAW;
+        };
+    }
+
+    /** 确定性事件 ID：与 CH / 消费端同口径，保证三处可对齐去重。 */
+    public static String eventId(Map<String, Object> d, int seq) {
+        Object eid = d.get("_event_id") != null ? d.get("_event_id") : d.get("event_id");
+        if (eid != null && !"".equals(eid)) {
+            return String.valueOf(eid);
+        }
+        StringBuilder raw = new StringBuilder();
+        for (String k : List.of("tenant_id", "@timestamp", "traceId", "source", "host", "raw", "message")) {
+            raw.append(LogSchema.str(d.get(k))).append('|');
+        }
+        raw.append(seq);
+        return sha1(raw.toString());
+    }
+
+    public static String sha1(String text) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-1");
+            byte[] digest = md.digest(text.getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder();
+            for (byte b : digest) {
+                sb.append(String.format("%02x", b));
+            }
+            return sb.toString();
+        } catch (Exception ex) {
+            throw new IllegalStateException("SHA1 计算失败", ex);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 发布
+    // ------------------------------------------------------------------
+    public int publish(List<Map<String, Object>> docs, String tenant) {
+        if (docs == null || docs.isEmpty()) {
+            return 0;
+        }
+        return switch (backend()) {
+            case "rocketmq" -> publishRocket(docs, tenant);
+            case "activemq" -> publishStomp(docs, tenant);
+            default -> publishKafka(docs, tenant);
+        };
+    }
+
+    private KafkaProducer<String, String> kafkaProducer() {
+        if (producer != null) {
+            return producer;
+        }
+        synchronized (kafkaLock) {
+            if (producer != null) {
+                return producer;
+            }
+            Properties props = new Properties();
+            props.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, KAFKA_BROKER);
+            props.put(ProducerConfig.ENABLE_IDEMPOTENCE_CONFIG, "true");
+            props.put(ProducerConfig.ACKS_CONFIG, "all");
+            props.put(ProducerConfig.RETRIES_CONFIG, "5");
+            props.put(ProducerConfig.LINGER_MS_CONFIG, "20");
+            props.put(ProducerConfig.BATCH_SIZE_CONFIG, "163840");
+            props.put(ProducerConfig.COMPRESSION_TYPE_CONFIG, "gzip");
+            props.put(ProducerConfig.DELIVERY_TIMEOUT_MS_CONFIG, "15000");
+            props.put(ProducerConfig.REQUEST_TIMEOUT_MS_CONFIG, "10000");
+            props.put(ProducerConfig.CLIENT_ID_CONFIG, "ruilog-ingest");
+            props.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer.class.getName());
+            props.put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, StringSerializer.class.getName());
+
+            String proto = Env.get("KAFKA_SECURITY_PROTOCOL", "PLAINTEXT").toUpperCase(Locale.ROOT);
+            props.put("security.protocol", proto);
+            if (List.of("SASL_PLAINTEXT", "SASL_SSL").contains(proto)) {
+                String mech = Env.get("KAFKA_SASL_MECHANISM", "PLAIN").toUpperCase(Locale.ROOT);
+                props.put("sasl.mechanism", mech);
+                String user = Env.get("KAFKA_SASL_USERNAME", "");
+                String pwd = Env.get("KAFKA_SASL_PASSWORD", "");
+                String loginModule = "SCRAM".equals(mech)
+                        ? "org.apache.kafka.common.security.scram.ScramLoginModule"
+                        : "org.apache.kafka.common.security.plain.PlainLoginModule";
+                props.put("sasl.jaas.config", loginModule + " required username=\"" + user
+                        + "\" password=\"" + pwd + "\";");
+            }
+            if (List.of("SSL", "SASL_SSL").contains(proto)) {
+                props.put("ssl.endpoint.identification.algorithm",
+                        Env.get("KAFKA_SSL_ENDPOINT_IDENTIFICATION_ALGORITHM", ""));
+            }
+            try {
+                KafkaProducer<String, String> created = new KafkaProducer<>(props);
+                created.partitionsFor(TOPIC_RAW);
+                producer = created;
+                lastError = null;
+                return created;
+            } catch (RuntimeException ex) {
+                lastError = ex.getClass().getSimpleName() + ": " + ex.getMessage();
+                throw new IllegalStateException("kafka producer unavailable: " + lastError, ex);
+            }
+        }
+    }
+
+    private int publishKafka(List<Map<String, Object>> docs, String tenant) {
+        if (tenant == null || tenant.isEmpty()) {
+            throw new IllegalArgumentException("Kafka 写入需要明确的租户编码（无法归属的记录应在入口拒收）");
+        }
+        KafkaProducer<String, String> p = kafkaProducer();
+        AtomicInteger ok = new AtomicInteger();
+        AtomicInteger fail = new AtomicInteger();
+        List<String> errors = new ArrayList<>();
+        int seq = 0;
+        for (Map<String, Object> d : docs) {
+            Map<String, Object> payload = new LinkedHashMap<>(d);
+            payload.put("event_id", eventId(d, seq++));
+            p.send(new ProducerRecord<>(TOPIC_RAW, tenant, Json.write(payload)), (meta, ex) -> {
+                if (ex != null) {
+                    fail.incrementAndGet();
+                    if (errors.size() < 3) {
+                        errors.add(ex.getMessage());
+                    }
+                } else {
+                    ok.incrementAndGet();
+                }
+            });
+        }
+        p.flush();
+        delivered.addAndGet(ok.get());
+        failed.addAndGet(fail.get());
+        if (fail.get() > 0 || ok.get() < docs.size()) {
+            throw new IllegalStateException("kafka publish partial failure: " + ok.get() + "/" + docs.size()
+                    + " fail=" + fail.get() + " err=" + (errors.isEmpty() ? "-" : errors.get(0)));
+        }
+        return ok.get();
+    }
+
+    private org.apache.rocketmq.client.producer.DefaultMQProducer rocket() {
+        if (rocketProducer != null) {
+            return rocketProducer;
+        }
+        synchronized (rocketLock) {
+            if (rocketProducer != null) {
+                return rocketProducer;
+            }
+            try {
+                org.apache.rocketmq.client.producer.DefaultMQProducer created =
+                        new org.apache.rocketmq.client.producer.DefaultMQProducer(ROCKETMQ_GROUP);
+                created.setNamesrvAddr(ROCKETMQ_NAMESRV);
+                created.setSendMsgTimeout(10000);
+                created.start();
+                rocketProducer = created;
+                return created;
+            } catch (Exception ex) {
+                throw new IllegalStateException("rocketmq producer unavailable: "
+                        + ex.getClass().getSimpleName() + ": " + ex.getMessage(), ex);
+            }
+        }
+    }
+
+    private int publishRocket(List<Map<String, Object>> docs, String tenant) {
+        org.apache.rocketmq.client.producer.DefaultMQProducer p = rocket();
+        int seq = 0;
+        for (Map<String, Object> d : docs) {
+            Map<String, Object> payload = new LinkedHashMap<>(d);
+            payload.putIfAbsent("event_id", eventId(d, seq));
+            seq++;
+            org.apache.rocketmq.common.message.Message msg = new org.apache.rocketmq.common.message.Message(
+                    ROCKETMQ_TOPIC, Json.write(payload).getBytes(StandardCharsets.UTF_8));
+            msg.setKeys(tenant);
+            try {
+                p.send(msg);
+            } catch (Exception ex) {
+                throw new IllegalStateException("rocketmq 写入失败：" + ex.getClass().getSimpleName()
+                        + ": " + ex.getMessage(), ex);
+            }
+        }
+        return docs.size();
+    }
+
+    public static String stompDestination() {
+        return ("topic".equals(ACTIVEMQ_DEST_TYPE) ? "/topic/" : "/queue/") + ACTIVEMQ_QUEUE;
+    }
+
+    private StompConnection stompConnection() {
+        if (stomp != null) {
+            return stomp;
+        }
+        synchronized (stompLock) {
+            if (stomp != null) {
+                return stomp;
+            }
+            try {
+                stomp = new StompConnection(ACTIVEMQ_HOST, ACTIVEMQ_PORT,
+                        ACTIVEMQ_USER, ACTIVEMQ_PASSWORD, 8000);
+                return stomp;
+            } catch (IOException ex) {
+                throw new IllegalStateException("activemq 连接失败：" + ex.getMessage(), ex);
+            }
+        }
+    }
+
+    private void dropStomp() {
+        synchronized (stompLock) {
+            if (stomp != null) {
+                stomp.close();
+                stomp = null;
+            }
+        }
+    }
+
+    private int publishStomp(List<Map<String, Object>> docs, String tenant) {
+        StompConnection conn = stompConnection();
+        String dest = stompDestination();
+        String runId = UUID.randomUUID().toString().substring(0, 8);
+        List<String> receipts = new ArrayList<>();
+        try {
+            int i = 0;
+            for (Map<String, Object> d : docs) {
+                Map<String, Object> payload = new LinkedHashMap<>(d);
+                payload.putIfAbsent("event_id", eventId(d, i));
+                String body = Json.write(payload);
+                String rid = "ruilog-" + runId + "-" + (i++);
+                receipts.add(rid);
+                conn.send(dest, body, ACTIVEMQ_PERSISTENT, "application/json", rid, tenant);
+            }
+            // 等回执：broker 收到几条就回几个 RECEIPT，未确认的不算写入成功
+            int expected = receipts.size();
+            int got = 0;
+            long deadline = System.currentTimeMillis()
+                    + (long) (Env.getDouble("ACTIVEMQ_RECEIPT_TIMEOUT", 8) * 1000);
+            conn.setTimeout(1500);
+            while (got < expected && System.currentTimeMillis() < deadline) {
+                try {
+                    StompConnection.Frame frame = conn.readFrame();
+                    if ("RECEIPT".equals(frame.command())) {
+                        got++;
+                    } else if ("ERROR".equals(frame.command())) {
+                        throw new IllegalStateException("ActiveMQ 返回错误："
+                                + frame.headers().getOrDefault("message", ""));
+                    }
+                } catch (java.net.SocketTimeoutException ex) {
+                    // 继续等
+                }
+            }
+            if (got < expected) {
+                throw new IllegalStateException("ActiveMQ 写入未确认：未收到 " + (expected - got)
+                        + "/" + expected + " 条 broker 回执");
+            }
+            return expected;
+        } catch (IOException | RuntimeException ex) {
+            dropStomp();
+            if (ex instanceof IllegalStateException ise) {
+                throw ise;
+            }
+            throw new IllegalStateException("ActiveMQ 写入失败：" + ex.getMessage(), ex);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 健康
+    // ------------------------------------------------------------------
+    public Map<String, Object> health() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        switch (backend()) {
+            case "rocketmq" -> {
+                out.put("backend", "rocketmq");
+                out.put("namesrv", ROCKETMQ_NAMESRV);
+                out.put("topic", ROCKETMQ_TOPIC);
+                out.put("ok", rocketReachable());
+            }
+            case "activemq" -> {
+                out.put("backend", "activemq");
+                out.put("host", ACTIVEMQ_HOST);
+                out.put("port", ACTIVEMQ_PORT);
+                out.put("queue", ACTIVEMQ_QUEUE);
+                out.put("destinationType", ACTIVEMQ_DEST_TYPE);
+                long started = System.currentTimeMillis();
+                boolean ok = tcpReachable(ACTIVEMQ_HOST, ACTIVEMQ_PORT, 2000);
+                out.put("ok", ok);
+                out.put("latencyMs", System.currentTimeMillis() - started);
+                if (!ok) {
+                    out.put("error", "TCP " + ACTIVEMQ_HOST + ":" + ACTIVEMQ_PORT + " 不可达");
+                }
+            }
+            default -> {
+                out.put("backend", "kafka");
+                out.put("enabled", useKafka());
+                out.put("mode", mode());
+                out.put("topic", TOPIC_RAW);
+                out.put("broker", KAFKA_BROKER);
+                out.put("securityProtocol", Env.get("KAFKA_SECURITY_PROTOCOL", "PLAINTEXT"));
+                out.put("connected", producer != null);
+                out.put("lastError", lastError);
+                out.put("delivered", delivered.get());
+                out.put("failed", failed.get());
+            }
+        }
+        return out;
+    }
+
+    private boolean rocketReachable() {
+        String host = ROCKETMQ_NAMESRV;
+        int port = 9876;
+        int idx = ROCKETMQ_NAMESRV.lastIndexOf(':');
+        if (idx > 0) {
+            host = ROCKETMQ_NAMESRV.substring(0, idx);
+            try {
+                port = Integer.parseInt(ROCKETMQ_NAMESRV.substring(idx + 1));
+            } catch (NumberFormatException ignored) {
+                port = 9876;
+            }
+        }
+        return tcpReachable(host, port, 1500);
+    }
+
+    public static boolean tcpReachable(String host, int port, int timeoutMs) {
+        try (Socket socket = new Socket()) {
+            socket.connect(new InetSocketAddress(host, port), timeoutMs);
+            return true;
+        } catch (IOException ex) {
+            return false;
+        }
+    }
+}
