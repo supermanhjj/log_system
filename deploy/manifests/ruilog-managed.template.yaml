@@ -397,7 +397,14 @@ metadata:
     app: ruilog-gaussdb-proxy
     app.kubernetes.io/part-of: ruilog
 spec:
-  replicas: 2
+  replicas: 1
+  strategy:
+    # 单副本 + 长连接：默认 25% 的 maxUnavailable 等于“先杀后建”，
+    # 发版期间会出现一段完全没有数据库入口的空窗。必须先起新 Pod 再杀旧 Pod。
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
   selector:
     matchLabels:
       app: ruilog-gaussdb-proxy
@@ -409,15 +416,6 @@ spec:
       securityContext:
         runAsUser: 1000
         runAsGroup: 1000
-      affinity:
-        podAntiAffinity:
-          preferredDuringSchedulingIgnoredDuringExecution:
-          - weight: 100
-            podAffinityTerm:
-              topologyKey: kubernetes.io/hostname
-              labelSelector:
-                matchLabels:
-                  app: ruilog-gaussdb-proxy
       containers:
       - name: gaussdb-proxy
         image: __REGISTRY__/ruilog-backend:__TAG__
@@ -449,34 +447,44 @@ spec:
           value: /etc/ruilog/tls/tls.key
         - name: GAUSSDB_PROXY_DEBUG
           value: "0"
+        # 上游建连超时：认证慢时让代理先放弃，避免连接挂着而业务已超时走人
+        - name: GAUSSDB_PROXY_CONNECT_TIMEOUT
+          value: "5"
+        # 并发连接上限：打满时快速失败，不再无限起线程把 Pod 拖死
+        - name: GAUSSDB_PROXY_MAX_CONN
+          value: "256"
+        # 单副本滚动/重启时先停止接新连接，给存量连接一点时间自然结束
+        lifecycle:
+          preStop:
+            exec:
+              command: ["sh", "-c", "sleep 15"]
         ports:
         - name: pg
           containerPort: 36543
+        # tcpSocket 探针：只探端口是否在听，毫秒级返回。原来的 python+TLS 探针要
+        # 起解释器再做握手，认证一慢就超时被杀，反过来把 Pod 推进 CrashLoop。
         readinessProbe:
-          exec:
-            command:
-            - python
-            - -c
-            - "import socket,struct,ssl;s=socket.create_connection(('127.0.0.1',36543),2);s.sendall(struct.pack('!II',8,80877103));assert s.recv(1)==b'S';c=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT);c.check_hostname=False;c.verify_mode=ssl.CERT_NONE;c.wrap_socket(s).close()"
+          tcpSocket:
+            port: 36543
           initialDelaySeconds: 3
           periodSeconds: 10
-          timeoutSeconds: 5
+          timeoutSeconds: 3
+          failureThreshold: 3
         livenessProbe:
-          exec:
-            command:
-            - python
-            - -c
-            - "import socket,struct,ssl;s=socket.create_connection(('127.0.0.1',36543),2);s.sendall(struct.pack('!II',8,80877103));assert s.recv(1)==b'S';c=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT);c.check_hostname=False;c.verify_mode=ssl.CERT_NONE;c.wrap_socket(s).close()"
+          tcpSocket:
+            port: 36543
           initialDelaySeconds: 15
           periodSeconds: 20
-          timeoutSeconds: 5
+          timeoutSeconds: 3
+          failureThreshold: 3
         resources:
+          # 认证是单线程密码学计算（PBKDF2），50m 的 requests 等于让它排队
           requests:
-            cpu: 50m
-            memory: 64Mi
-          limits:
             cpu: 500m
             memory: 256Mi
+          limits:
+            cpu: "1"
+            memory: 512Mi
         volumeMounts:
         - name: tls
           mountPath: /etc/ruilog/tls

@@ -13,9 +13,12 @@ JSON_CONTAINS 处理包含判断。
 from __future__ import annotations
 
 import json
+import logging
 import os
+import random
 import re
 import threading
+import time
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 from urllib.parse import parse_qsl, unquote, urlparse
 
@@ -48,6 +51,30 @@ _SCHEMA_LOCK = "ruilog_schema_mysql"
 _schema_ready = False
 _schema_lock = threading.Lock()
 _SCHEMA_PATH = os.path.join(os.path.dirname(__file__), "ruilog_schema_mysql.sql")
+
+_LOG = logging.getLogger("ruilog.db")
+
+# 连接超时可配：经 GaussDB 认证代理时，一次连接要额外付上游 TLS + 私有认证，
+# 写死 5 秒会把“认证慢一点”直接变成“服务起不来”。默认仍 5 秒，现场可调。
+CONNECT_TIMEOUT = float(
+    os.getenv("RUILOG_DB_CONNECT_TIMEOUT")
+    or os.getenv("GAUSSDB_CONNECT_TIMEOUT")
+    or "5"
+)
+# 云上负载均衡会静默回收空闲长连接，没有保活的话第一条查询必然失败再重连。
+KEEPALIVE_KWARGS = {
+    "keepalives": 1,
+    "keepalives_idle": int(os.getenv("RUILOG_DB_KEEPALIVES_IDLE", "30")),
+    "keepalives_interval": int(os.getenv("RUILOG_DB_KEEPALIVES_INTERVAL", "10")),
+    "keepalives_count": int(os.getenv("RUILOG_DB_KEEPALIVES_COUNT", "3")),
+}
+
+# 连接失败熔断：10 个服务进程各有 1 条长连接，裸重试会让一次抖动变成
+# “每秒 N 次认证”的风暴。连续失败后按 2/4/8/15 秒退避，窗口内直接快速失败。
+_BREAKER: Dict[str, Dict[str, Any]] = {}
+_BREAKER_LOCK = threading.Lock()
+_BREAKER_MAX_WAIT = 15.0
+_CONNECTED_ONCE = set()
 
 
 def dialect() -> str:
@@ -255,6 +282,61 @@ class CompatConnection:
         self.raw.close()
 
 
+def _is_conn_error(exc: BaseException) -> bool:
+    """连接类错误才值得重建连接；SQL 写错（ProgrammingError）不该触发重连。"""
+    if psycopg2 is not None and isinstance(
+            exc, (psycopg2.OperationalError, psycopg2.InterfaceError)):
+        return True
+    if pymysql is not None and isinstance(exc, (pymysql.err.OperationalError, pymysql.err.InterfaceError)):
+        return True
+    return False
+
+
+def _breaker_gate(service: str) -> None:
+    """熔断窗口内直接失败，避免 N 个服务同频重试把代理和库一起打崩。"""
+    now = time.time()
+    with _BREAKER_LOCK:
+        state = _BREAKER.get(service)
+    if not state:
+        return
+    remain = state["until"] - now
+    if remain <= 0:
+        return
+    msg = (f"{service}: 数据库连接连续失败 {state['fails']} 次，"
+           f"{remain:.0f} 秒内快速失败（上次：{state['last']}）")
+    if psycopg2 is not None:
+        raise psycopg2.OperationalError(msg)
+    raise RuntimeError(msg)
+
+
+def _breaker_ok(service: str) -> None:
+    with _BREAKER_LOCK:
+        _BREAKER.pop(service, None)
+
+
+def _breaker_fail(service: str, exc: BaseException) -> None:
+    with _BREAKER_LOCK:
+        state = _BREAKER.get(service) or {"fails": 0, "until": 0.0, "last": ""}
+        state["fails"] += 1
+        wait = min(2.0 ** state["fails"], _BREAKER_MAX_WAIT)
+        wait *= 0.8 + random.random() * 0.4          # ±20% 抖动，避免多服务锁步
+        state["until"] = time.time() + wait
+        state["last"] = f"{type(exc).__name__}: {exc}"[:200]
+        _BREAKER[service] = state
+        fails = state["fails"]
+    _LOG.warning("%s: 数据库连接失败（第 %d 次），%.0f 秒内不再重试：%s",
+                 service, fails, wait, state["last"])
+
+
+def _invalidate(conn: "CompatConnection", reason: BaseException) -> None:
+    """连接已坏：主动关掉，让上层 pg_conn() 下次重建。"""
+    try:
+        conn.raw.close()
+    except Exception:                                  # noqa: BLE001 - 关不掉也要继续抛原异常
+        pass
+    _LOG.warning("数据库连接已作废（%s），下次调用将重建", type(reason).__name__)
+
+
 def connect(service: str = "ruilog", pg_dsn: Optional[str] = None, *, ensure_schema: bool = True) -> CompatConnection:
     """建立连接。MySQL 首次连接会幂等执行全量 schema。"""
     if is_mysql():
@@ -275,7 +357,27 @@ def connect(service: str = "ruilog", pg_dsn: Optional[str] = None, *, ensure_sch
 
     if psycopg2 is None:
         raise RuntimeError("当前是 PostgreSQL 方言但未安装 psycopg2")
-    raw = psycopg2.connect(pg_dsn or _pg_dsn(service), connect_timeout=5)
+    _breaker_gate(service)
+    # 用关键字参数注入，不拼 DSN 字符串：URI 与 key=value 两种写法都不会被破坏，
+    # 也不会和 DSN 里已有的 application_name 冲突（关键字优先）。
+    kwargs = {
+        "connect_timeout": int(CONNECT_TIMEOUT),
+        "application_name": f"ruilog-{service}",
+        **KEEPALIVE_KWARGS,
+    }
+    started = time.time()
+    try:
+        raw = psycopg2.connect(pg_dsn or _pg_dsn(service), **kwargs)
+    except Exception as exc:                           # noqa: BLE001 - 统一记熔断后抛出
+        _breaker_fail(service, exc)
+        raise
+    _breaker_ok(service)
+    elapsed_ms = int((time.time() - started) * 1000)
+    if service not in _CONNECTED_ONCE:
+        _CONNECTED_ONCE.add(service)
+        _LOG.info("%s: 数据库连接建立（%d ms）", service, elapsed_ms)
+    elif elapsed_ms >= 1000:
+        _LOG.info("%s: 数据库重连完成（%d ms）", service, elapsed_ms)
     raw.autocommit = True
     return CompatConnection(raw, POSTGRES)
 
@@ -588,6 +690,10 @@ def query(sql: str, params: Sequence[Any] = (), *, service: str = "ruilog",
             with _dict_cursor(conn) as cur:
                 cur.execute(stmt, new_params)
                 return _fetch_all(cur)
+    except Exception as exc:                           # noqa: BLE001 - 分类后原样抛出
+        if _is_conn_error(exc):
+            _invalidate(conn, exc)
+        raise
     finally:
         if own:
             conn.close()
@@ -609,6 +715,10 @@ def execute(sql: str, params: Sequence[Any] = (), *, service: str = "ruilog",
             stmt, new_params = adapt_sql(sql, params)
             with conn.cursor() as cur:
                 cur.execute(stmt, new_params)
+    except Exception as exc:                           # noqa: BLE001 - 分类后原样抛出
+        if _is_conn_error(exc):
+            _invalidate(conn, exc)
+        raise
     finally:
         if own:
             conn.close()
