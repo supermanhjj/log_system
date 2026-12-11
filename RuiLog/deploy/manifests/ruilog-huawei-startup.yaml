@@ -1,0 +1,983 @@
+# 瑞行·日志 Java 版 华为云 CCE 启动清单
+# 适用：CCE + GaussDB（PG 兼容）+ 华为云 CSS Elasticsearch 8.x + Kafka / ActiveMQ
+# 对象：1 ConfigMap + 1 Secret + 9 Service + 9 Deployment（8 服务 + 前端），无 PVC
+#
+# 上线前只需改两处：
+#   * 全局替换 <IMAGE_PREFIX> 与 <TAG>（缺省 ruilog-java）
+#   * 按现场填 <GAUSSDB_*> / <SEARCH_*> / <REDIS_*> / <MQ_*> 与 Secret 里的口令
+#
+# GaussDB 直连说明：Java 版用 gsjdbc4 原生完成私有认证码握手，
+# 因此 GAUSSDB_HOST/PORT 填数据库真实地址，端口一般是 8000（不是代理的 36543）。
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ruilog-env
+  namespace: ruilog-managed
+  labels:
+    app.kubernetes.io/part-of: ruilog
+data:
+  # 时区
+  TZ: "Asia/Shanghai"
+  # 留空自动取 Pod 的 /etc/resolv.conf；集群 DNS 固定地址时才显式填
+  NGINX_RESOLVER: ""
+  # 平台自身租户 code
+  PLATFORM_TENANT: "log-system"
+  # gaussdb=华为云 GaussDB（直连，原生驱动走私有认证码）；polardb=标准 PostgreSQL 协议
+  DB_FLAVOR: "<DB_FLAVOR>"
+  # GaussDB 真实地址（Java 版直连，不再经认证代理）
+  GAUSSDB_HOST: "<GAUSSDB_HOST>"
+  GAUSSDB_PORT: "<GAUSSDB_PORT>"
+  GAUSSDB_USER: "<GAUSSDB_USER>"
+  GAUSSDB_DB: "<GAUSSDB_DB>"
+  # require=加密不校链；verify-full=校链
+  GAUSSDB_SSLMODE: "<GAUSSDB_SSLMODE>"
+  # DB_FLAVOR=polardb 时生效，其余留空
+  POLARDB_HOST: "<POLARDB_HOST>"
+  POLARDB_PORT: "<POLARDB_PORT>"
+  POLARDB_USER: "<POLARDB_USER>"
+  POLARDB_DB: "<POLARDB_DB>"
+  POLARDB_SSLMODE: "<POLARDB_SSLMODE>"
+  # 每服务连接池上限
+  DB_POOL_MAX: "10"
+  DB_POOL_MIN: "1"
+  # ES 8.x 地址，带协议与端口
+  SEARCH_URL: "<SEARCH_URL>"
+  SEARCH_USER: "<SEARCH_USER>"
+  # 自签证书或内网 HTTP 时填 true
+  SEARCH_INSECURE: "<SEARCH_INSECURE>"
+  # 单次请求超时（秒）
+  SEARCH_TIMEOUT: "30"
+  # 启动时就绪等待上限（秒）
+  SEARCH_READY_TIMEOUT: "60"
+  # 索引分片数
+  SEARCH_SHARDS: "<SEARCH_SHARDS>"
+  # 索引副本数
+  SEARCH_REPLICAS: "<SEARCH_REPLICAS>"
+  # 聚合引擎：es（默认）或 ch
+  AGG_ENGINE: "es"
+  # AGG_ENGINE=ch 时才需要
+  CLICKHOUSE_HTTP_URL: "<CLICKHOUSE_HTTP_URL>"
+  CLICKHOUSE_DB: "ruilog"
+  CLICKHOUSE_USER: "<CLICKHOUSE_USER>"
+  # 缓存：心跳计数、事件判定缓存
+  REDIS_HOST: "<REDIS_HOST>"
+  REDIS_PORT: "<REDIS_PORT>"
+  REDIS_DB: "0"
+  # kafka / rocketmq / activemq，三选一
+  MQ_TYPE: "<MQ_TYPE>"
+  ROCKETMQ_NAMESRV: "<ROCKETMQ_NAMESRV>"
+  ROCKETMQ_TOPIC: "ruilog.logs.raw"
+  ROCKETMQ_GROUP: "ruilog-ingest"
+  KAFKA_BROKER: "<KAFKA_BROKER>"
+  KAFKA_TOPIC_RAW: "ruilog.logs.raw"
+  # PLAINTEXT / SASL_SSL
+  KAFKA_SECURITY_PROTOCOL: "<KAFKA_SECURITY_PROTOCOL>"
+  KAFKA_SASL_MECHANISM: "<KAFKA_SASL_MECHANISM>"
+  KAFKA_SSL_CA_LOCATION: "<KAFKA_SSL_CA_LOCATION>"
+  ACTIVEMQ_HOST: "<ACTIVEMQ_HOST>"
+  ACTIVEMQ_PORT: "<ACTIVEMQ_PORT>"
+  ACTIVEMQ_QUEUE: "<ACTIVEMQ_QUEUE>"
+  # queue / topic
+  ACTIVEMQ_DEST_TYPE: "<ACTIVEMQ_DEST_TYPE>"
+  # kafka=网关写 MQ 再回写 ES；es=直写 ES；dual=两边都写
+  INGEST_STORAGE_MODE: "kafka"
+  # 0=关闭内置 MQ 消费端（只写不读，排障用）
+  MQ_CONSUMER_ENABLED: "1"
+  # 环境变量采集器凭证（逗号分隔，整串比对）。正式接入请用界面签发的台账凭证
+  INGEST_COLLECTOR_KEYS: ""
+  # 环境变量接入 key（k=租户，逗号分隔），仅兼容旧采集端
+  INGEST_API_KEYS: ""
+  # 单批最多条数
+  INGEST_MAX_BATCH: "500"
+  # 单条最大字节
+  INGEST_MAX_PAYLOAD: "1048576"
+  # ingest 反查采集端健康与台账
+  AGENT_SERVICE_URL: "http://agent-service:8000"
+  # 数据源静默巡检间隔
+  SOURCE_HEALTH_INTERVAL_SEC: "300"
+
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: ruilog-secret
+  namespace: ruilog-managed
+  labels:
+    app.kubernetes.io/part-of: ruilog
+type: Opaque
+# stringData 直接写明文，apply 前替换成现场口令；也可以改成 data + base64。
+stringData:
+  GAUSSDB_PASSWORD: "<GAUSSDB_PASSWORD>"
+  POLARDB_PASSWORD: "<POLARDB_PASSWORD>"
+  SEARCH_PASSWORD: "<SEARCH_PASSWORD>"
+  REDIS_PASSWORD: "<REDIS_PASSWORD>"
+  JWT_SECRET: "<JWT_SECRET>"
+  ACCESS_TOKEN_EXPIRE_MINUTES: "1440"
+  AUTH_SEED_ADMIN_PASSWORD: "<ADMIN_PASSWORD>"
+  CLICKHOUSE_PASSWORD: "<CLICKHOUSE_PASSWORD>"
+  ROCKETMQ_ACCESS_KEY: ""
+  ROCKETMQ_SECRET_KEY: ""
+  KAFKA_SASL_USERNAME: ""
+  KAFKA_SASL_PASSWORD: ""
+  ACTIVEMQ_USER: ""
+  ACTIVEMQ_PASSWORD: ""
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: auth-service
+  namespace: ruilog-managed
+  labels:
+    app.kubernetes.io/part-of: ruilog
+spec:
+  type: ClusterIP
+  selector:
+    app: auth-service
+  ports:
+    - name: http
+      port: 8000
+      targetPort: 8000
+      protocol: TCP
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: system-service
+  namespace: ruilog-managed
+  labels:
+    app.kubernetes.io/part-of: ruilog
+spec:
+  type: ClusterIP
+  selector:
+    app: system-service
+  ports:
+    - name: http
+      port: 8000
+      targetPort: 8000
+      protocol: TCP
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ingest-service
+  namespace: ruilog-managed
+  labels:
+    app.kubernetes.io/part-of: ruilog
+spec:
+  type: ClusterIP
+  selector:
+    app: ingest-service
+  ports:
+    - name: http
+      port: 8000
+      targetPort: 8000
+      protocol: TCP
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: search-service
+  namespace: ruilog-managed
+  labels:
+    app.kubernetes.io/part-of: ruilog
+spec:
+  type: ClusterIP
+  selector:
+    app: search-service
+  ports:
+    - name: http
+      port: 8000
+      targetPort: 8000
+      protocol: TCP
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: dashboard-service
+  namespace: ruilog-managed
+  labels:
+    app.kubernetes.io/part-of: ruilog
+spec:
+  type: ClusterIP
+  selector:
+    app: dashboard-service
+  ports:
+    - name: http
+      port: 8000
+      targetPort: 8000
+      protocol: TCP
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: alarm-service
+  namespace: ruilog-managed
+  labels:
+    app.kubernetes.io/part-of: ruilog
+spec:
+  type: ClusterIP
+  selector:
+    app: alarm-service
+  ports:
+    - name: http
+      port: 8000
+      targetPort: 8000
+      protocol: TCP
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ai-service
+  namespace: ruilog-managed
+  labels:
+    app.kubernetes.io/part-of: ruilog
+spec:
+  type: ClusterIP
+  selector:
+    app: ai-service
+  ports:
+    - name: http
+      port: 8000
+      targetPort: 8000
+      protocol: TCP
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: agent-service
+  namespace: ruilog-managed
+  labels:
+    app.kubernetes.io/part-of: ruilog
+spec:
+  type: ClusterIP
+  selector:
+    app: agent-service
+  ports:
+    - name: http
+      port: 8000
+      targetPort: 8000
+      protocol: TCP
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+  namespace: ruilog-managed
+  labels:
+    app.kubernetes.io/part-of: ruilog
+spec:
+  type: ClusterIP
+  selector:
+    app: web
+  ports:
+    - name: http
+      port: 80
+      targetPort: 80
+      protocol: TCP
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: auth-service
+  namespace: ruilog-managed
+  labels:
+    app: auth-service
+    app.kubernetes.io/part-of: ruilog
+  annotations:
+    ruilog.io/role: "鉴权与令牌签发"
+spec:
+  replicas: 1
+  # 单副本 + 长连接：先起新 Pod 再杀旧 Pod，避免发版出现无实例窗口
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app: auth-service
+  template:
+    metadata:
+      labels:
+        app: auth-service
+    spec:
+      containers:
+        - name: auth-service
+          image: '<IMAGE_PREFIX>/backend:<TAG>'
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8000
+              name: http
+          envFrom:
+            - configMapRef:
+                name: ruilog-env
+            - secretRef:
+                name: ruilog-secret
+          env:
+            # 同一个镜像靠这个变量选择启动哪个服务
+            - name: SERVICE_NAME
+              value: auth-service
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 20
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 6
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 90
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 1Gi
+          lifecycle:
+            preStop:
+              exec:
+                # 先摘流量再退出：graceful shutdown 会在 30s 内收尾在途请求
+                command: ["/bin/sh", "-c", "sleep 5"]
+      terminationGracePeriodSeconds: 40
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: system-service
+  namespace: ruilog-managed
+  labels:
+    app: system-service
+    app.kubernetes.io/part-of: ruilog
+  annotations:
+    ruilog.io/role: "系统管理、存储与自监测"
+spec:
+  replicas: 1
+  # 单副本 + 长连接：先起新 Pod 再杀旧 Pod，避免发版出现无实例窗口
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app: system-service
+  template:
+    metadata:
+      labels:
+        app: system-service
+    spec:
+      containers:
+        - name: system-service
+          image: '<IMAGE_PREFIX>/backend:<TAG>'
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8000
+              name: http
+          envFrom:
+            - configMapRef:
+                name: ruilog-env
+            - secretRef:
+                name: ruilog-secret
+          env:
+            # 同一个镜像靠这个变量选择启动哪个服务
+            - name: SERVICE_NAME
+              value: system-service
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 20
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 6
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 90
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 1Gi
+          lifecycle:
+            preStop:
+              exec:
+                # 先摘流量再退出：graceful shutdown 会在 30s 内收尾在途请求
+                command: ["/bin/sh", "-c", "sleep 5"]
+      terminationGracePeriodSeconds: 40
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ingest-service
+  namespace: ruilog-managed
+  labels:
+    app: ingest-service
+    app.kubernetes.io/part-of: ruilog
+  annotations:
+    ruilog.io/role: "日志接收、解析与入库"
+spec:
+  replicas: 1
+  # 单副本 + 长连接：先起新 Pod 再杀旧 Pod，避免发版出现无实例窗口
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app: ingest-service
+  template:
+    metadata:
+      labels:
+        app: ingest-service
+    spec:
+      containers:
+        - name: ingest-service
+          image: '<IMAGE_PREFIX>/backend:<TAG>'
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8000
+              name: http
+          envFrom:
+            - configMapRef:
+                name: ruilog-env
+            - secretRef:
+                name: ruilog-secret
+          env:
+            # 同一个镜像靠这个变量选择启动哪个服务
+            - name: SERVICE_NAME
+              value: ingest-service
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 20
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 6
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 90
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 1Gi
+          lifecycle:
+            preStop:
+              exec:
+                # 先摘流量再退出：graceful shutdown 会在 30s 内收尾在途请求
+                command: ["/bin/sh", "-c", "sleep 5"]
+      terminationGracePeriodSeconds: 40
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: search-service
+  namespace: ruilog-managed
+  labels:
+    app: search-service
+    app.kubernetes.io/part-of: ruilog
+  annotations:
+    ruilog.io/role: "日志检索与聚合"
+spec:
+  replicas: 1
+  # 单副本 + 长连接：先起新 Pod 再杀旧 Pod，避免发版出现无实例窗口
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app: search-service
+  template:
+    metadata:
+      labels:
+        app: search-service
+    spec:
+      containers:
+        - name: search-service
+          image: '<IMAGE_PREFIX>/backend:<TAG>'
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8000
+              name: http
+          envFrom:
+            - configMapRef:
+                name: ruilog-env
+            - secretRef:
+                name: ruilog-secret
+          env:
+            # 同一个镜像靠这个变量选择启动哪个服务
+            - name: SERVICE_NAME
+              value: search-service
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 20
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 6
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 90
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 1Gi
+          lifecycle:
+            preStop:
+              exec:
+                # 先摘流量再退出：graceful shutdown 会在 30s 内收尾在途请求
+                command: ["/bin/sh", "-c", "sleep 5"]
+      terminationGracePeriodSeconds: 40
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dashboard-service
+  namespace: ruilog-managed
+  labels:
+    app: dashboard-service
+    app.kubernetes.io/part-of: ruilog
+  annotations:
+    ruilog.io/role: "总览与看板取数"
+spec:
+  replicas: 1
+  # 单副本 + 长连接：先起新 Pod 再杀旧 Pod，避免发版出现无实例窗口
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app: dashboard-service
+  template:
+    metadata:
+      labels:
+        app: dashboard-service
+    spec:
+      containers:
+        - name: dashboard-service
+          image: '<IMAGE_PREFIX>/backend:<TAG>'
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8000
+              name: http
+          envFrom:
+            - configMapRef:
+                name: ruilog-env
+            - secretRef:
+                name: ruilog-secret
+          env:
+            # 同一个镜像靠这个变量选择启动哪个服务
+            - name: SERVICE_NAME
+              value: dashboard-service
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 20
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 6
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 90
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 1Gi
+          lifecycle:
+            preStop:
+              exec:
+                # 先摘流量再退出：graceful shutdown 会在 30s 内收尾在途请求
+                command: ["/bin/sh", "-c", "sleep 5"]
+      terminationGracePeriodSeconds: 40
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: alarm-service
+  namespace: ruilog-managed
+  labels:
+    app: alarm-service
+    app.kubernetes.io/part-of: ruilog
+  annotations:
+    ruilog.io/role: "告警规则与事件"
+spec:
+  replicas: 1
+  # 单副本 + 长连接：先起新 Pod 再杀旧 Pod，避免发版出现无实例窗口
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app: alarm-service
+  template:
+    metadata:
+      labels:
+        app: alarm-service
+    spec:
+      containers:
+        - name: alarm-service
+          image: '<IMAGE_PREFIX>/backend:<TAG>'
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8000
+              name: http
+          envFrom:
+            - configMapRef:
+                name: ruilog-env
+            - secretRef:
+                name: ruilog-secret
+          env:
+            # 同一个镜像靠这个变量选择启动哪个服务
+            - name: SERVICE_NAME
+              value: alarm-service
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 20
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 6
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 90
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 1Gi
+          lifecycle:
+            preStop:
+              exec:
+                # 先摘流量再退出：graceful shutdown 会在 30s 内收尾在途请求
+                command: ["/bin/sh", "-c", "sleep 5"]
+      terminationGracePeriodSeconds: 40
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ai-service
+  namespace: ruilog-managed
+  labels:
+    app: ai-service
+    app.kubernetes.io/part-of: ruilog
+  annotations:
+    ruilog.io/role: "模型接入与 NL→PPL"
+spec:
+  replicas: 1
+  # 单副本 + 长连接：先起新 Pod 再杀旧 Pod，避免发版出现无实例窗口
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app: ai-service
+  template:
+    metadata:
+      labels:
+        app: ai-service
+    spec:
+      containers:
+        - name: ai-service
+          image: '<IMAGE_PREFIX>/backend:<TAG>'
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8000
+              name: http
+          envFrom:
+            - configMapRef:
+                name: ruilog-env
+            - secretRef:
+                name: ruilog-secret
+          env:
+            # 同一个镜像靠这个变量选择启动哪个服务
+            - name: SERVICE_NAME
+              value: ai-service
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 20
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 6
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 90
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 1Gi
+          lifecycle:
+            preStop:
+              exec:
+                # 先摘流量再退出：graceful shutdown 会在 30s 内收尾在途请求
+                command: ["/bin/sh", "-c", "sleep 5"]
+      terminationGracePeriodSeconds: 40
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: agent-service
+  namespace: ruilog-managed
+  labels:
+    app: agent-service
+    app.kubernetes.io/part-of: ruilog
+  annotations:
+    ruilog.io/role: "采集端心跳与配置下发"
+spec:
+  replicas: 1
+  # 单副本 + 长连接：先起新 Pod 再杀旧 Pod，避免发版出现无实例窗口
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app: agent-service
+  template:
+    metadata:
+      labels:
+        app: agent-service
+    spec:
+      containers:
+        - name: agent-service
+          image: '<IMAGE_PREFIX>/backend:<TAG>'
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8000
+              name: http
+          envFrom:
+            - configMapRef:
+                name: ruilog-env
+            - secretRef:
+                name: ruilog-secret
+          env:
+            # 同一个镜像靠这个变量选择启动哪个服务
+            - name: SERVICE_NAME
+              value: agent-service
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 20
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 6
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 90
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 1Gi
+          lifecycle:
+            preStop:
+              exec:
+                # 先摘流量再退出：graceful shutdown 会在 30s 内收尾在途请求
+                command: ["/bin/sh", "-c", "sleep 5"]
+      terminationGracePeriodSeconds: 40
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: ruilog-managed
+  labels:
+    app: web
+    app.kubernetes.io/part-of: ruilog
+spec:
+  replicas: 1
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      initContainers:
+        # 网关配置在启动时渲染：DNS 与命名空间来自运行期，换集群不重建镜像。
+        # 渲染脚本与模板都在后端镜像里（/app/config），因此这里也用后端镜像。
+        - name: render-nginx-conf
+          image: '<IMAGE_PREFIX>/backend:<TAG>'
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "/app/config/render-nginx.sh"]
+          envFrom:
+            - configMapRef:
+                name: ruilog-env
+          env:
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+          volumeMounts:
+            - name: nginx-conf-dir
+              mountPath: /etc/nginx/conf.d
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+      containers:
+        - name: web
+          image: '<IMAGE_PREFIX>/frontend:<TAG>'
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 80
+              name: http
+          readinessProbe:
+            httpGet:
+              path: /index.html
+              port: 80
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /index.html
+              port: 80
+            initialDelaySeconds: 30
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              cpu: 300m
+              memory: 256Mi
+          volumeMounts:
+            - name: nginx-conf-dir
+              mountPath: /etc/nginx/conf.d
+      volumes:
+        - name: nginx-conf-dir
+          emptyDir: {}

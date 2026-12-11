@@ -38,7 +38,12 @@ RuiLog/
 ├── ruilog-system-service/      # 系统管理
 ├── Dockerfile.backend          # 单后端镜像（多服务，SERVICE_NAME 选择）
 ├── docker-entrypoint.sh        # 入口：选服务 + 选驱动
-└── docs/                       # 迁移计划、接口对照
+├── deploy/                     # 交付形态：三套清单、网关模板、渲染与打包脚本
+│   ├── manifests/              # 华为云 CCE / 阿里云 ACK / 通用模板
+│   ├── release/                # 清单生成器、文档生成器、nginx 模板、web Dockerfile
+│   ├── scripts/                # 渲染 / 导入镜像 / 索引初始化 / 验收
+│   └── deploy.env.example      # 通用模板参数
+└── docs/                       # 迁移计划、部署手册、功能说明书
 ```
 
 ## 本地构建与运行（不在宿主机装 JDK/Maven）
@@ -56,12 +61,44 @@ docker run -d -p 18012:8000 -e SERVICE_NAME=system-service ruilog-java/backend:0
 curl -s localhost:18012/health
 ```
 
+镜像标签按交付版本走：`0.2.0-amd64` / `0.2.0-arm64`（与 Python 版一样按架构出两个 tag），
+本机可直接跑的那个用 `0.2.0`。
+
 跑进本地 k8s 时，与 Python 版一样需要先把镜像导入 `desktop-control-plane` 的 containerd：
 
 ```bash
 docker save ruilog-java/backend:0.2.0 \
   | docker exec -i desktop-control-plane ctr -n k8s.io images import -
 ```
+
+## 交付（P5）
+
+```bash
+# 1) 双架构后端镜像（arm64 在 M 系列本机构建，amd64 走 buildx 交叉构建）
+docker buildx build --platform linux/arm64 --load -t ruilog-java/backend:0.2.0-arm64 -f Dockerfile.backend .
+docker buildx build --platform linux/amd64 --load -t ruilog-java/backend:0.2.0-amd64 -f Dockerfile.backend .
+
+# 2) 前端镜像（构建上下文是仓库根，需要 frontend/dist）
+cd ..
+docker buildx build --platform linux/arm64 --load \
+  -f RuiLog/deploy/release/dockerfiles/web.Dockerfile -t ruilog-java/frontend:0.2.0-arm64 .
+docker buildx build --platform linux/amd64 --load \
+  -f RuiLog/deploy/release/dockerfiles/web.Dockerfile -t ruilog-java/frontend:0.2.0-amd64 .
+
+# 3) 三套清单与文档都由脚本生成，改一处重新生成
+python3 RuiLog/deploy/release/render-manifests.py
+python3 RuiLog/deploy/release/build-docs.py
+
+# 4) 本地 k8s 验证（独立命名空间，不影响 Python 版的 ruilog-managed）
+kubectl create ns ruilog-java
+docker save ruilog-java/backend:0.2.0-arm64 ruilog-java/frontend:0.2.0-arm64 \
+  | docker exec -i desktop-control-plane ctr -n k8s.io images import -
+#    用 deploy.env 渲染后把 namespace 换成 ruilog-java 再 apply
+sh deploy/scripts/00-render-platform.sh /tmp/rl-java.env
+sed 's/namespace: ruilog-managed/namespace: ruilog-java/' deploy/manifests/ruilog-managed.yaml | kubectl apply -f -
+```
+
+交付包在仓库根：`瑞行·日志_云上部署交付包_0.2.0_V1.0/`（含双架构镜像、三套清单、初始化 SQL、采集端、文档）。
 
 ## 迁移进度
 

@@ -1,0 +1,16 @@
+# 覆盖根 .dockerignore：前端镜像必须把 dist 打进镜像，其余一律不进上下文
+.git
+.gitignore
+.DS_Store
+**/node_modules
+docs
+tools
+services
+flink-jobs
+opensearch
+clickhouse
+deploy/helm
+老版内容
+瑞行·日志_云上部署交付包_*
+瑞行·日志_现场修复包_*
+backend

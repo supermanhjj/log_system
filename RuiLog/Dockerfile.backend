@@ -55,6 +55,9 @@ COPY --from=build /src/ruilog-agent-service/target/ruilog-agent-service.jar /app
 COPY --from=build /root/.m2/repository/org/postgresql/postgresql/*/postgresql-*.jar /app/ext/postgres/
 COPY --from=build /root/.m2/repository/com/huawei/gaussdb/gsjdbc4/1.0.0/gsjdbc4-1.0.0.jar /app/ext/gaussdb/
 COPY docker-entrypoint.sh /app/docker-entrypoint.sh
-RUN chmod +x /app/docker-entrypoint.sh
+# 网关模板与渲染脚本：web 的 initContainer 用它生成 nginx 配置（DNS/命名空间运行期注入）
+COPY deploy/release/config/nginx-k8s.conf /app/config/nginx-k8s.conf
+COPY deploy/release/config/render-nginx.sh /app/config/render-nginx.sh
+RUN chmod +x /app/docker-entrypoint.sh /app/config/render-nginx.sh
 EXPOSE 8000
 ENTRYPOINT ["/app/docker-entrypoint.sh"]
