@@ -121,6 +121,7 @@ kubectl -n ruilog-managed rollout restart deploy/ingest-service   # 换对应服
 
 ## 八、容易踩的坑
 
+- **依赖容器别用旧命令重建**：Docker Desktop 停止再启动后，早期创建的 `ruilog-db` 若还挂着 `deploy/sql/ruilog-schema-pgcompat.sql`（重组前的路径），`docker start` 会报 `not a directory: Are you trying to mount a directory onto a file`。按第二节的命令重建容器即可（数据卷 `ruilog-infra_dbdata` 不动，表和数据都在）。
 - **`host.docker.internal` 只在 Docker Desktop 有效**，Linux 上的 K8s 要换成节点 IP 或 `extra_hosts`。
 - **镜像 tag 写错**：清单里的 tag 来自 `deploy.env.local` 的 `TAG`，和 `ctr images ls` 里的必须一字不差，否则 `ErrImageNeverPull`。
 - **节点里会留历史镜像**（`0.9.1-*`、`dev`、`escompat*`），占几 GB，定期清：`docker exec desktop-control-plane ctr -n k8s.io images rm <ref>`。
