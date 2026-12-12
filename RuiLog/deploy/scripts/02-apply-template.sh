@@ -28,8 +28,21 @@ INSECURE=""
 [ "${SEARCH_INSECURE:-false}" = "true" ] && INSECURE="-k"
 
 RETENTION_DAYS="${SEARCH_RETENTION_DAYS:-90}"
+# 分片/副本由部署参数注入：模板里的数字不再写死，3 节点生产必须给 1 副本，否则无冗余。
+SHARDS="${SEARCH_SHARDS:-1}"
+REPLICAS="${SEARCH_REPLICAS:-0}"
+case "$SHARDS" in ''|*[!0-9]*) echo "[search] SEARCH_SHARDS 必须是正整数，收到 '$SHARDS'" >&2; exit 1;; esac
+case "$REPLICAS" in ''|*[!0-9]*) echo "[search] SEARCH_REPLICAS 必须是非负整数，收到 '$REPLICAS'" >&2; exit 1;; esac
+[ "$SHARDS" -ge 1 ] || { echo "[search] SEARCH_SHARDS 必须 >= 1" >&2; exit 1; }
 
-echo "[search] url=$SEARCH_URL retention=${RETENTION_DAYS}d"
+TEMPLATE=$(mktemp)
+trap 'rm -f "$TEMPLATE"' EXIT
+sed -e "s/\"number_of_shards\": 1,/\"number_of_shards\": ${SHARDS},/" \
+    -e "s/\"number_of_replicas\": 0,/\"number_of_replicas\": ${REPLICAS},/" \
+    "$BASE/init/search/elasticsearch/logs-template.json" > "$TEMPLATE"
+
+echo "[search] url=$SEARCH_URL retention=${RETENTION_DAYS}d shards=$SHARDS replicas=$REPLICAS"
+[ "$REPLICAS" -eq 0 ] && echo "[search] 提示：replicas=0 只适合单节点/测试环境；生产 3 节点请设置 SEARCH_REPLICAS=1"
 
 echo "[search] 1/4 连通性"
 # shellcheck disable=SC2086
@@ -52,11 +65,11 @@ echo "[search] 清理旧版模板 ruilog-logs（同优先级会导致新模板�
 # shellcheck disable=SC2086
 curl -fsS $INSECURE $AUTH -XDELETE "$SEARCH_URL/_index_template/ruilog-logs" >/dev/null 2>&1 || true
 
-echo "[search] 4/4 安装索引模板 logs-daily-template"
+echo "[search] 4/4 安装索引模板 logs-daily-template（shards=${SHARDS} replicas=${REPLICAS}）"
 # shellcheck disable=SC2086
 curl -fsS $INSECURE $AUTH -XPUT "$SEARCH_URL/_index_template/logs-daily-template" \
   -H 'Content-Type: application/json' \
-  --data-binary @"$BASE/init/search/elasticsearch/logs-template.json"
+  --data-binary @"$TEMPLATE"
 
 echo
 echo "[search] 完成。校验："

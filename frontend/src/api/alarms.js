@@ -35,6 +35,7 @@ export function eventTypeLabel(type) {
 export const NOTIFY_OPTIONS = [
   { value: 'sms', label: '短信' },
   { value: 'email', label: '邮件' },
+  { value: 'webhook', label: 'Webhook' },
 ]
 
 // 由规则结构化字段生成「判定条件」可读文案，避免后端拼接、保持前后端一致

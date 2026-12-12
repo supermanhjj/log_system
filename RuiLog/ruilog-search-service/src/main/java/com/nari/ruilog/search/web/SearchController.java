@@ -85,6 +85,28 @@ public class SearchController {
 
     private final Map<String, Boolean> metricsReady = new java.util.concurrent.ConcurrentHashMap<>();
 
+    /** 精确总数开关：大索引可关掉，退化为 10000 上限的估算。 */
+    private static final boolean EXACT_TOTAL = boolEnv("SEARCH_TRACK_TOTAL_HITS", true);
+
+    /** 租户/来源展示名的短缓存：检索热路径不该每页都查一次库。 */
+    private static final long META_TTL_MS = Math.max(0,
+            (long) (doubleEnv("SEARCH_META_CACHE_SECONDS", 30) * 1000));
+    private volatile List<Map<String, String>> tenantDir = List.of();
+    private volatile long tenantDirAt;
+    private volatile Map<String, String> tenantNameCache = Map.of();
+    private volatile long tenantNamesAt;
+    private final Map<String, CachedAliases> aliasCache = new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static final class CachedAliases {
+        private final Map<String, String> names;
+        private final long at;
+
+        private CachedAliases(Map<String, String> names, long at) {
+            this.names = names;
+            this.at = at;
+        }
+    }
+
     public SearchController(SearchSecurity security, EsClient es, JdbcTemplate jdbc) {
         this.security = security;
         this.es = es;
@@ -93,6 +115,27 @@ public class SearchController {
 
     private static String env(String name, String fallback) {
         return Config.get(name, fallback);
+    }
+
+    private static int intEnv(String name, int fallback) {
+        try {
+            return Integer.parseInt(env(name, String.valueOf(fallback)).trim());
+        } catch (RuntimeException ex) {
+            return fallback;
+        }
+    }
+
+    private static double doubleEnv(String name, double fallback) {
+        try {
+            return Double.parseDouble(env(name, String.valueOf(fallback)).trim());
+        } catch (RuntimeException ex) {
+            return fallback;
+        }
+    }
+
+    private static boolean boolEnv(String name, boolean fallback) {
+        return !Set.of("0", "false", "no", "off")
+                .contains(env(name, String.valueOf(fallback)).toLowerCase());
     }
 
     // ------------------------------------------------------------------
@@ -133,13 +176,15 @@ public class SearchController {
         String idx = indexFor(tenant);
         Map<String, Object> timeRange = mapOf(req.get("timeRange"));
         Map<String, Object> filters = mapOf(req.get("filters"));
-        int page = intOf(req.get("page"), 1);
-        int pageSize = intOf(req.get("pageSize"), 20);
+        int page = SearchLimits.page(intOf(req.get("page"), 1));
+        int pageSize = SearchLimits.pageSize(intOf(req.get("pageSize"), 20));
+        long from = SearchLimits.from(page, pageSize);
 
         List<Object> must = buildMust(timeRange, filters, false);
         Map<String, Object> body = new LinkedHashMap<>();
-        body.put("from", (Math.max(page, 1) - 1) * pageSize);
+        body.put("from", from);
         body.put("size", pageSize);
+        body.put("track_total_hits", EXACT_TOTAL ? true : SearchLimits.MAX_WINDOW);
         body.put("query", must.isEmpty() ? Map.of("match_all", Map.of())
                 : Map.of("bool", Map.of("must", must)));
         Map<String, Object> sort = mapOf(req.get("sort"));
@@ -160,10 +205,7 @@ public class SearchController {
             double cost = round1((System.nanoTime() - t0) / 1_000_000.0);
             recordMetric(tenant, idx, "query", cost, true);
 
-            Map<String, String> code2name = new LinkedHashMap<>();
-            for (Map<String, String> t : security.tenantDirectory()) {
-                code2name.put(t.get("code"), t.get("name"));
-            }
+            Map<String, String> code2name = tenantNames();
             Map<String, String> aliases = sourceAliases(tenant);
             List<Map<String, Object>> hits = new ArrayList<>();
             for (Object h : listOf(mapOf(resp.get("hits")).get("hits"))) {
@@ -201,7 +243,7 @@ public class SearchController {
         if (WRITE_WORDS.matcher(stripLiterals(stmt)).find()) {
             throw BizException.badRequest("PPL 含不允许的写操作关键字");
         }
-        List<Map<String, String>> directory = security.tenantDirectory();
+        List<Map<String, String>> directory = tenantDirectory();
         stmt = rewriteTenantDimension(stmt, directory);
 
         // 丢弃用户自带 source 子句：source 永远由服务端按租户写入，杜绝 source=logs-* 绕过隔离
@@ -373,10 +415,7 @@ public class SearchController {
         int before = intOf(req.get("before"), 2);
         int after = intOf(req.get("after"), 2);
 
-        Map<String, String> code2name = new LinkedHashMap<>();
-        for (Map<String, String> t : security.tenantDirectory()) {
-            code2name.put(t.get("code"), t.get("name"));
-        }
+        Map<String, String> code2name = tenantNames();
         Map<String, String> aliases = sourceAliases(tenant);
         List<Object> baseMust = new ArrayList<>();
         if (!source.isEmpty()) {
@@ -684,7 +723,44 @@ public class SearchController {
     }
 
     /** 数据源显示名：source_key → display_name（与「数据接入 → 数据源」同一张表）。 */
+    /** 租户目录（code→name 展示用）短缓存：30s 内复用，新增租户最多延迟一个 TTL 可见。 */
+    private List<Map<String, String>> tenantDirectory() {
+        long now = System.currentTimeMillis();
+        List<Map<String, String>> cur = tenantDir;
+        if (!cur.isEmpty() && META_TTL_MS > 0 && now - tenantDirAt < META_TTL_MS) {
+            return cur;
+        }
+        List<Map<String, String>> loaded = security.tenantDirectory();
+        if (loaded != null) {
+            tenantDir = loaded;
+            tenantDirAt = now;
+            return loaded;
+        }
+        return List.of();
+    }
+
+    private Map<String, String> tenantNames() {
+        long now = System.currentTimeMillis();
+        Map<String, String> cur = tenantNameCache;
+        if (!cur.isEmpty() && META_TTL_MS > 0 && now - tenantNamesAt < META_TTL_MS) {
+            return cur;
+        }
+        Map<String, String> m = new LinkedHashMap<>();
+        for (Map<String, String> t : tenantDirectory()) {
+            m.put(t.get("code"), t.get("name"));
+        }
+        tenantNameCache = m;
+        tenantNamesAt = now;
+        return m;
+    }
+
     private Map<String, String> sourceAliases(String tenant) {
+        String key = tenant == null ? "" : tenant;
+        long now = System.currentTimeMillis();
+        CachedAliases hit = aliasCache.get(key);
+        if (hit != null && META_TTL_MS > 0 && now - hit.at < META_TTL_MS) {
+            return hit.names;
+        }
         Map<String, String> out = new LinkedHashMap<>();
         try {
             List<Map<String, Object>> rows = (tenant == null || tenant.isEmpty() || "all".equals(tenant))
@@ -698,6 +774,7 @@ public class SearchController {
         } catch (RuntimeException ex) {
             log.warn("数据源别名加载跳过（使用原始来源标识）：{}", ex.getMessage());
         }
+        aliasCache.put(key, new CachedAliases(out, now));
         return out;
     }
 

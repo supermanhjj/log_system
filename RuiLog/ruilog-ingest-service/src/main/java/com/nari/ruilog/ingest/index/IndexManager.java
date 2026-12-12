@@ -38,11 +38,25 @@ public class IndexManager {
 
     private static final DateTimeFormatter DATE_FMT = DateTimeFormatter.ofPattern("yyyy.MM.dd").withZone(ZoneOffset.UTC);
     private static final double FAIL_LOG_INTERVAL = Env.getDouble("INDEX_ALIAS_FAIL_LOG_INTERVAL", 60);
+    /** 写别名缓存的有效期：命中即返回，不再每请求打 ES；到期后复核一次，外部误删能被发现。 */
+    private static final long VERIFY_MS = Math.max(1,
+            (long) (Env.getDouble("INDEX_ALIAS_VERIFY_SECONDS", 60) * 1000));
     private static final int RETRY_ATTEMPTS = Env.getInt("INDEX_ALIAS_RETRY_ATTEMPTS", 4);
     private static final double RETRY_BASE = Env.getDouble("INDEX_ALIAS_RETRY_BASE", 1.0);
     private static final double RETRY_MAX = Env.getDouble("INDEX_ALIAS_RETRY_MAX", 5.0);
 
-    private final Map<String, String> ready = new ConcurrentHashMap<>();
+    /** 已确认可写的当天索引：日期 + 最近一次复核时间，命中快路径不再访问 ES。 */
+    private static final class Ready {
+        private final String date;
+        private volatile long verifiedAt;
+
+        private Ready(String date, long verifiedAt) {
+            this.date = date;
+            this.verifiedAt = verifiedAt;
+        }
+    }
+
+    private final Map<String, Ready> ready = new ConcurrentHashMap<>();
     /** 已确认当天索引是 data stream 的租户 → 日期；命中后不再重复探测。 */
     private final Map<String, String> dataStreams = new ConcurrentHashMap<>();
     private final Map<String, Long> failLogAt = new ConcurrentHashMap<>();
@@ -163,9 +177,25 @@ public class IndexManager {
     public String ensureWriteTarget(EsClient client, String tenant) {
         String t = normalizeTenant(tenant);
         String date = indexDate();
+        String wa = writeAlias(t);
+
+        // 快路径：缓存有效期内直接返回，不取锁、不访问 ES。
+        // 原实现每次请求都在全局锁内做一次 existsAlias，等于把接入吞吐钉死在 ES 往返上。
+        Ready cached = ready.get(t);
+        if (cached != null && date.equals(cached.date)
+                && System.currentTimeMillis() - cached.verifiedAt < VERIFY_MS) {
+            return wa;
+        }
+
         synchronized (lock) {
-            String wa = writeAlias(t);
             String idx = dailyIndex(t, date);
+
+            // 进锁后复查：并发下别的线程可能已经刷新过
+            cached = ready.get(t);
+            if (cached != null && date.equals(cached.date)
+                    && System.currentTimeMillis() - cached.verifiedAt < VERIFY_MS) {
+                return wa;
+            }
 
             // ES 7.16+ 的内置 logs 模板会把同名索引建成 data stream：它不能挂写别名，
             // 也不接受 index 动作（只接受 create），所以直接以 data stream 名为写入目标。
@@ -186,9 +216,11 @@ public class IndexManager {
                 return idx;
             }
 
-            if (date.equals(ready.get(t))) {
+            // 缓存过期：只在到期后复核一次别名是否还在（防外部误删）
+            if (cached != null && date.equals(cached.date)) {
                 try {
                     if (client.existsAlias(wa)) {
+                        cached.verifiedAt = System.currentTimeMillis();
                         return wa;
                     }
                 } catch (RuntimeException ignored) {
@@ -201,7 +233,7 @@ public class IndexManager {
 
             try {
                 retryTransient(() -> setup(client, wa, ra, idx));
-                ready.put(t, date);
+                ready.put(t, new Ready(date, System.currentTimeMillis()));
                 if (failLogAt.remove(t) != null) {
                     log.info("租户 {} 的索引别名已恢复，指向 {}", t, wa);
                 }

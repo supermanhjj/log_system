@@ -110,6 +110,16 @@ public class AlarmBootstrap implements ApplicationRunner {
                     )
                     """);
 
+            // 通知去重：记录每个事件最近一次推送时间，冷却期内不重复发
+            jdbc.execute("""
+                    CREATE TABLE IF NOT EXISTS alarm_notify_state (
+                        tenant TEXT NOT NULL,
+                        event_id TEXT NOT NULL,
+                        last_notified_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                        PRIMARY KEY (tenant, event_id)
+                    )
+                    """);
+
             Integer existing = jdbc.queryForObject(
                     "SELECT COUNT(*) FROM alarm_rule_templates", Integer.class);
             if (existing == null || existing == 0) {

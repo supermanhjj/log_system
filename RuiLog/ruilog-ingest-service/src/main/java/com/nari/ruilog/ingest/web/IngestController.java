@@ -81,6 +81,7 @@ public class IngestController {
     private final ChWriter ch;
     private final IngestDb db;
     private final Backpressure backpressure;
+    private final TenantGuard guard;
 
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).build();
 
@@ -89,7 +90,7 @@ public class IngestController {
     public IngestController(IngestSecurity security, SourceService sources, TenantResolver tenants,
                             Pipeline pipeline, PipelineStore pipelineStore, EsClient es, IndexManager index,
                             MqRouter mq, MqHealth mqHealth, MqConsumer consumer, ChWriter ch, IngestDb db,
-                            Backpressure backpressure) {
+                            Backpressure backpressure, TenantGuard guard) {
         this.security = security;
         this.sources = sources;
         this.tenants = tenants;
@@ -103,6 +104,7 @@ public class IngestController {
         this.ch = ch;
         this.db = db;
         this.backpressure = backpressure;
+        this.guard = guard;
     }
 
     // ------------------------------------------------------------------
@@ -126,6 +128,7 @@ public class IngestController {
         out.put("mqConsumer", consumer.health());
         out.put("mq", mqHealth.snapshot());
         out.put("backpressure", backpressure.health());
+        out.put("tenantGuard", guard.health());
         return out;
     }
 
@@ -185,24 +188,24 @@ public class IngestController {
             throw BizException.badRequest("无法判定租户：请在请求体指定 tenant，或使用绑定了有效租户的 API Key");
         }
 
-        List<Map<String, Object>> recs = new ArrayList<>();
-        for (Object o : records) {
-            if (o instanceof Map<?, ?> m) {
-                recs.add(Json.mapOf(m));
-            }
-        }
-        List<Map<String, Object>> docs = new ArrayList<>();
-        for (Map<String, Object> r : LogSchema.mergeContinuations(recs)) {
-            docs.add(normalizeRecord(r, tenant));
-        }
-        if (docs.isEmpty()) {
-            throw BizException.badRequest("records 中没有有效的日志对象");
-        }
-        pipeline.process(docs, tenant);
-
-        // 过载先在入口拒收（429），不要再出现「回 200、延迟一路涨到 9 秒」
-        Backpressure.Permit permit = backpressure.acquire(docs.size());
+        // 准入前置：额度/限速/背压都在解析之前判，被拒的请求不再白烧解析与富化 CPU
+        guard.admit(tenant, records.size());
+        Backpressure.Permit permit = backpressure.acquire(records.size());
         try {
+            List<Map<String, Object>> recs = new ArrayList<>();
+            for (Object o : records) {
+                if (o instanceof Map<?, ?> m) {
+                    recs.add(Json.mapOf(m));
+                }
+            }
+            List<Map<String, Object>> docs = new ArrayList<>();
+            for (Map<String, Object> r : LogSchema.mergeContinuations(recs)) {
+                docs.add(normalizeRecord(r, tenant));
+            }
+            if (docs.isEmpty()) {
+                throw BizException.badRequest("records 中没有有效的日志对象");
+            }
+            pipeline.process(docs, tenant);
             return writeAdmitted(docs, tenant);
         } finally {
             permit.close();
@@ -380,33 +383,39 @@ public class IngestController {
             rawBuckets.computeIfAbsent(tenant, k -> new ArrayList<>()).add(rec);
         }
 
+        // 准入前置：先按租户做额度/限速，按原始条数取背压名额，再合并归一化与富化；
+        // 超限的 flush 直接 429，不再消耗解析 CPU
+        int rawTotal = rawBuckets.values().stream().mapToInt(List::size).sum();
+        for (Map.Entry<String, List<Map<String, Object>>> e : rawBuckets.entrySet()) {
+            guard.admit(e.getKey(), e.getValue().size());
+        }
+        Backpressure.Permit permit = backpressure.acquire(rawTotal);
+
         // 先合并续行再归一化：堆栈续行必须紧邻上一条才有意义，归一化会改写 message
         Map<String, List<Map<String, Object>>> buckets = new LinkedHashMap<>();
         int emptyDropped = 0;
-        for (Map.Entry<String, List<Map<String, Object>>> e : rawBuckets.entrySet()) {
-            List<Map<String, Object>> docs = new ArrayList<>();
-            for (Map<String, Object> r : LogSchema.mergeContinuations(e.getValue())) {
-                // 空行 / 半截行不入库：既不产生可检索内容，又会制造空 source 的伪数据源
-                if (LogSchema.isContentless(r)) {
-                    emptyDropped++;
-                    continue;
-                }
-                docs.add(normalizeRecord(r, e.getKey()));
-            }
-            buckets.put(e.getKey(), docs);
-        }
-        for (Map.Entry<String, List<Map<String, Object>>> e : buckets.entrySet()) {
-            pipeline.process(e.getValue(), e.getKey());
-        }
-
         int accepted = 0;
         int kafkaOk = 0;
         int osOk = 0;
         int chOk = 0;
         List<String> errors = new ArrayList<>();
-        int totalDocs = buckets.values().stream().mapToInt(List::size).sum();
-        Backpressure.Permit permit = backpressure.acquire(totalDocs);
         try {
+            for (Map.Entry<String, List<Map<String, Object>>> e : rawBuckets.entrySet()) {
+                List<Map<String, Object>> docs = new ArrayList<>();
+                for (Map<String, Object> r : LogSchema.mergeContinuations(e.getValue())) {
+                    // 空行 / 半截行不入库：既不产生可检索内容，又会制造空 source 的伪数据源
+                    if (LogSchema.isContentless(r)) {
+                        emptyDropped++;
+                        continue;
+                    }
+                    docs.add(normalizeRecord(r, e.getKey()));
+                }
+                buckets.put(e.getKey(), docs);
+            }
+            for (Map.Entry<String, List<Map<String, Object>>> e : buckets.entrySet()) {
+                pipeline.process(e.getValue(), e.getKey());
+            }
+
             for (Map.Entry<String, List<Map<String, Object>>> e : buckets.entrySet()) {
                 String tenant = e.getKey();
                 List<Map<String, Object>> docs = e.getValue();
