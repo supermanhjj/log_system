@@ -95,11 +95,13 @@ const windowOptions = [5, 10, 30, 60]
 const TEMPLATE_CATEGORIES = ['系统日志', '中间件日志', '数据库日志', '业务日志', '通用']
 
 // 企业微信渠道已下线：历史规则如果还带 wecom，打开编辑时清掉；
-// 如果清完没有任何渠道，默认回到短信，避免保存成“无通知”。
+// 站内信（inapp）是固定渠道，始终补齐，老规则的 webhook 值统一折成 inapp。
 function sanitizeNotify(notify) {
-  const allowed = NOTIFY_OPTIONS.map((o) => o.value)
-  const kept = (notify || []).filter((n) => allowed.includes(n))
-  return kept.length ? kept : ['sms']
+  const allowed = NOTIFY_OPTIONS.filter((o) => !o.legacy).map((o) => o.value)
+  const kept = (notify || [])
+    .map((n) => (n === 'webhook' ? 'inapp' : n))
+    .filter((n) => allowed.includes(n))
+  return Array.from(new Set(['inapp', ...kept]))
 }
 
 function levelTagType(level) {
@@ -591,9 +593,17 @@ onMounted(() => {
           </el-select>
         </el-form-item>
         <el-form-item label="通知方式">
-          <el-checkbox-group v-model="form.notify">
-            <el-checkbox v-for="o in NOTIFY_OPTIONS" :key="o.value" :value="o.value">{{ o.label }}</el-checkbox>
-          </el-checkbox-group>
+          <div>
+            <el-checkbox-group v-model="form.notify">
+              <el-checkbox
+                v-for="o in NOTIFY_OPTIONS.filter((x) => !x.legacy)"
+                :key="o.value"
+                :value="o.value"
+                :disabled="o.fixed"
+              >{{ o.label }}</el-checkbox>
+            </el-checkbox-group>
+            <div class="hint">站内信默认开启，告警会进顶栏铃铛，不可关闭</div>
+          </div>
         </el-form-item>
         <el-form-item label="更新人">
           <el-input v-model="form.owner" placeholder="更新人" style="width: 200px" />

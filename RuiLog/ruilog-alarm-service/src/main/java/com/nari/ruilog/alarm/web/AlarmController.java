@@ -39,8 +39,11 @@ public class AlarmController {
 
     private static final Logger log = LoggerFactory.getLogger(AlarmController.class);
 
-    /** sms/email 为既有渠道口径，webhook 由后台告警调度统一推送（ALARM_WEBHOOK_URL）。 */
-    private static final Set<String> NOTIFY_VALUES = Set.of("sms", "email", "webhook");
+    /**
+     * 通知渠道：inapp=站内信（顶栏铃铛，平台自带、默认开启）；
+     * sms/email 为既有渠道口径（当前仅作为标记位）；webhook 为历史值，外部推送由 ALARM_WEBHOOK_URL 决定。
+     */
+    private static final Set<String> NOTIFY_VALUES = Set.of("inapp", "sms", "email", "webhook");
     private static final Set<String> LEVELS = Set.of("严重", "警告", "提示");
     private static final long EVAL_CACHE_TTL = 15_000L;
 

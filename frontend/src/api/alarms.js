@@ -32,10 +32,13 @@ export function eventTypeLabel(type) {
   if (type === 'log_rule') return '日志告警'
   return '—'
 }
+// 站内信是平台自带的默认渠道（顶栏铃铛），不可关闭；短信/邮件暂为标记位。
+// inapp：站内信；webhook 为历史值，保留映射以免老规则显示成英文。
 export const NOTIFY_OPTIONS = [
+  { value: 'inapp', label: '站内信', fixed: true },
   { value: 'sms', label: '短信' },
   { value: 'email', label: '邮件' },
-  { value: 'webhook', label: 'Webhook' },
+  { value: 'webhook', label: '站内信', legacy: true },
 ]
 
 // 由规则结构化字段生成「判定条件」可读文案，避免后端拼接、保持前后端一致
@@ -52,7 +55,11 @@ export function conditionText(r) {
 }
 
 export function notifyLabels(notify = []) {
-  return notify.map((n) => (NOTIFY_OPTIONS.find((o) => o.value === n) || { label: n }).label).join(' + ')
+  // 站内信始终包含在展示里：告警一定会进顶栏铃铛，与是否勾选短信/邮件无关
+  const rest = notify
+    .filter((n) => n !== 'inapp' && n !== 'webhook')
+    .map((n) => (NOTIFY_OPTIONS.find((o) => o.value === n) || { label: n }).label)
+  return ['站内信', ...rest].join(' + ')
 }
 
 // ------------------------------- 告警事件 -------------------------------
