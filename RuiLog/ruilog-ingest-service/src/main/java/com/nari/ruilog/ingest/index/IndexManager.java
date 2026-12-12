@@ -125,6 +125,40 @@ public class IndexManager {
         }
     }
 
+    @FunctionalInterface
+    public interface Call<T> {
+        T run() throws Exception;
+    }
+
+    /** 与 retryTransient 同策略，但把结果带回来（bulk 需要逐条看结果，不能只吞异常）。 */
+    public static <T> T retryTransientValue(Call<T> call) {
+        double delay = RETRY_BASE;
+        RuntimeException last = null;
+        for (int attempt = 0; attempt < Math.max(1, RETRY_ATTEMPTS); attempt++) {
+            try {
+                return call.run();
+            } catch (RuntimeException ex) {
+                if (!isTransient(ex)) {
+                    throw ex;
+                }
+                last = ex;
+            } catch (Exception ex) {
+                throw new IndexException(ex.getMessage());
+            }
+            if (attempt == RETRY_ATTEMPTS - 1) {
+                break;
+            }
+            try {
+                Thread.sleep((long) (delay * 1000));
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+            delay = Math.min(delay * 2, RETRY_MAX);
+        }
+        throw last == null ? new IndexException("重试失败") : last;
+    }
+
     /** 确保当天索引存在且读写别名就绪，返回可安全写入的目标名（幂等）。 */
     public String ensureWriteTarget(EsClient client, String tenant) {
         String t = normalizeTenant(tenant);

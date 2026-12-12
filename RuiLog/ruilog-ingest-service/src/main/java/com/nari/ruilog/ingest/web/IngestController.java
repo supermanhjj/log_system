@@ -355,9 +355,15 @@ public class IngestController {
 
         // 先合并续行再归一化：堆栈续行必须紧邻上一条才有意义，归一化会改写 message
         Map<String, List<Map<String, Object>>> buckets = new LinkedHashMap<>();
+        int emptyDropped = 0;
         for (Map.Entry<String, List<Map<String, Object>>> e : rawBuckets.entrySet()) {
             List<Map<String, Object>> docs = new ArrayList<>();
             for (Map<String, Object> r : LogSchema.mergeContinuations(e.getValue())) {
+                // 空行 / 半截行不入库：既不产生可检索内容，又会制造空 source 的伪数据源
+                if (LogSchema.isContentless(r)) {
+                    emptyDropped++;
+                    continue;
+                }
                 docs.add(normalizeRecord(r, e.getKey()));
             }
             buckets.put(e.getKey(), docs);
@@ -456,12 +462,16 @@ public class IngestController {
         if (unassigned > 0) {
             message.append("，").append(unassigned).append(" 条无法归属已拒收（详见 rejectReasons）");
         }
+        if (emptyDropped > 0) {
+            message.append("，").append(emptyDropped).append(" 条空内容（空行/半截行）已丢弃");
+        }
 
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("ok", osOk > 0 || kafkaOk > 0 || chOk > 0);
         out.put("accepted", accepted);
         out.put("rejected", rejected + unassigned);
         out.put("tenantMismatches", mismatches);
+        out.put("emptyDropped", emptyDropped);
         out.put("written", written);
         out.put("storageMode", mq.mode());
         out.putAll(mqHealth.statusFields());

@@ -506,10 +506,10 @@ public class SourceService {
         Object d1 = stats.get("last24hCount");
         double daily7d = toLong(stats.get("last7dCount")) / 7.0;
         double daily = d1 instanceof Number ? ((Number) d1).doubleValue() : daily7d;
-        boolean lowFreq = daily < 50;
-        double expectedGap = 1440.0 / Math.max(daily, 1.0);
-        warn = (int) Math.max(warn, Math.min(1440, expectedGap * 3));
-        offline = (int) Math.max(Math.max(offline, Math.min(4320, expectedGap * 12)), warn * 3);
+        boolean lowFreq = SilencePolicy.lowFrequency(daily);
+        int[] thresholds = SilencePolicy.thresholds(daily, warn, offline);
+        warn = thresholds[0];
+        offline = thresholds[1];
 
         String label;
         String reason;

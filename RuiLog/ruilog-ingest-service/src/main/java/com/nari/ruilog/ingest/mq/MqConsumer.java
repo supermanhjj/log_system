@@ -153,6 +153,7 @@ public class MqConsumer {
             }
             byTenant.computeIfAbsent(tenant, k -> new ArrayList<>()).add(d);
         }
+        int droppedTotal = 0;
         for (Map.Entry<String, List<Map<String, Object>>> e : byTenant.entrySet()) {
             String idx = index.ensureWriteTarget(es, e.getKey());
             List<Map<String, Object>> actions = new ArrayList<>(e.getValue().size());
@@ -164,19 +165,61 @@ public class MqConsumer {
                     actions.add(Map.of("_index", idx, "_id", id, "_source", d));
                 }
             }
-            IndexManager.retryTransient(() -> es.bulk(actions));
+            // 逐条看 bulk 结果：字段与索引 mapping 冲突（400 parser/illegal_argument）属于
+            // 单条脏数据，重试一万次也不会成功，只能丢弃并留证；429/5xx 才值得整批重试。
+            EsClient.BulkResult bulk = IndexManager.retryTransientValue(() -> es.bulk(actions, false));
+            int dropped = 0;
+            if (!bulk.errors().isEmpty()) {
+                List<Map<String, Object>> retryable = new ArrayList<>();
+                for (Map<String, Object> err : bulk.errors()) {
+                    if (!isPoisonDocument(err)) {
+                        retryable.add(err);
+                        continue;
+                    }
+                    dropped++;
+                    if (dropped <= 3) {
+                        log.warn("跳过无法入库的日志：字段与索引映射冲突，已丢弃该条（id={}，原因 {}）",
+                                err.get("id"), LogSchema.truncate(String.valueOf(err.get("error")), 200));
+                    }
+                }
+                if (!retryable.isEmpty()) {
+                    throw new EsClient.EsException("bulk 部分失败 " + retryable.size() + "/"
+                            + actions.size() + "：" + retryable.get(0),
+                            LogSchema.toInt(retryable.get(0).get("status"), 500));
+                }
+            }
+            droppedTotal += dropped;
+            if (dropped > 0) {
+                synchronized (stats) {
+                    stats.put("dropped", ((Number) stats.getOrDefault("dropped", 0L)).longValue() + dropped);
+                }
+            }
             if (ch.enabled()) {
                 ch.publish(e.getValue(), e.getKey());
             }
         }
         long now = System.currentTimeMillis();
         synchronized (stats) {
-            stats.put("written", ((Number) stats.get("written")).longValue() + docs.size());
+            stats.put("written", ((Number) stats.get("written")).longValue() + docs.size() - droppedTotal);
             stats.put("lastTs", now);
             stats.put("lastOkTs", now);
             // 成功即恢复：清掉上一次错误，避免一条历史报错把健康状态永久拖成 warn
             stats.put("lastError", null);
         }
+    }
+
+    /** 该条失败是否属于「这条数据本身有问题」——映射冲突、文档格式非法，重试无意义。 */
+    private static boolean isPoisonDocument(Map<String, Object> err) {
+        int status = LogSchema.toInt(err.get("status"), 500);
+        String reason = String.valueOf(err.get("error")).toLowerCase();
+        if (status == 400 || status == 422) {
+            return reason.contains("failed to parse field")
+                    || reason.contains("mapper_parsing_exception")
+                    || reason.contains("document_parsing_exception")
+                    || reason.contains("illegal_argument_exception")
+                    || reason.contains("strict_dynamic_mapping_exception");
+        }
+        return false;
     }
 
     private void noteConsume(int n) {

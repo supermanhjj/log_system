@@ -560,6 +560,17 @@ public final class LogSchema {
         return String.valueOf(value);
     }
 
+    /**
+     * 整条记录没有任何可读内容（message / log / raw 全空）——典型来源是容器空行、
+     * CRI 的半截行。这类记录入库只会制造空 message、空 source 的垃圾数据源，直接丢。
+     */
+    public static boolean isContentless(Map<String, Object> record) {
+        if (record == null) {
+            return true;
+        }
+        return isBlank(record.get("message")) && isBlank(record.get("log")) && isBlank(record.get("raw"));
+    }
+
     public static boolean isBlank(Object value) {
         return value == null || String.valueOf(value).isBlank();
     }
