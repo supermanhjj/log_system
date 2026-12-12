@@ -471,13 +471,47 @@ public final class Nl2Ppl {
         }
         int timeout = Math.min(intOf(row.get("timeout"), 30), 90);
 
+        // 思考型模型（deepseek-v4-flash / *-reasoner 之类）会先把 token 花在 reasoning 上，
+        // 800 的上限会被思考内容吃干净，content 直接是空串。这里给足预算，并在真的被截断时
+        // 自动翻倍重试一次；仍为空则明确告知原因，而不是报“既不是 JSON 也不是 PPL”。
+        int budget = Math.max(512, Math.min(intOf(row.get("max_tokens"), 4096), 8192));
+        Object[] first = chatOnce(url, headers, model, prompt, budget, timeout);
+        String text = str(first[0]).trim();
+        if (text.isEmpty() && "length".equals(String.valueOf(first[1]))) {
+            int retryBudget = Math.min(8192, budget * 2);
+            Object[] second = chatOnce(url, headers, model, prompt, retryBudget, timeout);
+            text = str(second[0]).trim();
+            if (!text.isEmpty()) {
+                first = second;
+            } else {
+                throw new Nl2PplException("model",
+                        "模型思考占满输出上限（" + retryBudget + " tokens），仍未返回语句",
+                        "finish_reason=length，usage=" + second[2],
+                        "该模型为思考型：可到「模型接入」改用指令型模型（如 deepseek-chat），"
+                                + "或调大该接入的 max_tokens");
+            }
+        }
+        if (text.isEmpty()) {
+            throw new Nl2PplException("model", "模型返回空内容", "finish_reason=" + first[1]
+                    + "，usage=" + first[2], "确认模型可用、配额充足，或换一个接入");
+        }
+        Map<String, Object> meta = new LinkedHashMap<>();
+        meta.put("via", "chat-completions");
+        meta.put("url", url);
+        meta.put("statusCode", 200);
+        return new Object[] {text, meta};
+    }
+
+    /** 单次 /chat/completions 调用：返回 [content, finish_reason, usage]。 */
+    private static Object[] chatOnce(String url, Map<String, String> headers, String model,
+                                     String prompt, int maxTokens, int timeout) {
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("model", model);
         payload.put("messages", List.of(
                 Map.of("role", "system", "content", "你只输出严格 JSON，不输出其它内容。"),
                 Map.of("role", "user", "content", prompt)));
         payload.put("temperature", 0);
-        payload.put("max_tokens", 800);
+        payload.put("max_tokens", maxTokens);
         payload.put("stream", false);
 
         HttpResponse<String> resp;
@@ -505,22 +539,20 @@ public final class Nl2Ppl {
             }
             throw new Nl2PplException("model", "模型返回 HTTP " + resp.statusCode(), detail, hint);
         }
-        String text;
         try {
             Map<String, Object> data = MAPPER.readValue(resp.body(),
                     new TypeReference<LinkedHashMap<String, Object>>() {
                     });
-            text = str(mapOf(listOf(data.get("choices")).get(0)).get("message") instanceof Map<?, ?> msg
-                    ? mapOf(msg).get("content") : null);
+            Map<String, Object> choice = mapOf(listOf(data.get("choices")).get(0));
+            Map<String, Object> msg = choice.get("message") instanceof Map<?, ?> m ? mapOf(m) : Map.of();
+            String content = str(msg.get("content"));
+            String finish = str(choice.get("finish_reason"));
+            String usage = String.valueOf(data.get("usage"));
+            return new Object[] {content, finish, usage};
         } catch (Exception ex) {
             throw new Nl2PplException("model", "模型响应格式无法解析", snippet(resp.body(), 400),
                     "确认该接口为 OpenAI 兼容 /chat/completions");
         }
-        Map<String, Object> meta = new LinkedHashMap<>();
-        meta.put("via", "chat-completions");
-        meta.put("url", url);
-        meta.put("statusCode", resp.statusCode());
-        return new Object[] {text, meta};
     }
 
     private static Object[] invokeModel(Map<String, Object> row, String prompt, String modelNameOverride) {

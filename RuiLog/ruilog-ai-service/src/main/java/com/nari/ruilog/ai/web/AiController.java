@@ -770,6 +770,9 @@ public class AiController {
         }
         List<Map<String, Object>> rules;
         try {
+            // 新租户（如 log-system）没有规则时按默认模板补一份，否则模型缺少术语映射，
+            // 会把「告警日志」这类限定词直接丢掉，生成一条没有过滤条件的语句。
+            AiBootstrap.ensureDefaultGrammar(jdbc, effective);
             rules = jdbc.queryForList("SELECT category, rule_key, rule_value, enabled FROM ai_grammar_rules "
                     + "WHERE enabled = TRUE AND tenant_id = ? ORDER BY priority DESC, id", effective);
         } catch (RuntimeException ex) {

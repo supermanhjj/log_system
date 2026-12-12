@@ -44,6 +44,8 @@ public class AiBootstrap implements ApplicationRunner {
             {"term_mapping", "慢查询", "source_type = 'mysql-slow'", "默认模板；对应 MySQL slow query log"},
             {"term_mapping", "登录失败", "source_type = 'auth' and level = 'WARN'", "默认模板；系统认证日志"},
             {"term_mapping", "错误日志", "level = 'ERROR'", "默认模板；按实际问法持续补充"},
+            {"term_mapping", "告警日志", "level in ('WARN','WARNING','ERROR','FATAL')", "默认模板；告警=WARN 及以上"},
+            {"term_mapping", "告警", "level in ('WARN','WARNING','ERROR','FATAL')", "默认模板；告警=WARN 及以上"},
             {"term_mapping", "5xx", "status >= 500", "默认模板"},
             {"term_mapping", "超时", "message 关键字 timeout", "默认模板；PPL 文本匹配写法需实测后固化"},
             {"time_rule", "最近10分钟", "由后端换算为绝对时间范围，不由模型计算", "确定性规则"},
@@ -63,6 +65,25 @@ public class AiBootstrap implements ApplicationRunner {
             {"assist_decision", "辅助决策", "故障模式匹配、预制规则分析、处置方案生成", "3"},
             {"deep_analysis", "深度分析", "自主规划排查思路、动态智能分析、处置方案生成", "4"},
     };
+
+    /** 某个租户还没有任何语法规则时，按默认模板灌一份（幂等）。 */
+    static void ensureDefaultGrammar(JdbcTemplate jdbc, String tenant) {
+        if (tenant == null || tenant.isBlank() || "all".equals(tenant)) {
+            return;
+        }
+        List<Integer> exists = jdbc.queryForList(
+                "SELECT 1 FROM ai_grammar_rules WHERE tenant_id = ? LIMIT 1", Integer.class, tenant);
+        if (!exists.isEmpty()) {
+            return;
+        }
+        for (String[] rule : DEFAULT_GRAMMAR) {
+            jdbc.update("""
+                    INSERT INTO ai_grammar_rules (tenant_id, category, rule_key, rule_value, note)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT (tenant_id, category, rule_key) DO NOTHING
+                    """, tenant, rule[0], rule[1], rule[2], rule[3]);
+        }
+    }
 
     private final JdbcTemplate jdbc;
 
