@@ -30,12 +30,15 @@ public class AlarmScheduler {
 
     private final AlarmController controller;
     private final AlarmNotifier notifier;
+    private final NotificationService notifications;
     private final JdbcTemplate jdbc;
     private volatile long lastSummaryAt;
 
-    public AlarmScheduler(AlarmController controller, AlarmNotifier notifier, JdbcTemplate jdbc) {
+    public AlarmScheduler(AlarmController controller, AlarmNotifier notifier,
+                          NotificationService notifications, JdbcTemplate jdbc) {
         this.controller = controller;
         this.notifier = notifier;
+        this.notifications = notifications;
         this.jdbc = jdbc;
     }
 
@@ -60,6 +63,7 @@ public class AlarmScheduler {
         int evaluated = 0;
         int firing = 0;
         int pushed = 0;
+        int inApp = 0;
         for (String tenant : tenants) {
             if (tenant == null || tenant.isBlank()) {
                 continue;
@@ -68,6 +72,8 @@ public class AlarmScheduler {
                 Map<Long, Map<String, Object>> rules = loadRules(tenant);
                 List<Map<String, Object>> events = controller.buildEvents(tenant);
                 evaluated++;
+                // 站内通知：与本轮是否配置 Webhook 无关，保证现场没有外部机器人时也能看到告警
+                inApp += notifications.ingest(tenant, events);
                 for (Map<String, Object> ev : events) {
                     if (!"log_rule".equals(ev.get("eventType"))) {
                         continue;
@@ -94,8 +100,8 @@ public class AlarmScheduler {
         long now = System.currentTimeMillis();
         if (now - lastSummaryAt >= TICK_LOG_SECONDS * 1000L) {
             lastSummaryAt = now;
-            log.info("告警后台评估完成：租户 {} 个，告警中事件 {} 条，Webhook 候选 {} 条，间隔 {}s",
-                    evaluated, firing, pushed, Config.getInt("ALARM_SCHEDULER_INTERVAL_MS", 60000) / 1000);
+            log.info("告警后台评估完成：租户 {} 个，告警中事件 {} 条，站内通知新增 {} 条，Webhook 候选 {} 条，间隔 {}s",
+                    evaluated, firing, inApp, pushed, Config.getInt("ALARM_SCHEDULER_INTERVAL_MS", 60000) / 1000);
         }
     }
 

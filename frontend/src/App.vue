@@ -1,9 +1,10 @@
 <script setup>
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import {
   ArrowDown,
+  Bell,
   DataLine,
   Document,
   MagicStick,
@@ -18,6 +19,7 @@ import {
 } from '@element-plus/icons-vue'
 import { useAppStore } from './stores/app'
 import { useAuthStore } from './stores/auth'
+import { listNotifications, markAllRead, markRead, unreadCount } from './api/notifications'
 
 const route = useRoute()
 const router = useRouter()
@@ -202,6 +204,83 @@ async function onUserCommand(cmd) {
     router.replace('/login')
   }
 }
+
+// ---- 顶栏通知：未读数 + 右上角弹窗（5 秒自动消失） ----
+const unread = ref(0)
+const notifOpen = ref(false)
+const notifItems = ref([])
+const toasts = ref([])
+const lastSeenId = ref(0)
+let pollTimer = null
+const TOAST_MS = 5000
+const POLL_MS = 15000
+
+function dismissToast(id) {
+  toasts.value = toasts.value.filter((t) => t.id !== id)
+}
+
+function pushToast(n) {
+  if (toasts.value.some((t) => t.id === n.id)) return
+  const item = { ...n }
+  toasts.value = [item, ...toasts.value].slice(0, 3)
+  setTimeout(() => dismissToast(item.id), TOAST_MS)
+}
+
+async function openToast(n) {
+  dismissToast(n.id)
+  notifOpen.value = false
+  await readOne(n.id)
+  router.push('/alarms/events')
+}
+
+function levelKey(level) {
+  if (level === '严重') return 'critical'
+  if (level === '提示') return 'info'
+  return 'warning'
+}
+
+async function readOne(id) {
+  try {
+    const r = await markRead([id])
+    unread.value = Number(r?.unread ?? Math.max(unread.value - 1, 0))
+  } catch (e) { /* 已读失败不阻断跳转，下一轮轮询会纠正 */ }
+}
+
+async function loadNotifications({ silent = true } = {}) {
+  if (!auth.user) return
+  try {
+    const n = await unreadCount()
+    unread.value = n
+    const data = await listNotifications({ unread: true, limit: 10 })
+    const items = data?.items || []
+    notifItems.value = items
+    const fresh = items.filter((i) => Number(i.id) > lastSeenId.value)
+    if (lastSeenId.value > 0) fresh.slice(0, 3).forEach(pushToast)
+    if (items.length) {
+      lastSeenId.value = Math.max(lastSeenId.value, ...items.map((i) => Number(i.id)))
+    }
+  } catch (e) {
+    if (!silent) ElMessage.error(e.response?.data?.detail || '通知加载失败')
+  }
+}
+
+async function readAll() {
+  try {
+    await markAllRead()
+    unread.value = 0
+    notifItems.value = []
+  } catch (e) {
+    ElMessage.error(e.response?.data?.detail || '操作失败')
+  }
+}
+
+watch(notifOpen, (v) => { if (v) loadNotifications({ silent: false }) })
+watch(() => auth.user?.id, () => { lastSeenId.value = 0; unread.value = 0; loadNotifications() })
+onMounted(() => {
+  loadNotifications()
+  pollTimer = setInterval(loadNotifications, POLL_MS)
+})
+onUnmounted(() => { if (pollTimer) clearInterval(pollTimer) })
 </script>
 
 <template>
@@ -240,6 +319,29 @@ async function onUserCommand(cmd) {
         </el-select>
         <span v-else class="tenant-static">{{ auth.tenantName }}</span>
 
+        <!-- 站内通知：未读数角标 + 点击看未读列表 -->
+        <el-popover v-model:visible="notifOpen" placement="bottom-end" :width="330" trigger="click">
+          <template #reference>
+            <button type="button" class="bell" :title="unread ? `${unread} 条未读通知` : '通知'">
+              <el-badge :value="unread" :hidden="!unread" :max="99">
+                <el-icon :size="18"><Bell /></el-icon>
+              </el-badge>
+            </button>
+          </template>
+          <div class="notif-panel">
+            <div class="notif-head">
+              <span>未读通知</span>
+              <el-button v-if="unread" link type="primary" size="small" @click="readAll">全部已读</el-button>
+            </div>
+            <div v-if="!notifItems.length" class="notif-empty">暂无未读通知</div>
+            <div v-for="n in notifItems" :key="n.id" class="notif-item" @click="openToast(n)">
+              <div class="notif-title">{{ n.title }}</div>
+              <div class="notif-body">{{ n.body }}</div>
+              <div class="notif-time">{{ n.createdAt }}</div>
+            </div>
+          </div>
+        </el-popover>
+
         <el-dropdown trigger="click" @command="onUserCommand">
           <span class="user">
             <span class="user-avatar">{{ initial }}</span>
@@ -259,6 +361,21 @@ async function onUserCommand(cmd) {
         </el-dropdown>
       </div>
     </header>
+
+    <!-- 右上角实时提醒：5 秒无人点击自动消失 -->
+    <div class="toast-stack" aria-live="polite">
+      <div
+        v-for="t in toasts"
+        :key="t.id"
+        class="toast"
+        :class="`toast--${levelKey(t.level)}`"
+        @click="openToast(t)"
+      >
+        <div class="toast-title">{{ t.title }}</div>
+        <div class="toast-body">{{ t.body }}</div>
+        <button type="button" class="toast-close" aria-label="关闭" @click.stop="dismissToast(t.id)">×</button>
+      </div>
+    </div>
 
     <div class="body">
       <aside class="sidebar">
@@ -445,5 +562,101 @@ async function onUserCommand(cmd) {
 /* 低高度窗口压缩菜单行高，保证底部版本信息无需滚动即可看到 */
 @media (max-height: 880px) {
   .sidebar__item { padding: 6px 20px; }
+}
+
+/* ---- 站内通知 ---- */
+.bell {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: #fff;
+  cursor: pointer;
+  transition: background var(--duration-fast, 100ms);
+}
+.bell:hover { background: rgba(255, 255, 255, 0.12); }
+.bell :deep(.el-badge__content) { border: none; }
+.notif-panel { max-height: 360px; overflow-y: auto; }
+.notif-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-bottom: 8px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid #ebeef5;
+  font-size: 13px;
+  font-weight: 600;
+  color: #303133;
+}
+.notif-empty { padding: 18px 0; text-align: center; font-size: 13px; color: #909399; }
+.notif-item {
+  padding: 8px 4px;
+  border-bottom: 1px dashed #f0f0f0;
+  cursor: pointer;
+}
+.notif-item:hover { background: #f5f7fa; }
+.notif-title { font-size: 13px; font-weight: 600; color: #303133; }
+.notif-body {
+  margin-top: 2px;
+  font-size: 12px;
+  color: #606266;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.notif-time { margin-top: 3px; font-size: 11px; color: #a8abb2; }
+
+/* 右上角弹窗：定位在顶栏下方，5 秒自动消失 */
+.toast-stack {
+  position: fixed;
+  top: 64px;
+  right: 16px;
+  z-index: 3000;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 320px;
+}
+.toast {
+  position: relative;
+  padding: 10px 28px 10px 12px;
+  background: #fff;
+  border-radius: 6px;
+  border-left: 4px solid #e6a23c;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.12);
+  cursor: pointer;
+  animation: toast-in 160ms ease-out;
+}
+.toast--critical { border-left-color: #f56c6c; }
+.toast--info { border-left-color: #409eff; }
+.toast-title { font-size: 13px; font-weight: 600; color: #303133; }
+.toast-body {
+  margin-top: 3px;
+  font-size: 12px;
+  color: #606266;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.toast-close {
+  position: absolute;
+  top: 4px;
+  right: 6px;
+  border: none;
+  background: transparent;
+  font-size: 16px;
+  line-height: 1;
+  color: #c0c4cc;
+  cursor: pointer;
+}
+@keyframes toast-in {
+  from { opacity: 0; transform: translateY(-6px); }
+  to { opacity: 1; transform: translateY(0); }
 }
 </style>

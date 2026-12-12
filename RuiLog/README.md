@@ -130,7 +130,7 @@ GaussDB 驱动 `gsjdbc4`、标准 PostgreSQL 驱动、MySQL 驱动 **都不进 f
 业务 SQL 只写一套 PostgreSQL 语法，`ruilog-common` 的 `RuiLogJdbcTemplate` 在执行前按方言改写：
 `::jsonb` 去类型、`ILIKE`→`LIKE`、`col @> ?::jsonb`→`JSON_CONTAINS(col,?)`、`ON CONFLICT`→`ON DUPLICATE KEY UPDATE`、
 `RETURNING` 拆成「先写后查」、`key/match/value/action` 保留字列名加反引号；MySQL 首启用 `GET_LOCK` 串行执行内置
-`db/ruilog_schema_mysql.sql`（29 张表）。PG 路径不改写、行为与之前完全一致。
+`db/ruilog_schema_mysql.sql`（30 张表）。PG 路径不改写、行为与之前完全一致。
 
 注意（踩过的坑）：父 POM 里配 `excludeGroupIds` **不生效**——spring-boot repackage 会把 `provided` 作用域的依赖一并打进 `BOOT-INF/lib`。只在父 POM 排除时，本地连 PostgreSQL 仍会报 `Protocol error. Session setup failed.`（gsjdbc4 抢先接管 `jdbc:postgresql://`，把 SCRAM 当 GaussDB 私有认证解析）。
 最终做法：**各服务 pom 不声明 gsjdbc4 依赖**，代码只用 JDBC 标准 API（不 `instanceof PGobject`），镜像里两份驱动都放 `/app/ext` 按需挂载。

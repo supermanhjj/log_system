@@ -310,6 +310,22 @@ CREATE TABLE IF NOT EXISTS `namespace_tenant` (
   PRIMARY KEY (`namespace`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+CREATE TABLE IF NOT EXISTS `notifications` (
+  `id` INT NOT NULL AUTO_INCREMENT,
+  `tenant` VARCHAR(191) NOT NULL,
+  `user_id` BIGINT NOT NULL,
+  `event_id` VARCHAR(191) NOT NULL,
+  `rule_name` VARCHAR(255) NOT NULL DEFAULT '',
+  `level` VARCHAR(32) NOT NULL DEFAULT '警告',
+  `title` VARCHAR(255) NOT NULL DEFAULT '',
+  `body` VARCHAR(1024) NOT NULL DEFAULT '',
+  `created_at` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  `read_at` DATETIME(3),
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uq_notifications_user_event` (`user_id`, `event_id`),
+  KEY `idx_notifications_user_read` (`user_id`, `read_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 CREATE TABLE IF NOT EXISTS `roles` (
   `key` VARCHAR(191) NOT NULL,
   `name` VARCHAR(1024) NOT NULL,
