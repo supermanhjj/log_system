@@ -40,8 +40,8 @@ const storageCapacity = reactive({
 })
 async function loadStorageCapacity() {
   try {
-    // 运行总览看平台级存储（平台管理员为全租户，其他角色由后端锁定本租户）
-    const data = await getCapacity('近 7 天', 'all')
+    // 存储口径跟随顶栏租户：普通租户看自己的配额与占用，平台管理员选「全部租户」才是平台总容量
+    const data = await getCapacity('近 7 天', app.tenant || 'all')
     storageCapacity.totalText = data.totalText || `${data.total} ${data.unit}`
     storageCapacity.usedText = data.usedText || `${data.used} ${data.unit}`
     storageCapacity.availableText = data.availableText || `${data.available} ${data.unit}`
