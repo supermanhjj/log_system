@@ -5,6 +5,7 @@ import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
 import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 
@@ -35,7 +36,9 @@ final class AlarmTime {
             return odt.toInstant();
         }
         if (ts instanceof LocalDateTime ldt) {
-            return ldt.atZone(CST).toInstant();
+            // platform_health_events / 静默事件按 UTC naive 落库（与 Python 版同口径），
+            // 这里必须按 UTC 解释再转东八区，否则页面时间会差 8 小时、持续时长也会算成 8 小时+
+            return ldt.toInstant(ZoneOffset.UTC);
         }
         if (ts instanceof Number n) {
             return Instant.ofEpochMilli(n.longValue());
@@ -53,6 +56,31 @@ final class AlarmTime {
                 return null;
             }
         }
+    }
+
+    /**
+     * platform_health_events 的 first_seen / last_seen 是 timestamp without time zone，
+     * 库里存的是 UTC naive（system-service、ingest 的 SourceHealth、MqHealth 均按 UTC 写入），
+     * 读出来必须按 UTC 解释，否则页面时间会少 8 小时、持续时长会多 8 小时。
+     */
+    static Instant utcNaive(Object ts) {
+        if (ts instanceof Timestamp t) {
+            return t.toLocalDateTime().toInstant(ZoneOffset.UTC);
+        }
+        if (ts instanceof LocalDateTime ldt) {
+            return ldt.toInstant(ZoneOffset.UTC);
+        }
+        return toInstant(ts);
+    }
+
+    static Object toLocalUtcNaive(Object ts) {
+        Instant instant = utcNaive(ts);
+        return instant == null ? ts : LOCAL.format(instant.atZone(CST));
+    }
+
+    static Long toLocalMsUtcNaive(Object ts) {
+        Instant instant = utcNaive(ts);
+        return instant == null ? null : instant.toEpochMilli();
     }
 
     /** 东八区 'YYYY-MM-DD HH:MM:SS'；无法解析时原样返回，避免把时间字段变成 null。 */

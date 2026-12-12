@@ -25,6 +25,8 @@ public class PlatformHealthService {
 
     private static final Logger log = LoggerFactory.getLogger(PlatformHealthService.class);
     private static final int POLL_SECONDS = 10;
+    /** 每 30 轮（约 5 分钟）打一条巡检摘要日志。 */
+    private static final int HEARTBEAT_ROUNDS = 30;
 
     private final MonitorService monitor;
     private final JdbcTemplate jdbc;
@@ -60,12 +62,25 @@ public class PlatformHealthService {
 
     private void healthLoop() {
         sleep(5000);
+        long round = 0;
         while (true) {
             try {
                 @SuppressWarnings("unchecked")
                 List<Map<String, Object>> items =
                         (List<Map<String, Object>>) monitor.collectHealth().get("items");
                 record(items);
+                // 每 5 分钟留一条巡检摘要：一是平台自监测本身要有可观测的“活着的证据”，
+                // 二是避免数据源静默告警把“按需打日志”的服务误判成离线。
+                if (round++ % HEARTBEAT_ROUNDS == 0) {
+                    int bad = 0;
+                    for (Map<String, Object> item : items) {
+                        String st = String.valueOf(item.get("status")).toLowerCase();
+                        if ("fail".equals(st) || "warn".equals(st)) {
+                            bad++;
+                        }
+                    }
+                    log.info("平台健康巡检完成：组件 {} 个，异常 {} 个", items.size(), bad);
+                }
             } catch (Exception ex) {
                 log.warn("平台健康自监测记录失败：{}: {}", ex.getClass().getSimpleName(), ex.getMessage());
             }

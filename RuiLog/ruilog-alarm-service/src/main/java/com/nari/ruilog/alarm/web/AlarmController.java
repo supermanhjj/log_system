@@ -760,8 +760,9 @@ public class AlarmController {
             if (eid.isEmpty()) {
                 continue;
             }
-            Long firstMs = AlarmTime.toLocalMs(r.get("first_seen"));
-            Long lastMs = AlarmTime.toLocalMs(r.get("last_seen"));
+            // 平台健康事件表存 UTC naive，需按 UTC 解释（其余表为带时区/本地时间，走 toLocalMs）
+            Long firstMs = AlarmTime.toLocalMsUtcNaive(r.get("first_seen"));
+            Long lastMs = AlarmTime.toLocalMsUtcNaive(r.get("last_seen"));
             String status = "告警中";
             Object handler = null;
             Object closeReason = null;
@@ -800,9 +801,9 @@ public class AlarmController {
             ev.put("windowMinutes", null);
             ev.put("threshold", null);
             ev.put("count", null);
-            ev.put("firstSeen", AlarmTime.toLocal(r.get("first_seen")));
+            ev.put("firstSeen", AlarmTime.toLocalUtcNaive(r.get("first_seen")));
             ev.put("firstSeenTs", firstMs);
-            ev.put("lastSeen", AlarmTime.toLocal(r.get("last_seen")));
+            ev.put("lastSeen", AlarmTime.toLocalUtcNaive(r.get("last_seen")));
             ev.put("lastSeenTs", lastMs);
             ev.put("durationSec", Math.max(0, (now - (firstMs == null ? now : firstMs)) / 1000));
             ev.put("matchedSources", new ArrayList<>());
