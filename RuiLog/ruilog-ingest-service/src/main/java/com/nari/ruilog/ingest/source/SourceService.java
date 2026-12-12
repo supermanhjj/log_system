@@ -407,6 +407,10 @@ public class SourceService {
         List<Object> buckets = Json.listOf(Json.mapOf(aggs.get("sources")).get("buckets"));
         for (Object bucketObj : buckets) {
             Map<String, Object> b = Json.mapOf(bucketObj);
+            // 来源为空的桶（容器空行残片）不参与发现，否则数据源列表会多出一条空 key 伪条目
+            if (LogSchema.str(b.get("key")).isBlank()) {
+                continue;
+            }
             Object last = Json.mapOf(b.get("last")).get("value");
             Map<String, Long> levels = new LinkedHashMap<>();
             for (Object lv : Json.listOf(Json.mapOf(b.get("levels")).get("buckets"))) {

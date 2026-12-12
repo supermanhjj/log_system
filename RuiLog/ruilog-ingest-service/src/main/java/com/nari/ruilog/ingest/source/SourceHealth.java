@@ -93,7 +93,7 @@ public class SourceHealth {
         last.put(eventId, new Last(status, nowTs));
 
         // 与 platform_health.py 写入口径一致：UTC naive（告警页会按 UTC 再转 CST）
-        LocalDateTime now = LocalDateTime.ofInstant(java.time.Instant.now(), ZoneOffset.UTC);
+        LocalDateTime now = LocalDateTime.now();
         String name = LogSchema.firstNonEmpty(item.get("name"), key) + " 日志静默";
         String detail = LogSchema.truncate(LogSchema.str(item.get("statusReason")), 500);
 
@@ -122,7 +122,7 @@ public class SourceHealth {
 
     /** 把长期没有评估的静默事件置为已恢复（避免假告警永久挂账）。 */
     public void reconcileStale(Executor executor) {
-        LocalDateTime now = LocalDateTime.ofInstant(java.time.Instant.now(), ZoneOffset.UTC);
+        LocalDateTime now = LocalDateTime.now();
         LocalDateTime cutoff = now.minusHours(STALE_HOURS);
         String note = "（已超过 " + STALE_HOURS + " 小时未再评估，来源可能已下线或改名，自动收口）";
         try {

@@ -106,7 +106,8 @@ public class AgentController {
     @PostMapping("/heartbeat")
     public Map<String, Object> heartbeat(@RequestBody(required = false) Object rawBody,
                                          HttpServletRequest request,
-                                         @RequestHeader(value = "X-Forwarded-For", required = false) String xff) {
+                                         @RequestHeader(value = "X-Forwarded-For", required = false) String xff,
+                                         @RequestHeader(value = "X-Collector-Key", required = false) String collectorKey) {
         Map<String, Object> body = mapOf(rawBody);
         if (rawBody instanceof List<?> list) {
             body = list.isEmpty() ? new LinkedHashMap<>() : mapOf(list.get(0));
@@ -160,6 +161,17 @@ public class AgentController {
         }
         if (!Boolean.TRUE.equals(rec.get("redis"))) {
             degraded.add("redis: " + str(rec.getOrDefault("redisError", "unavailable")));
+        }
+
+        // 采集器凭证的在线时间：心跳带上 X-Collector-Key，按 key_hash 反查 code 刷新 last_seen，
+        // 否则「采集器管理」里永远是「从未上线」，还无法判断凭证是否真的在用。
+        if (collectorKey != null && !collectorKey.isBlank()) {
+            try {
+                jdbc.update("UPDATE log_collectors SET last_seen = now() WHERE key_hash = ?",
+                        sha256Hex(collectorKey.trim()));
+            } catch (RuntimeException ex) {
+                degraded.add("collector-seen: " + truncate(String.valueOf(ex.getMessage()), 120));
+            }
         }
 
         List<Map<String, Object>> commands = new ArrayList<>();

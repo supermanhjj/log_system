@@ -64,11 +64,14 @@ data:
         Header            X-Collector-Key ${COLLECTOR_KEY}
         Retry_Limit       False
 
-    # 采集器自身心跳：Agent 管理页据此显示节点在线
+    # 采集器自身心跳：Agent 管理页/全链路拓扑据此显示节点在线。
+    # 一台采集器服务多个租户时，每个租户各加一组 INPUT+OUTPUT（Tag/tenant 不同），
+    # 否则只有默认租户的采集器节点是绿的，其余租户会误判「采集组件异常」。
+    #   例：Tag=agent.heartbeat.i6000, Dummy 里 tenant 改为 i6000
     [INPUT]
         Name         dummy
         Tag          agent.heartbeat
-        Dummy        {"hostname":"${NODE_NAME}","tenant":"__TENANT__","version":"5.2.0","os":"linux","status":"online"}
+        Dummy        {"hostname":"${NODE_NAME}","tenant":"__TENANT__","version":"0.2.1","os":"linux","status":"online"}
         Interval_Sec 30
 
     [OUTPUT]
@@ -79,6 +82,7 @@ data:
         URI          __HEARTBEAT_URI__
         Format       json
         Header       Content-Type application/json
+        Header       X-Collector-Key ${COLLECTOR_KEY}
         Retry_Limit  False
 
   parsers.conf: |

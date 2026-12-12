@@ -109,6 +109,9 @@ public class IngestController {
         out.put("status", "ok");
         out.put("service", "ingest-service");
         out.put("storageMode", mq.mode());
+        // storageMode 是"直写 / 双写 / 走 MQ"的旧口径，华为云 MQ 是 ActiveMQ 而非 Kafka，
+        // 单独暴露真实后端，避免看健康检查时误以为在跑 Kafka。
+        out.put("mqBackend", mq.backend());
         out.put("pipeline", pipeline.health());
         Map<String, Object> kw = new LinkedHashMap<>(mq.health());
         kw.put("mode", mq.mode());

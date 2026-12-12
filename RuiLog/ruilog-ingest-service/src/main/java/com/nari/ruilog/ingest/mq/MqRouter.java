@@ -303,19 +303,31 @@ public class MqRouter {
         }
     }
 
+    /** 生产者连接空闲多久就主动重连：broker 侧空闲超时会把连接判死（Socket closed）。 */
+    private static final long STOMP_IDLE_RECONNECT_MS = 20_000L;
+
+    private volatile long stompLastWriteAt;
+
     private int publishStomp(List<Map<String, Object>> docs, String tenant) {
         // STOMP 是单连接、单 socket：多线程共用时「发帧 + 等回执」必须整段串行，
         // 否则 A 线程会读走 B 线程的 RECEIPT、帧边界也会串，最后连接被判死（Socket closed）。
+        // 长时间空闲后 broker 已静默断链，写入必然失败并降级直写 ES；
+        // 这里在发送前先探活性重连，避免每分钟一堆「MQ 写入失败」噪音。
+        if (stomp != null && System.currentTimeMillis() - stompLastWriteAt > STOMP_IDLE_RECONNECT_MS) {
+            dropStomp();
+        }
         RuntimeException last = null;
-        for (int attempt = 1; attempt <= 2; attempt++) {
+        for (int attempt = 1; attempt <= 3; attempt++) {
             try {
-                return publishStompOnce(docs, tenant);
+                int n = publishStompOnce(docs, tenant);
+                stompLastWriteAt = System.currentTimeMillis();
+                return n;
             } catch (RuntimeException ex) {
                 last = ex;
                 dropStomp();
-                if (attempt == 1) {
+                if (attempt < 3) {
                     try {
-                        Thread.sleep(100L);
+                        Thread.sleep(200L * attempt);
                     } catch (InterruptedException ie) {
                         Thread.currentThread().interrupt();
                         break;

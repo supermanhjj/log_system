@@ -133,18 +133,18 @@ public class IngestSchema {
                 {"ingest-service", "内置计算服务"},
                 {"search-service", "检索服务"},
                 {"system-service", "平台管理服务"},
-                {"gaussdb-proxy", "GaussDB认证代理"}}) {
+                {"web", "平台网关"}}) {
             String key = item[0];
             String name = item[1];
             Integer warn = null;
             Integer offline = null;
-            if ("gaussdb-proxy".equals(key)) {
+            String note = "平台内置数据源，启动时自动登记";
+            if ("web".equals(key)) {
+                // 网关只记 error 级日志，空闲期无输出属正常，静默阈值按天级
                 warn = 1440;
-                offline = 4320;
+                offline = 2880;
+                note = "Nginx 网关仅记录 error 级日志，空闲无日志属正常，静默阈值按天级设置";
             }
-            String note = "gaussdb-proxy".equals(key)
-                    ? "GaussDB 私有认证代理；日志量低，静默阈值按天级配置"
-                    : "平台内置数据源，启动时自动登记";
             try {
                 db.exec("""
                         INSERT INTO data_sources

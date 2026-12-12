@@ -568,7 +568,15 @@ public final class LogSchema {
         if (record == null) {
             return true;
         }
-        return isBlank(record.get("message")) && isBlank(record.get("log")) && isBlank(record.get("raw"));
+        boolean bodyBlank = isBlank(record.get("message")) && isBlank(record.get("log"))
+                && isBlank(record.get("raw"));
+        if (!bodyBlank) {
+            return false;
+        }
+        // 正文与来源都为空：容器重启的空行残片，既检索不到也归不了数据源，
+        // 留着只会在数据源列表里造出一个 sourceKey="" 的伪条目。
+        return isBlank(record.get("source")) && isBlank(record.get("service"));
+
     }
 
     public static boolean isBlank(Object value) {
