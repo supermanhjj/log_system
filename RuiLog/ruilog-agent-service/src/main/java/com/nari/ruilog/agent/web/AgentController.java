@@ -16,6 +16,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -63,6 +64,14 @@ public class AgentController {
 
     private static final String AGENT_INGEST_URL = env("AGENT_INGEST_URL", "http://ingest-service:8000");
     private static final String FLUENTBIT_VERSION = env("FLUENTBIT_IMAGE_VERSION", "5.2.0");
+
+    /**
+     * 心跳日志间隔（秒）：采集端心跳可能几秒一次，逐条打 INFO 会把日志刷满，
+     * 因此按「租户+主机」限流，默认 60 秒一条，并在日志里带上期间累计心跳次数。
+     * 下发指令时不受限流影响，保证运维动作可追溯。
+     */
+    private static final long HB_LOG_INTERVAL_MS = Math.max(0, longOf(env("AGENT_HB_LOG_SECONDS", "60"), 60)) * 1000L;
+    private static final ConcurrentHashMap<String, long[]> HB_LOG_STATE = new ConcurrentHashMap<>();
 
     private final AgentSecurity security;
     private final JdbcTemplate jdbc;
@@ -209,7 +218,27 @@ public class AgentController {
         }
 
         if (degraded.isEmpty()) {
-            log.info("心跳成功：主机 {}（租户 {}），下发指令 {} 条", hostname, tenant, commands.size());
+            // 采集端心跳很密，逐条 INFO 会把日志刷满：按「租户+主机」每 60 秒一条，
+            // 带上期间累计次数；一旦下发指令就立刻打，保证运维动作可追溯。
+            String hbKey = tenant + "|" + hostname;
+            long[] state = HB_LOG_STATE.computeIfAbsent(hbKey, k -> new long[] {0L, 0L});
+            boolean due;
+            long hitCount;
+            synchronized (state) {
+                state[1]++;
+                due = hbLogDue(serverTs, state[0], HB_LOG_INTERVAL_MS);
+                hitCount = state[1];
+                if (due || !commands.isEmpty()) {
+                    state[0] = serverTs;
+                    state[1] = 0L;
+                }
+            }
+            if (!commands.isEmpty()) {
+                log.info("心跳成功：主机 {}（租户 {}），下发指令 {} 条", hostname, tenant, commands.size());
+            } else if (due) {
+                log.info("心跳成功：主机 {}（租户 {}），近 {} 秒 {} 次心跳，无待下发指令",
+                        hostname, tenant, Math.max(1, HB_LOG_INTERVAL_MS / 1000), hitCount);
+            }
         } else {
             log.warn("心跳处理异常：主机 {}（租户 {}）部分步骤降级：{}",
                     hostname, tenant, truncate(String.join("; ", degraded), 200));
@@ -1133,6 +1162,22 @@ public class AgentController {
 
     private static String env(String name, String fallback) {
         return Config.get(name, fallback);
+    }
+
+    /** 心跳日志是否到点：首次（lastMs=0）立即打；间隔配 0 表示不限流。 */
+    static boolean hbLogDue(long nowMs, long lastMs, long intervalMs) {
+        if (intervalMs <= 0 || lastMs <= 0) {
+            return true;
+        }
+        return nowMs - lastMs >= intervalMs;
+    }
+
+    private static long longOf(String text, long fallback) {
+        try {
+            return Long.parseLong(text == null ? "" : text.trim());
+        } catch (RuntimeException ex) {
+            return fallback;
+        }
     }
 
     private static String truncate(String text, int max) {
