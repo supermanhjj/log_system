@@ -68,6 +68,14 @@ public class StorageService {
 
     private static final String DETAIL_INDEX_PATTERN = "logs-*-*";
 
+    /**
+     * 冷热分层默认关闭：只有集群真的配了 data_warm / data_cold 角色节点才应打开，
+     * 否则 allocate 会把索引卡在迁移阶段，主分片反而不可用。
+     */
+    private static final boolean ILM_TIERING = Config.getFlag("ILM_TIERING_ENABLED", false);
+    private static final int ILM_WARM_DAYS = Config.getInt("ILM_WARM_DAYS", 2);
+    private static final int ILM_COLD_DAYS = Config.getInt("ILM_COLD_DAYS", 7);
+
     public record IndexInfo(String name, long docs, long bytes, String health,
                             String createdAt, int ageDays, OffsetDateTime created) {
     }
@@ -457,15 +465,8 @@ public class StorageService {
     // ------------------------------------------------------------------ 保留期（ILM）
 
     private Map<String, Object> ilmPolicyBody(int detailDays) {
-        Map<String, Object> phases = new LinkedHashMap<>();
-        phases.put("hot", Map.of("min_age", "0ms", "actions", Map.of("set_priority", Map.of("priority", 100))));
-        if (detailDays > 2) {
-            int warmAt = Math.min(2, detailDays - 1);
-            phases.put("warm", Map.of("min_age", warmAt + "d",
-                    "actions", Map.of("forcemerge", Map.of("max_num_segments", 1))));
-        }
-        phases.put("delete", Map.of("min_age", detailDays + "d", "actions", Map.of("delete", Map.of())));
-        return Map.of("policy", Map.of("phases", phases));
+        return IlmPolicy.build(new IlmPolicy.Options(detailDays, ILM_TIERING,
+                ILM_WARM_DAYS, ILM_COLD_DAYS));
     }
 
     private int bindDetailRetention() {
@@ -497,6 +498,9 @@ public class StorageService {
         out.put("engine", "elasticsearch");
         out.put("deleteAfterDays", detailDays);
         out.put("mechanism", "ILM");
+        out.put("tiering", ILM_TIERING);
+        out.put("warmDays", ILM_WARM_DAYS);
+        out.put("coldDays", ILM_TIERING ? ILM_COLD_DAYS : null);
         out.put("boundIndices", bound);
         return out;
     }

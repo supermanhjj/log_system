@@ -32,6 +32,7 @@ public class IngestBootstrap {
 
     private static final int READY_TIMEOUT_SEC = Env.getInt("SEARCH_READY_TIMEOUT", 60);
     private static final int HEALTH_INTERVAL_SEC = Env.getInt("SOURCE_HEALTH_INTERVAL_SEC", 300);
+    private static final boolean CONSUMER_ONLY = MqConsumer.consumerOnly();
 
     private final IngestSchema schema;
     private final IngestDb db;
@@ -67,8 +68,11 @@ public class IngestBootstrap {
                     ex.getClass().getSimpleName(), ex.getMessage());
         }
         daemon("ingest-bootstrap", this::bootstrapDownstream);
-        daemon("ingest-alias-refresh", this::aliasRefreshLoop);
-        daemon("source-health-sweep", this::sourceHealthLoop);
+        if (!CONSUMER_ONLY) {
+            // 别名刷新与数据源巡检属于接入侧职责，消费实例重复跑只会两边互相覆盖状态
+            daemon("ingest-alias-refresh", this::aliasRefreshLoop);
+            daemon("source-health-sweep", this::sourceHealthLoop);
+        }
     }
 
     private static void daemon(String name, Runnable body) {
@@ -79,6 +83,13 @@ public class IngestBootstrap {
 
     private void bootstrapDownstream() {
         waitSearchReady();
+        // 消费专用实例（第 10 个 Deployment）只跑消费端：不建租户索引别名、不写业务表，
+        // 这些由接入实例负责，避免两个角色互相覆盖。
+        if (CONSUMER_ONLY) {
+            log.info("当前实例为消费专用实例（CONSUMER_ONLY=true），只启动 MQ 消费端");
+            consumer.start();
+            return;
+        }
         ensureTenantTargets();
         consumer.start();
     }

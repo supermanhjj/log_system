@@ -58,10 +58,29 @@ public class MqConsumer {
     }
     private static final String GROUP = Env.first("MQ_CONSUMER_GROUP", "ROCKETMQ_GROUP", "ruilog-ingest");
     private static final String START_FROM = Env.get("MQ_CONSUMER_START", "latest").trim().toLowerCase(Locale.ROOT);
-    private static final int BATCH = Env.getInt("MQ_CONSUMER_BATCH", 64);
+    private static final int BATCH = Env.getInt("MQ_CONSUMER_BATCH", 500);
+    /**
+     * 攒批窗口：队列空转/流量稀疏时，最多等这么久就把手上的消息刷出去。
+     * 有流量时按 BATCH 装满即走，不受这个值限制（否则会人为压低吞吐）。
+     */
+    private static final int FLUSH_MS = Math.max(10, Env.getInt("MQ_CONSUMER_FLUSH_MS", 200));
+    /**
+     * 进程角色：ingest=只接入、consumer=只消费、留空=两者都跑（兼容旧部署）。
+     *
+     * <p>刻意不复用 MQ_CONSUMER_ENABLED：那个键在 Nacos 里有值，而 Nacos 优先级高于
+     * 容器环境变量，靠 Deployment 的 env 覆盖它是不生效的（现场踩过）。
+     */
+    private static final String ROLE = Env.get("INGEST_ROLE", "").trim().toLowerCase(Locale.ROOT);
     private static final boolean ENABLED = envEnabled();
 
     private static boolean envEnabled() {
+        // 拆分部署：角色优先于 MQ_CONSUMER_ENABLED，避免 Nacos 里的全局开关把接入实例也打开
+        if ("ingest".equals(ROLE)) {
+            return false;
+        }
+        if ("consumer".equals(ROLE)) {
+            return true;
+        }
         String raw = Env.get("MQ_CONSUMER_ENABLED", "").trim().toLowerCase(Locale.ROOT);
         if (!raw.isEmpty()) {
             return !List.of("0", "false", "no", "off").contains(raw);
@@ -105,9 +124,19 @@ public class MqConsumer {
     }
 
     public Map<String, Object> health() {
+        Map<String, Object> out;
         synchronized (stats) {
-            return new LinkedHashMap<>(stats);
+            out = new LinkedHashMap<>(stats);
+            long now = System.currentTimeMillis();
+            Object lastOk = out.get("lastOkTs");
+            Object lastErr = out.get("lastErrTs");
+            // 距今多久没成功消费：现场判断「是不是卡住了」比看绝对时间戳更直观
+            out.put("sinceLastOkSec", lastOk instanceof Number n ? (now - n.longValue()) / 1000 : null);
+            out.put("sinceLastErrSec", lastErr instanceof Number n ? (now - n.longValue()) / 1000 : null);
+            out.put("batch", BATCH);
+            out.put("flushMs", FLUSH_MS);
         }
+        return out;
     }
 
     public boolean enabled() {
@@ -411,49 +440,50 @@ public class MqConsumer {
             while (!stop.get()) {
                 StompConnection conn = null;
                 try {
+                    // 读超时直接用攒批窗口：到期没消息就是「这批结束」，不再额外等
                     conn = new StompConnection(MqRouter.ACTIVEMQ_HOST, MqRouter.ACTIVEMQ_PORT,
-                            MqRouter.ACTIVEMQ_USER, MqRouter.ACTIVEMQ_PASSWORD, 5000, 30000);
+                            MqRouter.ACTIVEMQ_USER, MqRouter.ACTIVEMQ_PASSWORD, 5000, FLUSH_MS);
                     conn.subscribe(TOPIC, "client");
                     synchronized (stats) {
                         stats.put("queues", 1);
+                        stats.put("batch", BATCH);
+                        stats.put("flushMs", FLUSH_MS);
                         if (stats.get("startedAt") == null) {
                             stats.put("startedAt", System.currentTimeMillis());
                         }
                     }
                     while (!stop.get()) {
-                        StompConnection.Frame frame;
-                        try {
-                            frame = conn.readMessage();
-                        } catch (java.net.SocketTimeoutException idle) {
-                            // 30s 没有消息属正常空闲，不算故障
+                        List<StompConnection.Frame> frames = drain(conn);
+                        if (frames.isEmpty()) {
                             continue;
                         }
-                        if (frame == null) {
-                            continue;
-                        }
-                        Map<String, Object> doc = null;
-                        try {
-                            doc = Json.readMap(frame.bodyText());
-                        } catch (RuntimeException ex) {
-                            noteFailure(ex);
-                        }
-                        if (doc != null) {
-                            synchronized (stats) {
-                                stats.put("consumed", ((Number) stats.get("consumed")).longValue() + 1);
+                        List<Map<String, Object>> docs = new ArrayList<>(frames.size());
+                        List<String> acks = new ArrayList<>(frames.size());
+                        for (StompConnection.Frame frame : frames) {
+                            String ackId = frame.headers().get("ack");
+                            if (ackId != null) {
+                                acks.add(ackId);
                             }
                             try {
-                                writeBatch(List.of(doc));
-                                noteConsume(1);
+                                docs.add(Json.readMap(frame.bodyText()));
                             } catch (RuntimeException ex) {
+                                // 坏消息无法解析：记一次失败并照样 ack，否则它会永远堵在队头
                                 noteFailure(ex);
-                                // 不 ack 即重回队列；先断开重连，避免在坏消息上原地打转
+                            }
+                        }
+                        synchronized (stats) {
+                            stats.put("consumed", ((Number) stats.get("consumed")).longValue() + docs.size());
+                        }
+                        if (!docs.isEmpty()) {
+                            try {
+                                writeBatch(docs);
+                                noteConsume(docs.size());
+                            } catch (RuntimeException ex) {
+                                // 不 ack 即整批重回队列；先断开重连，避免在坏批次上原地打转
                                 throw ex;
                             }
                         }
-                        String ackId = frame.headers().get("ack");
-                        if (ackId != null) {
-                            conn.ack(ackId);
-                        }
+                        conn.ackMany(acks);
                     }
                 } catch (Exception ex) {
                     noteFailure(ex);
@@ -469,6 +499,34 @@ public class MqConsumer {
         thread.start();
     }
 
+    /**
+     * 从连接上攒一批消息：装满 BATCH 或窗口到期即返回。
+     *
+     * <p>之前是「读一条 → 写一条 → ack 一条」，每条都要一次 _bulk 往返（实测 3.3ms/条），
+     * 落库上限约 300 条/s；改成一次 bulk 写整批后，瓶颈交还给 ES 本身。
+     */
+    private List<StompConnection.Frame> drain(StompConnection conn) throws java.io.IOException {
+        List<StompConnection.Frame> frames = new ArrayList<>(Math.min(BATCH, 256));
+        long firstAt = System.currentTimeMillis();
+        while (!stop.get() && frames.size() < BATCH) {
+            StompConnection.Frame frame;
+            try {
+                frame = conn.readMessage();
+            } catch (java.net.SocketTimeoutException idle) {
+                // 窗口到期（或本来就空闲）：有货就刷，没货就回外层继续等
+                break;
+            }
+            if (frame == null) {
+                continue;
+            }
+            frames.add(frame);
+            if (System.currentTimeMillis() - firstAt >= FLUSH_MS) {
+                break;
+            }
+        }
+        return frames;
+    }
+
     private static void sleep(long ms) {
         try {
             Thread.sleep(ms);
@@ -479,6 +537,11 @@ public class MqConsumer {
 
     public static String resolveTopic() {
         return TOPIC;
+    }
+
+    /** 当前进程是否只做消费（接入接口应直接 503）。 */
+    public static boolean consumerOnly() {
+        return "consumer".equals(ROLE) || Env.flag("CONSUMER_ONLY", false);
     }
 
     public static int batchSize() {

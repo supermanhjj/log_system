@@ -65,6 +65,8 @@ public class IngestController {
 
     private static final int MAX_BATCH = Env.getInt("INGEST_MAX_BATCH", 1000);
     private static final int MAX_PAYLOAD = Env.getInt("INGEST_MAX_PAYLOAD", 50000);
+    /** 消费专用实例：只跑 MQ 消费，不对外提供写入入口（角色见 INGEST_ROLE）。 */
+    private static final boolean CONSUMER_ONLY = MqConsumer.consumerOnly();
 
     private final IngestSecurity security;
     private final SourceService sources;
@@ -78,6 +80,7 @@ public class IngestController {
     private final MqConsumer consumer;
     private final ChWriter ch;
     private final IngestDb db;
+    private final Backpressure backpressure;
 
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).build();
 
@@ -85,7 +88,8 @@ public class IngestController {
 
     public IngestController(IngestSecurity security, SourceService sources, TenantResolver tenants,
                             Pipeline pipeline, PipelineStore pipelineStore, EsClient es, IndexManager index,
-                            MqRouter mq, MqHealth mqHealth, MqConsumer consumer, ChWriter ch, IngestDb db) {
+                            MqRouter mq, MqHealth mqHealth, MqConsumer consumer, ChWriter ch, IngestDb db,
+                            Backpressure backpressure) {
         this.security = security;
         this.sources = sources;
         this.tenants = tenants;
@@ -98,6 +102,7 @@ public class IngestController {
         this.consumer = consumer;
         this.ch = ch;
         this.db = db;
+        this.backpressure = backpressure;
     }
 
     // ------------------------------------------------------------------
@@ -108,6 +113,7 @@ public class IngestController {
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("status", "ok");
         out.put("service", "ingest-service");
+        out.put("role", CONSUMER_ONLY ? "consumer" : "ingest");
         out.put("storageMode", mq.mode());
         // storageMode 是"直写 / 双写 / 走 MQ"的旧口径，华为云 MQ 是 ActiveMQ 而非 Kafka，
         // 单独暴露真实后端，避免看健康检查时误以为在跑 Kafka。
@@ -119,6 +125,7 @@ public class IngestController {
         out.put("kafkaWriter", kw);
         out.put("mqConsumer", consumer.health());
         out.put("mq", mqHealth.snapshot());
+        out.put("backpressure", backpressure.health());
         return out;
     }
 
@@ -139,6 +146,9 @@ public class IngestController {
     public Map<String, Object> ingest(@RequestBody Map<String, Object> payload,
                                       @RequestHeader(value = "Authorization", required = false) String authorization,
                                       @RequestHeader(value = "X-Api-Key", required = false) String apiKey) {
+        if (CONSUMER_ONLY) {
+            throw new BizException(503, "当前实例仅运行 MQ 消费端（CONSUMER_ONLY=true），不接收写入，请调用接入实例");
+        }
         Object raw = payload.get("records");
         if (raw == null) {
             raw = payload.get("logs");
@@ -190,6 +200,17 @@ public class IngestController {
         }
         pipeline.process(docs, tenant);
 
+        // 过载先在入口拒收（429），不要再出现「回 200、延迟一路涨到 9 秒」
+        Backpressure.Permit permit = backpressure.acquire(docs.size());
+        try {
+            return writeAdmitted(docs, tenant);
+        } finally {
+            permit.close();
+        }
+    }
+
+    /** 已拿到背压名额后的实际写入：ES / MQ / CH 任一路成功即算受理。 */
+    private Map<String, Object> writeAdmitted(List<Map<String, Object>> docs, String tenant) {
         Map<String, Object> written = new LinkedHashMap<>();
         written.put("elasticsearch", false);
         written.put("opensearch", false);
@@ -305,6 +326,9 @@ public class IngestController {
     @PostMapping("/ingest/collector")
     public Map<String, Object> ingestCollector(@RequestBody List<Object> records,
                                                @RequestHeader(value = "X-Collector-Key", required = false) String key) {
+        if (CONSUMER_ONLY) {
+            throw new BizException(503, "当前实例仅运行 MQ 消费端（CONSUMER_ONLY=true），不接收采集上报，请调用接入实例");
+        }
         TenantResolver.Collector collector = tenants.authorizeCollector(key);
         if (collector == null) {
             throw BizException.unauthorized("采集器凭证无效");
@@ -380,54 +404,60 @@ public class IngestController {
         int osOk = 0;
         int chOk = 0;
         List<String> errors = new ArrayList<>();
-        for (Map.Entry<String, List<Map<String, Object>>> e : buckets.entrySet()) {
-            String tenant = e.getKey();
-            List<Map<String, Object>> docs = e.getValue();
-            // 采集器一次 flush 可能上千条：按 MAX_BATCH 分片，避免单批过大整批被拒
-            for (int i = 0; i < docs.size(); i += MAX_BATCH) {
-                List<Map<String, Object>> part = docs.subList(i, Math.min(docs.size(), i + MAX_BATCH));
-                if (mq.useOpensearch()) {
-                    try {
-                        String idx = index.ensureWriteTarget(es, tenant);
-                        es.bulk(actions(idx, part));
-                        osOk += part.size();
-                    } catch (RuntimeException ex) {
-                        errors.add("opensearch[" + tenant + "]: " + ex.getMessage());
-                    }
-                }
-                if (mq.useKafka()) {
-                    try {
-                        kafkaOk += mq.publish(part, tenant);
-                        mqHealth.noteSuccess(db::exec);
-                    } catch (RuntimeException ex) {
-                        String backend = mq.backend();
-                        errors.add(backend + "[" + tenant + "]: " + ex.getMessage());
-                        mqHealth.noteFailure(backend,
-                                ex.getClass().getSimpleName() + ": " + ex.getMessage(), db::exec);
-                        long now = System.currentTimeMillis() / 1000;
-                        if (now - mqFailLogAt >= 30) {
-                            mqFailLogAt = now;
-                            logBiz.warn("MQ 写入失败：{} 不可用，已降级直写 Elasticsearch，原因 {}: {}",
-                                    backend, ex.getClass().getSimpleName(), ex.getMessage());
-                        }
+        int totalDocs = buckets.values().stream().mapToInt(List::size).sum();
+        Backpressure.Permit permit = backpressure.acquire(totalDocs);
+        try {
+            for (Map.Entry<String, List<Map<String, Object>>> e : buckets.entrySet()) {
+                String tenant = e.getKey();
+                List<Map<String, Object>> docs = e.getValue();
+                // 采集器一次 flush 可能上千条：按 MAX_BATCH 分片，避免单批过大整批被拒
+                for (int i = 0; i < docs.size(); i += MAX_BATCH) {
+                    List<Map<String, Object>> part = docs.subList(i, Math.min(docs.size(), i + MAX_BATCH));
+                    if (mq.useOpensearch()) {
                         try {
                             String idx = index.ensureWriteTarget(es, tenant);
                             es.bulk(actions(idx, part));
                             osOk += part.size();
-                        } catch (RuntimeException ex2) {
-                            errors.add("opensearch[" + tenant + "]: " + ex2.getMessage());
+                        } catch (RuntimeException ex) {
+                            errors.add("opensearch[" + tenant + "]: " + ex.getMessage());
                         }
                     }
-                }
-                if (ch.enabled()) {
-                    try {
-                        chOk += ch.publish(part, tenant);
-                    } catch (RuntimeException ex) {
-                        errors.add("clickhouse[" + tenant + "]: " + ex.getMessage());
+                    if (mq.useKafka()) {
+                        try {
+                            kafkaOk += mq.publish(part, tenant);
+                            mqHealth.noteSuccess(db::exec);
+                        } catch (RuntimeException ex) {
+                            String backend = mq.backend();
+                            errors.add(backend + "[" + tenant + "]: " + ex.getMessage());
+                            mqHealth.noteFailure(backend,
+                                    ex.getClass().getSimpleName() + ": " + ex.getMessage(), db::exec);
+                            long now = System.currentTimeMillis() / 1000;
+                            if (now - mqFailLogAt >= 30) {
+                                mqFailLogAt = now;
+                                logBiz.warn("MQ 写入失败：{} 不可用，已降级直写 Elasticsearch，原因 {}: {}",
+                                        backend, ex.getClass().getSimpleName(), ex.getMessage());
+                            }
+                            try {
+                                String idx = index.ensureWriteTarget(es, tenant);
+                                es.bulk(actions(idx, part));
+                                osOk += part.size();
+                            } catch (RuntimeException ex2) {
+                                errors.add("opensearch[" + tenant + "]: " + ex2.getMessage());
+                            }
+                        }
                     }
+                    if (ch.enabled()) {
+                        try {
+                            chOk += ch.publish(part, tenant);
+                        } catch (RuntimeException ex) {
+                            errors.add("clickhouse[" + tenant + "]: " + ex.getMessage());
+                        }
+                    }
+                    accepted += part.size();
                 }
-                accepted += part.size();
             }
+        } finally {
+            permit.close();
         }
         if (!errors.isEmpty() && osOk == 0 && kafkaOk == 0 && chOk == 0) {
             throw new BizException(502, String.join("; ", errors.subList(0, Math.min(5, errors.size()))));

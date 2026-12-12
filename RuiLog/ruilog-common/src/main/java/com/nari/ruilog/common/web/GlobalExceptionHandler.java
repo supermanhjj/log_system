@@ -22,7 +22,13 @@ public class GlobalExceptionHandler {
 
     @ExceptionHandler(BizException.class)
     public ResponseEntity<Map<String, Object>> handleBiz(BizException ex) {
-        return body(ex.getStatus(), ex.getMessage());
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("detail", ex.getMessage());
+        ResponseEntity.BodyBuilder builder = ResponseEntity.status(HttpStatus.valueOf(ex.getStatus()));
+        if (ex.getRetryAfterSeconds() > 0) {
+            builder.header("Retry-After", String.valueOf(ex.getRetryAfterSeconds()));
+        }
+        return builder.body(body);
     }
 
     @ExceptionHandler({MethodArgumentNotValidException.class, BindException.class})

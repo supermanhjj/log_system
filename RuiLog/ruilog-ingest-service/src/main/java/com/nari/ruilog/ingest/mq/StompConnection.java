@@ -93,6 +93,94 @@ public class StompConnection implements AutoCloseable {
         out.flush();
     }
 
+    /**
+     * 一次写入一批消息：所有帧先进缓冲区，最后一次 flush。
+     *
+     * <p>逐条 send 时每条都要 flush 一次，200 条就是 200 次系统调用 + 200 个
+     * RECEIPT 帧；批量写完只 flush 一次，配合事务把回执数从 N 降到 1。
+     *
+     * @param txId      非空时把整批消息放进同一个 STOMP 事务
+     * @param receiptId 非空时在该帧上要求回执（一般只在事务的最后一条或 COMMIT 上要）
+     * @return 写入的消息条数
+     */
+    public synchronized int sendBatch(String destination, java.util.List<String> bodies, boolean persistent,
+                                      String contentType, String tenant, String txId, String receiptId)
+            throws IOException {
+        if (bodies == null || bodies.isEmpty()) {
+            return 0;
+        }
+        out.write(batchFrames(destination, bodies, persistent, contentType, tenant, txId, receiptId));
+        out.flush();
+        return bodies.size();
+    }
+
+    /** 拼装一批 SEND 帧（抽成静态方法便于单测：不用真连 broker 也能校验帧结构与回执收敛）。 */
+    static byte[] batchFrames(String destination, java.util.List<String> bodies, boolean persistent,
+                              String contentType, String tenant, String txId, String receiptId) {
+        ByteArrayOutputStream buf = new ByteArrayOutputStream(4096);
+        for (int i = 0; i < bodies.size(); i++) {
+            byte[] body = bodies.get(i).getBytes(StandardCharsets.UTF_8);
+            StringBuilder head = new StringBuilder("SEND\n");
+            head.append("destination:").append(destination).append('\n');
+            head.append("content-type:").append(contentType == null ? "application/json" : contentType).append('\n');
+            head.append("persistent:").append(persistent).append('\n');
+            if (tenant != null && !tenant.isEmpty()) {
+                head.append("tenant:").append(tenant).append('\n');
+            }
+            if (txId != null && !txId.isEmpty()) {
+                head.append("transaction:").append(txId).append('\n');
+            }
+            // 回执只挂在一帧上（事务模式挂 COMMIT），避免 broker 回 N 个 RECEIPT
+            if (receiptId != null && !receiptId.isEmpty() && i == bodies.size() - 1) {
+                head.append("receipt:").append(receiptId).append('\n');
+            }
+            head.append("content-length:").append(body.length).append("\n\n");
+            buf.writeBytes(head.toString().getBytes(StandardCharsets.UTF_8));
+            buf.writeBytes(body);
+            buf.write('\0');
+        }
+        return buf.toByteArray();
+    }
+
+    public synchronized void begin(String txId) throws IOException {
+        writeFrame("BEGIN\ntransaction:" + txId + "\n\n");
+    }
+
+    public synchronized void commit(String txId, String receiptId) throws IOException {
+        StringBuilder frame = new StringBuilder("COMMIT\ntransaction:").append(txId).append('\n');
+        if (receiptId != null && !receiptId.isEmpty()) {
+            frame.append("receipt:").append(receiptId).append('\n');
+        }
+        frame.append('\n');
+        writeFrame(frame.toString());
+    }
+
+    public synchronized void abort(String txId) {
+        try {
+            writeFrame("ABORT\ntransaction:" + txId + "\n\n");
+        } catch (IOException ignored) {
+            // 事务中止失败说明连接已不可用，由重连兜底
+        }
+    }
+
+    /** 批量 ACK：一次 flush 确认整批，避免每条一次系统调用。 */
+    public synchronized void ackMany(java.util.List<String> ackIds) throws IOException {
+        if (ackIds == null || ackIds.isEmpty()) {
+            return;
+        }
+        ByteArrayOutputStream buf = new ByteArrayOutputStream(64 * ackIds.size());
+        for (String id : ackIds) {
+            buf.write(("ACK\nid:" + id + "\n\n" + '\0').getBytes(StandardCharsets.UTF_8));
+        }
+        out.write(buf.toByteArray());
+        out.flush();
+    }
+
+    private void writeFrame(String frame) throws IOException {
+        out.write((frame + '\0').getBytes(StandardCharsets.UTF_8));
+        out.flush();
+    }
+
     public synchronized String subscribe(String destination, String ackMode) throws IOException {
         String id = "sub-" + (++subscriptionSeq);
         String frame = "SUBSCRIBE\nid:" + id + "\ndestination:" + destination

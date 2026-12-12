@@ -64,6 +64,8 @@ common:
   ACTIVEMQ_DEST_TYPE: "queue"
   ACTIVEMQ_SSL: "0"
   ACTIVEMQ_PERSISTENT: "true"
+  # 消费角色由 Deployment 的 INGEST_ROLE 决定（ingest / consumer）。Nacos 优先级高于容器 env，
+  # 所以不要再靠改这里的 MQ_CONSUMER_ENABLED 来控制哪个 Pod 消费。
   MQ_CONSUMER_ENABLED: "1"
   MQ_CONSUMER_START: "latest"
   MQ_CONSUMER_BATCH: "128"

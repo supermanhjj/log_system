@@ -392,6 +392,11 @@ spec:
             # 同一个镜像靠这个变量选择启动哪个服务
             - name: SERVICE_NAME
               value: ingest-service
+            # 消费端已拆到 ingest-consumer：接入实例不再消费，避免两类负载抢同一份 CPU。
+            # 用 INGEST_ROLE 而不是 MQ_CONSUMER_ENABLED：后者在 Nacos 里也有值，Nacos 优先级更高，
+            # 用 Deployment 的 env 覆盖不生效。
+            - name: INGEST_ROLE
+              value: ingest
             - name: POD_NAME
               valueFrom:
                 fieldRef:
@@ -423,6 +428,90 @@ spec:
             preStop:
               exec:
                 # 先摘流量再退出：graceful shutdown 会在 30s 内收尾在途请求
+                command: ["/bin/sh", "-c", "sleep 5"]
+      terminationGracePeriodSeconds: 40
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ingest-consumer
+  namespace: ruilog-managed
+  labels:
+    app: ingest-consumer
+    app.kubernetes.io/part-of: ruilog
+  annotations:
+    ruilog.io/role: "MQ 消费：按批 bulk 写 Elasticsearch / ClickHouse，不接流量"
+spec:
+  # 队列语义天然竞争消费，横向扩容直接加副本；每个副本都是独立的消费连接
+  replicas: 1
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app: ingest-consumer
+  template:
+    metadata:
+      labels:
+        app: ingest-consumer
+    spec:
+      containers:
+        - name: ingest-consumer
+          image: '<IMAGE_PREFIX>/backend:<TAG>'
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8000
+              name: http
+          envFrom:
+            - configMapRef:
+                name: ruilog-nacos
+          env:
+            # 同一个镜像：SERVICE_NAME 仍是 ingest-service，靠 CONSUMER_ONLY 只起消费端
+            - name: SERVICE_NAME
+              value: ingest-service
+            # consumer=只消费：接入接口直接 503，不参与负载均衡
+            - name: INGEST_ROLE
+              value: consumer
+            # 攒批大小与窗口：容量按「批大小 / 窗口」估，5000 条/s 需 500 条 / 100ms 以上
+            - name: MQ_CONSUMER_BATCH
+              value: "500"
+            - name: MQ_CONSUMER_FLUSH_MS
+              value: "200"
+            - name: JAVA_OPTS
+              value: "-XX:MaxRAMPercentage=70 -XX:+ExitOnOutOfMemoryError -Duser.timezone=Asia/Shanghai"
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 25
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 6
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 90
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: 200m
+              memory: 512Mi
+            limits:
+              cpu: "2"
+              memory: 1536Mi
+          lifecycle:
+            preStop:
+              exec:
                 command: ["/bin/sh", "-c", "sleep 5"]
       terminationGracePeriodSeconds: 40
 
