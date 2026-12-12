@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  RuiLog 统一日志配置（Python 版 services/log_setup.py 的 Java 等价实现）。
+
+  三条原则，与 Python 版一致：
+    1. 只写 stdout：容器日志即数据源，不落本地文件，多副本不会写冲突；
+    2. 单行 JSON：采集端直接按字段取，不再做文本正则解析；
+    3. 降噪：第三方库降到 WARN，避免连接重试之类的英文碎片淹没业务日志。
+
+  各服务通过 application.yml 的 logging.config 指向本文件（classpath:ruilog-logback.xml）。
+-->
+<configuration scan="false">
+
+    <variable name="LOG_LEVEL" value="${LOG_LEVEL:-INFO}"/>
+
+    <appender name="STDOUT" class="ch.qos.logback.core.ConsoleAppender">
+        <encoder class="com.nari.ruilog.common.log.JsonLogEncoder"/>
+    </appender>
+
+    <!-- 第三方库降噪：与 Python 版把 httpx/urllib3/kafka/stomp 提到 WARNING 同理 -->
+    <logger name="org.apache.kafka" level="WARN"/>
+    <logger name="org.apache.rocketmq" level="WARN"/>
+    <logger name="org.apache.http" level="WARN"/>
+    <logger name="org.elasticsearch" level="WARN"/>
+    <logger name="okhttp3" level="WARN"/>
+    <logger name="reactor.netty" level="WARN"/>
+    <logger name="io.netty" level="WARN"/>
+
+    <!-- 启动期框架自述（Servlet 初始化、连接池建连、Tomcat 生命周期）不进业务日志：
+         与 Python 版把 uvicorn 启动/关闭输出直接静默同理，进程生命周期由 app.startup 表达 -->
+    <logger name="com.zaxxer.hikari" level="WARN"/>
+    <logger name="org.apache.catalina" level="WARN"/>
+    <logger name="org.springframework.web.servlet.DispatcherServlet" level="WARN"/>
+    <logger name="org.springframework.boot.web.embedded" level="WARN"/>
+    <logger name="org.springframework.boot.actuate.endpoint.web" level="WARN"/>
+    <logger name="org.hibernate.validator" level="WARN"/>
+    <logger name="org.apache.coyote" level="WARN"/>
+
+    <!-- 平台自身：INFO 起步，关键节点（启动、索引轮转、MQ 恢复、告警分析）留痕 -->
+    <logger name="com.nari.ruilog" level="INFO"/>
+
+    <root level="${LOG_LEVEL}">
+        <appender-ref ref="STDOUT"/>
+    </root>
+</configuration>

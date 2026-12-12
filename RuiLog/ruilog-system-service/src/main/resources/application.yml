@@ -20,6 +20,8 @@ management:
         enabled: true
 
 logging:
+  # 统一 JSON 日志（字段口径与 Python 版 log_setup.py 对齐）
+  config: classpath:ruilog-logback.xml
   level:
     root: INFO
     com.nari.ruilog: INFO
