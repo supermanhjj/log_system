@@ -153,9 +153,15 @@ public class StorageController {
         // 先让存储引擎真正生效，再落库：反过来会出现「界面显示已改、实际没生效」
         Map<String, Object> applied = new LinkedHashMap<>();
         List<String> errors = new ArrayList<>();
-        if (req.retainDays() != null) {
+        // 保留期和分级策略都落在同一份 ILM 策略里，任一项变化都要重新下发
+        if (req.retainDays() != null || req.hotColdStrategy() != null) {
+            Map<String, Object> current = storage.readConfig();
+            int days = req.retainDays() != null ? req.retainDays()
+                    : ((Number) current.get("retainDays")).intValue();
+            String strategy = req.hotColdStrategy() != null ? req.hotColdStrategy()
+                    : String.valueOf(current.get("hotColdStrategy"));
             try {
-                applied.put("opensearch", storage.applyDetailRetention(req.retainDays()));
+                applied.put("opensearch", storage.applyDetailRetention(days, strategy));
             } catch (Exception ex) {
                 errors.add("Elasticsearch ILM: " + ex.getClass().getSimpleName() + ": "
                         + EsClient.truncate(String.valueOf(ex.getMessage()), 160));

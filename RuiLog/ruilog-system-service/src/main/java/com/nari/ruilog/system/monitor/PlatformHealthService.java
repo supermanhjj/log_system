@@ -179,7 +179,8 @@ public class PlatformHealthService {
             try {
                 Map<String, Object> cfg = storage.readConfig();
                 Map<String, Object> applied = storage.applyDetailRetention(
-                        ((Number) cfg.get("retainDays")).intValue());
+                        ((Number) cfg.get("retainDays")).intValue(),
+                        String.valueOf(cfg.get("hotColdStrategy")));
                 log.info("保留策略已绑定到存量索引：{}", applied);
                 return;
             } catch (Exception ex) {

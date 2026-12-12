@@ -55,26 +55,21 @@ public class StorageService {
     public record Strategy(String value, String label, int hotDays) {
     }
 
+    // 分级策略就是 ILM 的开关：选「关闭」只按保留期删除，选其他档位按窗口配分层。
     public static final List<Strategy> STRATEGIES = List.of(
-            new Strategy("hot7d", "热数据 7 天 / 冷数据归档", 7),
-            new Strategy("hot30d", "热数据 30 天 / 冷数据归档", 30),
-            new Strategy("allhot", "全量热存储", 0));
+            new Strategy(IlmPolicy.STRATEGY_HOT_7D, "热数据 7 天 / 冷数据归档", 7),
+            new Strategy(IlmPolicy.STRATEGY_HOT_30D, "热数据 30 天 / 冷数据归档", 30),
+            new Strategy(IlmPolicy.STRATEGY_ALL_HOT, "全量热存储（不迁移）", 0),
+            new Strategy(IlmPolicy.STRATEGY_OFF, "关闭（不分层，仅按保留期删除）", 0));
 
     private static final Map<String, Integer> HOT_DAYS = Map.of(
-            "hot7d", 7, "hot30d", 30, "allhot", 0);
+            IlmPolicy.STRATEGY_HOT_7D, 7, IlmPolicy.STRATEGY_HOT_30D, 30,
+            IlmPolicy.STRATEGY_ALL_HOT, 0, IlmPolicy.STRATEGY_OFF, 0);
 
     private static final Map<String, Integer> RANGES = Map.of(
             "近 7 天", 7, "近 30 天", 30, "近 90 天", 90);
 
     private static final String DETAIL_INDEX_PATTERN = "logs-*-*";
-
-    /**
-     * 冷热分层默认关闭：只有集群真的配了 data_warm / data_cold 角色节点才应打开，
-     * 否则 allocate 会把索引卡在迁移阶段，主分片反而不可用。
-     */
-    private static final boolean ILM_TIERING = Config.getFlag("ILM_TIERING_ENABLED", false);
-    private static final int ILM_WARM_DAYS = Config.getInt("ILM_WARM_DAYS", 2);
-    private static final int ILM_COLD_DAYS = Config.getInt("ILM_COLD_DAYS", 7);
 
     public record IndexInfo(String name, long docs, long bytes, String health,
                             String createdAt, int ageDays, OffsetDateTime created) {
@@ -253,6 +248,14 @@ public class StorageService {
         cfg.put("quotaGB", totalGb);
         cfg.put("strategies", STRATEGIES.stream()
                 .map(s -> Map.of("value", s.value(), "label", s.label())).toList());
+        int retainDays = ((Number) r.get("retain_days")).intValue();
+        IlmPolicy.Plan plan = IlmPolicy.planFor(String.valueOf(r.get("hot_cold_strategy")), retainDays);
+        Map<String, Object> tiering = new LinkedHashMap<>();
+        tiering.put("enabled", plan.tiering());
+        tiering.put("strategy", plan.strategy());
+        tiering.put("warmDays", plan.warmDays() > 0 ? plan.warmDays() : null);
+        tiering.put("coldDays", plan.coldDays());
+        cfg.put("tiering", tiering);
         cfg.put("retentionOptions", RETENTION_DAYS);
         cfg.put("updatedAt", TimeFmt.cst(r.get("updated_at")));
         return cfg;
@@ -464,9 +467,8 @@ public class StorageService {
 
     // ------------------------------------------------------------------ 保留期（ILM）
 
-    private Map<String, Object> ilmPolicyBody(int detailDays) {
-        return IlmPolicy.build(new IlmPolicy.Options(detailDays, ILM_TIERING,
-                ILM_WARM_DAYS, ILM_COLD_DAYS));
+    private Map<String, Object> ilmPolicyBody(int detailDays, String strategy) {
+        return IlmPolicy.build(IlmPolicy.optionsFor(strategy, detailDays));
     }
 
     private int bindDetailRetention() {
@@ -486,9 +488,11 @@ public class StorageService {
         return rows.size();
     }
 
-    public Map<String, Object> applyDetailRetention(int detailDays) {
+    public Map<String, Object> applyDetailRetention(int detailDays, String strategy) {
+        IlmPolicy.Plan plan = IlmPolicy.planFor(strategy, detailDays);
         try {
-            es.put("/_ilm/policy/" + EsClient.DETAIL_RETENTION_POLICY, ilmPolicyBody(detailDays));
+            es.put("/_ilm/policy/" + EsClient.DETAIL_RETENTION_POLICY,
+                    ilmPolicyBody(detailDays, strategy));
         } catch (Exception ex) {
             throw EsClient.unavailable(ex);
         }
@@ -498,9 +502,10 @@ public class StorageService {
         out.put("engine", "elasticsearch");
         out.put("deleteAfterDays", detailDays);
         out.put("mechanism", "ILM");
-        out.put("tiering", ILM_TIERING);
-        out.put("warmDays", ILM_WARM_DAYS);
-        out.put("coldDays", ILM_TIERING ? ILM_COLD_DAYS : null);
+        out.put("strategy", plan.strategy());
+        out.put("tiering", plan.tiering());
+        out.put("warmDays", plan.warmDays() > 0 ? plan.warmDays() : null);
+        out.put("coldDays", plan.coldDays());
         out.put("boundIndices", bound);
         return out;
     }
