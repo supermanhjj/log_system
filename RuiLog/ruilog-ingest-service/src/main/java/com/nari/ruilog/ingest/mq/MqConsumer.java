@@ -64,6 +64,10 @@ public class MqConsumer {
      * 有流量时按 BATCH 装满即走，不受这个值限制（否则会人为压低吞吐）。
      */
     private static final int FLUSH_MS = Math.max(10, Env.getInt("MQ_CONSUMER_FLUSH_MS", 200));
+    /** 连续多少批「满批且无等待」就提示疑似积压。 */
+    private static final int LAG_BATCHES = Math.max(3, Env.getInt("MQ_CONSUMER_LAG_BATCHES", 10));
+    /** 单批写入超过这个耗时打一条慢写日志。 */
+    private static final int SLOW_WRITE_MS = Math.max(100, Env.getInt("MQ_CONSUMER_SLOW_MS", 1000));
     /**
      * 进程角色：ingest=只接入、consumer=只消费、留空=两者都跑（兼容旧部署）。
      *
@@ -437,6 +441,12 @@ public class MqConsumer {
     // ------------------------------------------------------------------
     private void startStomp() {
         Thread thread = new Thread(() -> {
+            boolean connectedBefore = false;
+            long downAt = 0;
+            int downCount = 0;
+            int fastFull = 0;
+            long lagLogAt = 0;
+            long slowLogAt = 0;
             while (!stop.get()) {
                 StompConnection conn = null;
                 try {
@@ -444,6 +454,17 @@ public class MqConsumer {
                     conn = new StompConnection(MqRouter.ACTIVEMQ_HOST, MqRouter.ACTIVEMQ_PORT,
                             MqRouter.ACTIVEMQ_USER, MqRouter.ACTIVEMQ_PASSWORD, 5000, FLUSH_MS);
                     conn.subscribe(TOPIC, "client");
+                    long now = System.currentTimeMillis();
+                    // 「已启动」不等于「已连上」：这里才是真正建链成功的时刻，必须单独记一条
+                    if (!connectedBefore) {
+                        log.info("MQ 消费端已连接：{}:{}，订阅 {}，批量 {}/{}ms",
+                                MqRouter.ACTIVEMQ_HOST, MqRouter.ACTIVEMQ_PORT, TOPIC, BATCH, FLUSH_MS);
+                        connectedBefore = true;
+                    } else {
+                        log.warn("MQ 消费端重连成功：断开 {} 秒，期间失败 {} 次",
+                                Math.max(1, (now - downAt) / 1000), downCount);
+                        downCount = 0;
+                    }
                     synchronized (stats) {
                         stats.put("queues", 1);
                         stats.put("batch", BATCH);
@@ -453,9 +474,21 @@ public class MqConsumer {
                         }
                     }
                     while (!stop.get()) {
+                        long drainAt = System.currentTimeMillis();
                         List<StompConnection.Frame> frames = drain(conn);
                         if (frames.isEmpty()) {
                             continue;
+                        }
+                        // 连续满批且几乎没等：说明队列里一直有货，属于积压的典型信号
+                        boolean full = frames.size() >= BATCH;
+                        boolean quick = System.currentTimeMillis() - drainAt
+                                < Math.max(20, FLUSH_MS / 2L);
+                        fastFull = (full && quick) ? fastFull + 1 : 0;
+                        long lagNow = System.currentTimeMillis();
+                        if (lagSuspected(fastFull) && lagNow - lagLogAt >= 60_000) {
+                            lagLogAt = lagNow;
+                            log.warn("MQ 队列疑似积压：连续 {} 批满批（每批 {} 条）且无等待，"
+                                    + "写入跟不上投递，请查 ES 写入耗时与消费实例数", fastFull, BATCH);
                         }
                         List<Map<String, Object>> docs = new ArrayList<>(frames.size());
                         List<String> acks = new ArrayList<>(frames.size());
@@ -475,8 +508,15 @@ public class MqConsumer {
                             stats.put("consumed", ((Number) stats.get("consumed")).longValue() + docs.size());
                         }
                         if (!docs.isEmpty()) {
+                            long writeAt = System.currentTimeMillis();
                             try {
                                 writeBatch(docs);
+                                long cost = System.currentTimeMillis() - writeAt;
+                                if (slowWrite(cost) && writeAt - slowLogAt >= 30_000) {
+                                    slowLogAt = writeAt;
+                                    log.warn("MQ 批量写入偏慢：{} 条耗时 {}ms（阈值 {}ms），"
+                                            + "多为 ES bulk 变慢或索引热点", docs.size(), cost, SLOW_WRITE_MS);
+                                }
                                 noteConsume(docs.size());
                             } catch (RuntimeException ex) {
                                 // 不 ack 即整批重回队列；先断开重连，避免在坏批次上原地打转
@@ -487,6 +527,9 @@ public class MqConsumer {
                     }
                 } catch (Exception ex) {
                     noteFailure(ex);
+                    // 记下断开起点：重连成功时要报出「断了多久、失败几次」
+                    downAt = System.currentTimeMillis();
+                    downCount++;
                     sleep(3000);
                 } finally {
                     if (conn != null) {
@@ -546,6 +589,16 @@ public class MqConsumer {
 
     public static int batchSize() {
         return BATCH;
+    }
+
+    /** 连续满批是否已达到「疑似积压」的阈值。 */
+    static boolean lagSuspected(int fastFullBatches) {
+        return fastFullBatches >= LAG_BATCHES;
+    }
+
+    /** 单批写入是否达到慢写阈值。 */
+    static boolean slowWrite(long costMs) {
+        return costMs >= SLOW_WRITE_MS;
     }
 
     public static List<String> backendHints() {
