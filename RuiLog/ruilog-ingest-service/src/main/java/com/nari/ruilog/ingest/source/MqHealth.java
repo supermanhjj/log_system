@@ -1,6 +1,7 @@
 package com.nari.ruilog.ingest.source;
 
 import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.time.ZoneId;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -103,7 +104,7 @@ public class MqHealth {
         if (!due) {
             return;
         }
-        LocalDateTime now = LocalDateTime.now(ZoneId.of("Asia/Shanghai"));
+        LocalDateTime now = LocalDateTime.ofInstant(java.time.Instant.now(), ZoneOffset.UTC);
         try {
             executor.run(UPSERT, EVENT_ID, "日志写入链路 MQ 降级", "警告", "采集网关", "mq", "数据接入",
                     "warn", LogSchema.truncate(backend + " 写入失败，已降级直写 Elasticsearch：" + reason, 500),
@@ -117,7 +118,7 @@ public class MqHealth {
         if (!isActive()) {
             return;
         }
-        LocalDateTime now = LocalDateTime.now(ZoneId.of("Asia/Shanghai"));
+        LocalDateTime now = LocalDateTime.ofInstant(java.time.Instant.now(), ZoneOffset.UTC);
         try {
             executor.run(RECOVER, now, now, "已恢复：MQ 写入链路正常", EVENT_ID);
         } catch (RuntimeException ex) {

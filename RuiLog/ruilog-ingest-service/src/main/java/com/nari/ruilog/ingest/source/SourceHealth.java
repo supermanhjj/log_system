@@ -107,11 +107,12 @@ public class SourceHealth {
                     log.warn("告警产生：数据源 {}（{}）日志静默告警，{}",
                             LogSchema.firstNonEmpty(item.get("name"), key), key, detail);
                 }
-            } else if ("运行中".equals(status)) {
+            } else if ("运行中".equals(status) || "维护中".equals(status)) {
+                // 运行中恢复写入 → 收口；人工置为维护中 → 也收口，避免告警长期挂账
                 executor.run(RECOVER, now, now, "已恢复：" + detail, eventId);
                 if (prev != null && LABEL_ALARM.contains(prev.status())) {
-                    log.info("告警恢复：数据源 {}（{}）日志写入恢复，{}",
-                            LogSchema.firstNonEmpty(item.get("name"), key), key, detail);
+                    log.info("告警恢复：数据源 {}（{}）状态转为 {}，{}",
+                            LogSchema.firstNonEmpty(item.get("name"), key), key, status, detail);
                 }
             }
         } catch (RuntimeException ex) {

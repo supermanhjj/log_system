@@ -744,7 +744,10 @@ public class AlarmController {
                     "SELECT event_id, name, level, source, component, group_name,"
                             + " health_status, detail, status, first_seen, last_seen"
                             + " FROM platform_health_events WHERE status = '告警中'"
-                            + " ORDER BY last_seen DESC");
+                            // 数据源静默事件按租户隔离；health:*/mq:* 等平台级事件对所有租户可见
+                            + " AND (event_id NOT LIKE 'source:%'"
+                            + "      OR event_id LIKE CONCAT('source:', ?, ':%'))"
+                            + " ORDER BY last_seen DESC", tenant);
         } catch (RuntimeException ex) {
             // 表尚未建立或 system-service 未启动时，不能拖垮日志告警列表
             log.warn("平台自监测事件读取跳过：{}", ex.getMessage());
