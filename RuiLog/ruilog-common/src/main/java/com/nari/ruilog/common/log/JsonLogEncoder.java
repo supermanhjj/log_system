@@ -32,7 +32,9 @@ public class JsonLogEncoder extends EncoderBase<ILoggingEvent> {
     private static final ObjectMapper MAPPER = new ObjectMapper();
     private static final DateTimeFormatter TS_FMT =
             DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSSXXX").withZone(ZoneId.systemDefault());
-    private static final String SERVICE = resolve("SERVICE_NAME", "ruilog-service");
+    // SERVICE_NAME 决定启动哪个 jar，必须保持部署单元名；LOG_SERVICE_NAME 只改日志里的
+    // service 字段（采集侧 source = service），用于同一镜像拆出的不同角色各自成源。
+    private static final String SERVICE = resolve("LOG_SERVICE_NAME", resolve("SERVICE_NAME", "ruilog-service"));
     private static final String HOST = resolveHost();
 
     @Override

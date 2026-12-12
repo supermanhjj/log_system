@@ -488,9 +488,12 @@ spec:
             - configMapRef:
                 name: ruilog-nacos
           env:
-            # 同一个镜像：SERVICE_NAME 仍是 ingest-service，靠 CONSUMER_ONLY 只起消费端
+            # SERVICE_NAME 决定启动哪个 jar，必须留 ingest-service；日志来源另用
+            # LOG_SERVICE_NAME 区分（采集侧 source = service），否则会和接入实例并成一个数据源
             - name: SERVICE_NAME
               value: ingest-service
+            - name: LOG_SERVICE_NAME
+              value: ingest-consumer
             # consumer=只消费：接入接口直接 503，不参与负载均衡
             - name: INGEST_ROLE
               value: consumer

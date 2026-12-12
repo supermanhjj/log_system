@@ -131,6 +131,7 @@ public class IngestSchema {
                 {"auth-service", "鉴权管理服务"},
                 {"dashboard-service", "看板服务"},
                 {"ingest-service", "内置计算服务"},
+                {"ingest-consumer", "内置消费服务"},
                 {"search-service", "检索服务"},
                 {"system-service", "平台管理服务"},
                 {"web", "平台网关"}}) {
