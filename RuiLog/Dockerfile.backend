@@ -54,6 +54,7 @@ COPY --from=build /src/ruilog-ai-service/target/ruilog-ai-service.jar /app/servi
 COPY --from=build /src/ruilog-agent-service/target/ruilog-agent-service.jar /app/services/
 COPY --from=build /root/.m2/repository/org/postgresql/postgresql/*/postgresql-*.jar /app/ext/postgres/
 COPY --from=build /root/.m2/repository/com/huawei/gaussdb/gsjdbc4/1.0.0/gsjdbc4-1.0.0.jar /app/ext/gaussdb/
+COPY --from=build /root/.m2/repository/com/mysql/mysql-connector-j/*/mysql-connector-j-*.jar /app/ext/mysql/
 COPY docker-entrypoint.sh /app/docker-entrypoint.sh
 # 网关模板与渲染脚本：web 的 initContainer 用它生成 nginx 配置（DNS/命名空间运行期注入）
 COPY deploy/release/config/nginx-k8s.conf /app/config/nginx-k8s.conf

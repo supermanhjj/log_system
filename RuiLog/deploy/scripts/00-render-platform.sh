@@ -26,12 +26,20 @@ set -a
 set +a
 
 required="IMAGE_PREFIX TAG DB_FLAVOR SEARCH_URL REDIS_HOST JWT_SECRET ADMIN_PASSWORD"
+# DB_DIALECT 决定连库协议：gaussdb/postgres=原生 PG 语法，mysql=PolarDB MySQL（运行时改写 SQL）
+DB_DIALECT="${DB_DIALECT:-postgres}"
 for key in $required; do
   eval "v=\${$key-}"
   [ -n "$v" ] || { echo "[render] deploy.env 缺少必填项 $key" >&2; exit 2; }
 done
 
 # 数据库按 DB_FLAVOR 校验，不能两边都空
+case "${DB_DIALECT}" in
+  gaussdb|postgres|postgresql|pg|polardb|polardb-pg) ;;
+  mysql|mariadb|polardb-mysql) ;;
+  *) echo "[render] DB_DIALECT 只能是 gaussdb/postgres/mysql，当前：${DB_DIALECT}" >&2; exit 2 ;;
+esac
+
 case "${DB_FLAVOR}" in
   gaussdb)
     for key in GAUSSDB_HOST GAUSSDB_PORT GAUSSDB_USER GAUSSDB_DB GAUSSDB_PASSWORD; do
@@ -40,10 +48,17 @@ case "${DB_FLAVOR}" in
     done
     ;;
   polardb)
-    for key in POLARDB_HOST POLARDB_PORT POLARDB_USER POLARDB_DB POLARDB_PASSWORD; do
-      eval "v=\${$key-}"
-      [ -n "$v" ] || { echo "[render] DB_FLAVOR=polardb 时缺少必填项 $key" >&2; exit 2; }
-    done
+    if [ "${DB_DIALECT}" = "mysql" ]; then
+      for key in POLARDB_MYSQL_HOST POLARDB_MYSQL_PORT POLARDB_MYSQL_USER POLARDB_MYSQL_DB POLARDB_MYSQL_PASSWORD; do
+        eval "v=\${$key-}"
+        [ -n "$v" ] || { echo "[render] DB_DIALECT=mysql 时缺少必填项 $key" >&2; exit 2; }
+      done
+    else
+      for key in POLARDB_HOST POLARDB_PORT POLARDB_USER POLARDB_DB POLARDB_PASSWORD; do
+        eval "v=\${$key-}"
+        [ -n "$v" ] || { echo "[render] DB_FLAVOR=polardb 时缺少必填项 $key" >&2; exit 2; }
+      done
+    fi
     ;;
   *)
     echo "[render] DB_FLAVOR 只能是 gaussdb 或 polardb，当前：${DB_FLAVOR}" >&2
@@ -72,4 +87,4 @@ fi
 
 echo "[render] 已生成 $OUT"
 echo "[render] 镜像 ${IMAGE_PREFIX}/backend:${TAG} 、 ${IMAGE_PREFIX}/frontend:${TAG}"
-echo "[render] 数据库 ${DB_FLAVOR}"
+echo "[render] 数据库 ${DB_FLAVOR}（方言 ${DB_DIALECT}）"

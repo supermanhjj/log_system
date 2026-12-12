@@ -23,8 +23,10 @@ data:
   NGINX_RESOLVER: ""
   # 平台自身租户 code
   PLATFORM_TENANT: "log-system"
-  # gaussdb=华为云 GaussDB（直连，原生驱动走私有认证码）；polardb=标准 PostgreSQL 协议
+  # gaussdb=华为云 GaussDB（直连，原生驱动走私有认证码）；polardb=阿里云 PolarDB
   DB_FLAVOR: "__DB_FLAVOR__"
+  # 数据库协议方言：gaussdb/postgres → 原生 PG 语法；mysql → 运行时改写（PolarDB MySQL 5.7/8.0）
+  DB_DIALECT: "__DB_DIALECT__"
   # GaussDB 真实地址（Java 版直连，不再经认证代理）
   GAUSSDB_HOST: "__GAUSSDB_HOST__"
   GAUSSDB_PORT: "__GAUSSDB_PORT__"
@@ -32,12 +34,18 @@ data:
   GAUSSDB_DB: "__GAUSSDB_DB__"
   # require=加密不校链；verify-full=校链
   GAUSSDB_SSLMODE: "__GAUSSDB_SSLMODE__"
-  # DB_FLAVOR=polardb 时生效，其余留空
+  # DB_FLAVOR=polardb 且 DB_DIALECT=postgres 时生效（PolarDB PG 版）
   POLARDB_HOST: "__POLARDB_HOST__"
   POLARDB_PORT: "__POLARDB_PORT__"
   POLARDB_USER: "__POLARDB_USER__"
   POLARDB_DB: "__POLARDB_DB__"
   POLARDB_SSLMODE: "__POLARDB_SSLMODE__"
+  # DB_FLAVOR=polardb 且 DB_DIALECT=mysql 时生效（PolarDB MySQL 版，端口 3306）
+  POLARDB_MYSQL_HOST: "__POLARDB_MYSQL_HOST__"
+  POLARDB_MYSQL_PORT: "__POLARDB_MYSQL_PORT__"
+  POLARDB_MYSQL_USER: "__POLARDB_MYSQL_USER__"
+  POLARDB_MYSQL_DB: "__POLARDB_MYSQL_DB__"
+  POLARDB_MYSQL_SSLMODE: "__POLARDB_MYSQL_SSLMODE__"
   # 每服务连接池上限
   DB_POOL_MAX: "10"
   DB_POOL_MIN: "1"
@@ -110,6 +118,7 @@ type: Opaque
 stringData:
   GAUSSDB_PASSWORD: "__GAUSSDB_PASSWORD__"
   POLARDB_PASSWORD: "__POLARDB_PASSWORD__"
+  POLARDB_MYSQL_PASSWORD: "__POLARDB_MYSQL_PASSWORD__"
   SEARCH_PASSWORD: "__SEARCH_PASSWORD__"
   REDIS_PASSWORD: "__REDIS_PASSWORD__"
   JWT_SECRET: "__JWT_SECRET__"

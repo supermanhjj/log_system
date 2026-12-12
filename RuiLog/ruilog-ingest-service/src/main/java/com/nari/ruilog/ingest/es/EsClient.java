@@ -223,6 +223,22 @@ public class EsClient {
         }
     }
 
+    /**
+     * 判断目标名是不是 data stream。
+     *
+     * <p>ES 7.16+ 自带一条 x-pack 管理的 {@code logs} 索引模板（pattern {@code logs-*-*}，
+     * 带 data_stream），PUT 同名索引会被建成 data stream；data stream 不接受写别名，
+     * 也不接受 index 动作，只接受 create。ES 8.5 与 7.10 不会这样处理。
+     */
+    public boolean existsDataStream(String name) {
+        try {
+            // data stream API 不支持 HEAD（返回 405），只能用 GET 并容忍 404。
+            return request("GET", "/_data_stream/" + name, null, null, null, 404).status() == 200;
+        } catch (RuntimeException ex) {
+            return false;
+        }
+    }
+
     public boolean existsAlias(String alias) {
         try {
             return request("HEAD", "/_alias/" + alias, null, null, null, 404).status() == 200;
@@ -280,7 +296,10 @@ public class EsClient {
                 }
                 lines.append(Json.write(payload)).append('\n');
             } else {
-                String key = "create".equals(op) ? "create" : "index";
+                // 没有 _id 的写入用 create：语义与 index 等价（自动生成 _id），
+                // 且能写进 ES 7.16+ 内置 logs 模板自动建成的 data stream（data stream 只接受 create）。
+                String key = "create".equals(op) || (!"index".equals(op) && !meta.containsKey("_id"))
+                        ? "create" : "index";
                 lines.append(Json.write(Map.of(key, meta))).append('\n');
                 lines.append(Json.write(a.getOrDefault("_source", Map.of()))).append('\n');
             }

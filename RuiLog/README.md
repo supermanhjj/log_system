@@ -9,7 +9,7 @@
 | 运行时 | JDK 17 (Temurin) | 现场/测试环境以 Java 为主，运维成熟 |
 | 框架 | Spring Boot 3.2.5 | Web / Validation / Actuator |
 | 构建 | Maven 3.9 + 阿里云镜像 | 构建阶段在 `maven:3.9-eclipse-temurin-17` 容器内 |
-| 数据库 | GaussDB（gsjdbc4） | **驱动原生支持认证码 10/12，不再需要 `ruilog-gaussdb-proxy`** |
+| 数据库 | GaussDB（gsjdbc4） / PolarDB MySQL（mysql-connector-j） | **驱动原生支持认证码 10/12，不再需要 `ruilog-gaussdb-proxy`**；同一镜像按 `DB_DIALECT` 切方言 |
 | ORM | MyBatis-Plus | 复杂 SQL 用 XML，简单 CRUD 用 Wrapper |
 | 前端 | 沿用现有 Vue（`../frontend`） | API 契约冻结，前端代码零改动 |
 
@@ -117,12 +117,20 @@ sed 's/namespace: ruilog-managed/namespace: ruilog-java/' deploy/manifests/ruilo
 
 ### 驱动策略（重要）
 
-GaussDB 驱动 `gsjdbc4` 与标准 PostgreSQL 驱动 **不进 fat jar**，运行时按 `DB_FLAVOR` 外挂：
+GaussDB 驱动 `gsjdbc4`、标准 PostgreSQL 驱动、MySQL 驱动 **都不进 fat jar**，运行时按方言外挂：
 
-- `DB_FLAVOR=gaussdb` → `/app/ext/gaussdb`（gsjdbc4，支持认证码 10/12）
-- 其他（polardb / 本地 PG） → `/app/ext/postgres`（标准 pgjdbc）
+- `DB_DIALECT=gaussdb` → `/app/ext/gaussdb`（gsjdbc4，支持认证码 10/12）
+- `DB_DIALECT=postgres`（PolarDB PG / 本地 PG） → `/app/ext/postgres`（标准 pgjdbc）
+- `DB_DIALECT=mysql`（PolarDB MySQL 5.7/8.0） → `/app/ext/mysql`（mysql-connector-j）
 
-这样同一镜像既能连 GaussDB，也能在本地用 PostgreSQL 验证；镜像启动日志会打印 `[ruilog] driver=...`。
+这样同一镜像既能连 GaussDB / PolarDB PG，也能连 PolarDB MySQL；镜像启动日志会打印 `[ruilog] driver=...`。
+
+### SQL 双方言（一套代码）
+
+业务 SQL 只写一套 PostgreSQL 语法，`ruilog-common` 的 `RuiLogJdbcTemplate` 在执行前按方言改写：
+`::jsonb` 去类型、`ILIKE`→`LIKE`、`col @> ?::jsonb`→`JSON_CONTAINS(col,?)`、`ON CONFLICT`→`ON DUPLICATE KEY UPDATE`、
+`RETURNING` 拆成「先写后查」、`key/match/value/action` 保留字列名加反引号；MySQL 首启用 `GET_LOCK` 串行执行内置
+`db/ruilog_schema_mysql.sql`（29 张表）。PG 路径不改写、行为与之前完全一致。
 
 注意（踩过的坑）：父 POM 里配 `excludeGroupIds` **不生效**——spring-boot repackage 会把 `provided` 作用域的依赖一并打进 `BOOT-INF/lib`。只在父 POM 排除时，本地连 PostgreSQL 仍会报 `Protocol error. Session setup failed.`（gsjdbc4 抢先接管 `jdbc:postgresql://`，把 SCRAM 当 GaussDB 私有认证解析）。
 最终做法：**各服务 pom 不声明 gsjdbc4 依赖**，代码只用 JDBC 标准 API（不 `instanceof PGobject`），镜像里两份驱动都放 `/app/ext` 按需挂载。

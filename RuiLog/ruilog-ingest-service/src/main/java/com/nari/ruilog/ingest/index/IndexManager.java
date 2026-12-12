@@ -43,6 +43,8 @@ public class IndexManager {
     private static final double RETRY_MAX = Env.getDouble("INDEX_ALIAS_RETRY_MAX", 5.0);
 
     private final Map<String, String> ready = new ConcurrentHashMap<>();
+    /** 已确认当天索引是 data stream 的租户 → 日期；命中后不再重复探测。 */
+    private final Map<String, String> dataStreams = new ConcurrentHashMap<>();
     private final Map<String, Long> failLogAt = new ConcurrentHashMap<>();
     private final Object lock = new Object();
 
@@ -129,6 +131,27 @@ public class IndexManager {
         String date = indexDate();
         synchronized (lock) {
             String wa = writeAlias(t);
+            String idx = dailyIndex(t, date);
+
+            // ES 7.16+ 的内置 logs 模板会把同名索引建成 data stream：它不能挂写别名，
+            // 也不接受 index 动作（只接受 create），所以直接以 data stream 名为写入目标。
+            if (!date.equals(dataStreams.get(t))) {
+                try {
+                    if (client.existsDataStream(idx)) {
+                        dataStreams.put(t, date);
+                        log.info("租户 {} 的当天索引 {} 是 data stream，按 data stream 直写（不建写别名）", t, idx);
+                    }
+                } catch (RuntimeException ignored) {
+                    // 探测失败按普通索引继续
+                }
+            }
+            if (date.equals(dataStreams.get(t))) {
+                if (failLogAt.remove(t) != null) {
+                    log.info("租户 {} 恢复 data stream 写入：{}", t, idx);
+                }
+                return idx;
+            }
+
             if (date.equals(ready.get(t))) {
                 try {
                     if (client.existsAlias(wa)) {
@@ -140,7 +163,6 @@ public class IndexManager {
                 ready.remove(t);
             }
 
-            String idx = dailyIndex(t, date);
             String ra = readAlias(t);
 
             try {

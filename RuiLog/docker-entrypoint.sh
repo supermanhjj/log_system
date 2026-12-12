@@ -12,10 +12,14 @@ if [ ! -f "$JAR" ]; then
   exit 1
 fi
 
-# 驱动外挂：GaussDB 用 gsjdbc4（原生过认证码 10/12），其余用标准 pgjdbc
+# 驱动外挂：GaussDB 用 gsjdbc4（原生过认证码 10/12），MySQL 用 mysql-connector-j，
+# 其余（PolarDB PG / 原生 PG）用标准 pgjdbc
 EXT=/app/ext/postgres
 if [ "$DB_FLAVOR" = "gaussdb" ]; then
   EXT=/app/ext/gaussdb
+elif [ "$DB_DIALECT" = "mysql" ] || [ "$DB_DIALECT" = "polardb-mysql" ] \
+     || [ "$DB_FLAVOR" = "mysql" ] || [ "$DB_FLAVOR" = "polardb-mysql" ]; then
+  EXT=/app/ext/mysql
 fi
 
 echo "[ruilog] service=${SVC} driver=${EXT} jar=${JAR}"

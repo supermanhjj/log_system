@@ -194,6 +194,7 @@ PROFILES = {
         "db_code": "GaussDB",
         "db_port": "8000",
         "db_flavor": "gaussdb",
+        "db_dialect": "gaussdb",
         "db_desc": "华为云 GaussDB 选 PostgreSQL 兼容模式实例，记录内网地址、端口（默认 8000）、库名与账号。",
         "redis": "DCS Redis 5.0",
         "es": "CSS 云搜索服务 Elasticsearch 8.x",
@@ -211,11 +212,13 @@ PROFILES = {
         "mode": "nacos",
         "manifest": "ruilog-ack-nacos-startup.yaml",
         "nacos_file": "ruilog-application-aliyun.yaml",
-        "db": "PolarDB PostgreSQL 版",
-        "db_code": "PolarDB",
-        "db_port": "5432",
+        "db": "PolarDB MySQL 版（5.7 / 8.0）",
+        "db_code": "PolarDBMySQL",
+        "db_port": "3306",
         "db_flavor": "polardb",
-        "db_desc": "阿里云 PolarDB 选 PostgreSQL 兼容版（Java 版镜像只内置 PostgreSQL 驱动，MySQL 版暂不支持）。",
+        "db_dialect": "mysql",
+        "db_desc": "阿里云 PolarDB 选 MySQL 8.0 版（5.7 亦可）。Java 版同一镜像按 DB_DIALECT=mysql 走 MySQL 方言，"
+                    "建库用 utf8mb4，首次启动自动建 29 张表；如现场给的是 PolarDB PG 版，把 DB_DIALECT 改 postgres、端口改 5432 即可。",
         "redis": "云数据库 Redis / Tair 5.0",
         "es": "阿里云 Elasticsearch 8.x",
         "mq": "云消息队列 RocketMQ 版",
@@ -232,11 +235,12 @@ PROFILES = {
         "mode": "render",
         "manifest": "ruilog-managed.template.yaml",
         "nacos_file": "",
-        "db": "PolarDB PostgreSQL 版",
-        "db_code": "PolarDB",
-        "db_port": "5432",
+        "db": "PolarDB MySQL 版（5.7 / 8.0）",
+        "db_code": "PolarDBMySQL",
+        "db_port": "3306",
         "db_flavor": "polardb",
-        "db_desc": "阿里云 PolarDB 选 PostgreSQL 兼容版（Java 版镜像只内置 PostgreSQL 驱动）。",
+        "db_dialect": "mysql",
+        "db_desc": "阿里云 PolarDB 选 MySQL 8.0 版（5.7 亦可）；DB_DIALECT=mysql 时服务自动走 MySQL 方言并自建表。",
         "redis": "云数据库 Redis / Tair 5.0",
         "es": "阿里云 Elasticsearch 8.x",
         "mq": "云消息队列 RocketMQ 版",
@@ -257,6 +261,7 @@ PROFILES = {
         "db_code": "GaussDB",
         "db_port": "8000",
         "db_flavor": "gaussdb",
+        "db_dialect": "gaussdb",
         "db_desc": "华为云 GaussDB 选 PostgreSQL 兼容模式实例，端口默认 8000。",
         "redis": "DCS Redis 5.0",
         "es": "CSS 云搜索服务 Elasticsearch 8.x",
@@ -309,9 +314,12 @@ def deploy_doc(p: dict, out: Path) -> None:
     bullet(doc, "**配置方式保持两条路**：云上清单走 Nacos（CONFIG_SOURCE=nacos，业务键在配置中心）；"
                 "PaaS 场景可用通用模板的 ConfigMap（CONFIG_SOURCE 缺省即 env）。两条路读同一批键名。")
     bullet(doc, "**接口契约不变**：149 个端点、前端页面、数据表结构与 Python 版一致，前端无需改动。")
+    bullet(doc, "**数据库双方言**：业务 SQL 只写一套（PostgreSQL 语法），运行时按 DB_DIALECT 改写为 MySQL 方言；"
+                "同一镜像既可连 GaussDB / PolarDB PG，也可连 PolarDB MySQL 5.7 / 8.0，不需要两套镜像或两份代码。")
 
     h2(doc, "1.4 边界与约束")
-    bullet(doc, "数据库只支持 PostgreSQL 协议（GaussDB PG 兼容模式 / PolarDB PG 版 / 原生 PostgreSQL）；MySQL 暂不支持。")
+    bullet(doc, "数据库支持两类协议：PostgreSQL（GaussDB PG 兼容模式 / PolarDB PG 版 / 原生 PG）与 MySQL"
+                "（PolarDB MySQL 5.7 / 8.0、MySQL 5.7 / 8.0），由 DB_DIALECT 切换。")
     bullet(doc, "配置在启动时加载，Nacos 改了配置要滚动重启对应服务，不做运行期热更新。")
     bullet(doc, "Nacos 模式读不到配置会直接启动失败并打印 [nacos] 原因，不会带着默认值假启动。")
     bullet(doc, "Redis 只用于计数与短期状态（INCR / EXPIRE / 心跳），不做持久化存储。")
@@ -341,7 +349,8 @@ def deploy_doc(p: dict, out: Path) -> None:
            ["ruilog-fluent-bit", "集群内采集器 DaemonSet",
             f"{VERSION}-amd64 / {VERSION}-arm64", "x86_64 / aarch64"]],
           [4.6, 7.0, 4.6, 3.0])
-    note(doc, "后端镜像里同时带 PostgreSQL 驱动与 gsjdbc4，按 DB_FLAVOR 自动选择，不需要两套镜像。")
+    note(doc, "后端镜像外挂三个 JDBC 驱动（PostgreSQL / gsjdbc4 / MySQL），启动时按 DB_DIALECT 只加载对应一个，"
+              "不需要两套镜像。")
 
     h2(doc, "2.3 部署前必须确认的参数")
     table(doc, ["参数", "含义", "取值示例"],
@@ -376,13 +385,24 @@ def deploy_doc(p: dict, out: Path) -> None:
 
     h2(doc, f"3.2 数据库（{p['db']}）")
     para(doc, p["db_desc"])
-    para(doc, "创建库与账号（PostgreSQL 协议；GaussDB 用 gsql，PolarDB 用 psql）：")
-    code(doc, "CREATE DATABASE ruilog ENCODING 'UTF8';\n"
-              "CREATE USER ruilog WITH PASSWORD '<库口令>';\n"
-              "GRANT ALL PRIVILEGES ON DATABASE ruilog TO ruilog;")
-    para(doc, "表结构两种方式任选：一是不执行任何 SQL，各服务首次启动会自建表并补齐字段（本版建表逻辑内置）；"
-              "二是先执行 init/sql 下的建表脚本，便于 DBA 提前审 DDL。两条路结果一致，重复执行不会报错。")
-    code(doc, "psql -h <库地址> -p " + p["db_port"] + " -U ruilog -d ruilog -f init/sql/ruilog-schema-pgcompat.sql")
+    if p.get("db_dialect") == "mysql":
+        para(doc, "创建库与账号（MySQL 协议，必须 utf8mb4，否则中文与告警规则里的 JSON 会截断）：")
+        code(doc, "CREATE DATABASE ruilog DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci;\n"
+                  "CREATE USER 'ruilog'@'%' IDENTIFIED BY '<库口令>';\n"
+                  "GRANT ALL PRIVILEGES ON ruilog.* TO 'ruilog'@'%';\n"
+                  "FLUSH PRIVILEGES;")
+        para(doc, "表结构两种方式任选：一是不执行任何 SQL，各服务首次启动会自建表（MySQL 建表脚本内置在镜像里，"
+                  "用 GET_LOCK 串行化，多副本同时启动也只会建一次）；二是先执行 init/sql 下的脚本，便于 DBA 提前审 DDL。")
+        code(doc, "mysql -h <库地址> -P " + p["db_port"] + " -u ruilog -p ruilog < init/sql/ruilog-schema-mysql.sql")
+        note(doc, "PolarDB MySQL 若开了 SSL，把 POLARDB_MYSQL_SSLMODE 设成 require；内网明文就设 disable。")
+    else:
+        para(doc, "创建库与账号（PostgreSQL 协议；GaussDB 用 gsql，PolarDB 用 psql）：")
+        code(doc, "CREATE DATABASE ruilog ENCODING 'UTF8';\n"
+                  "CREATE USER ruilog WITH PASSWORD '<库口令>';\n"
+                  "GRANT ALL PRIVILEGES ON DATABASE ruilog TO ruilog;")
+        para(doc, "表结构两种方式任选：一是不执行任何 SQL，各服务首次启动会自建表并补齐字段（本版建表逻辑内置）；"
+                  "二是先执行 init/sql 下的建表脚本，便于 DBA 提前审 DDL。两条路结果一致，重复执行不会报错。")
+        code(doc, "psql -h <库地址> -p " + p["db_port"] + " -U ruilog -d ruilog -f init/sql/ruilog-schema-pgcompat.sql")
 
     h2(doc, f"3.3 缓存（{p['redis']}）")
     para(doc, "买一个 1 GB 起的实例，记录内网地址、端口、密码。平台只用到 INCR / EXPIRE / GET / DEL 四类命令，"
@@ -392,6 +412,10 @@ def deploy_doc(p: dict, out: Path) -> None:
     h2(doc, f"3.4 检索（{p['es']}）")
     para(doc, "建议 3 节点、每节点 4 核 16 GB、SSD 500 GB 起；单租户日增 50 GB 以内按此规格可撑半年。"
               "创建后记录访问地址、账号口令，自签证书场景把 SEARCH_INSECURE 置 true。")
+    para(doc, "版本兼容：8.x（含 8.5）与 7.10.2 语义一致；7.16 / 7.17 自带一条 x-pack 管理的 logs 模板"
+              "（pattern logs-*-*），会把 logs-<租户>-<日期> 建成 data stream。平台已识别这种情况，"
+              "自动改为以 data stream 名为写入目标（不建写别名），无需人工干预；如现场希望用普通索引，"
+              "删掉该内置模板后再灌数据即可。")
     para(doc, "索引由平台按租户自动创建（logs-<租户>），字段映射在首次写入时确定，所以**先建模板再灌数据**：")
     code(doc, "export SEARCH_URL=https://<es-host>:9200\n"
               "export SEARCH_USER=elastic SEARCH_PASSWORD='<es口令>' SEARCH_INSECURE=true\n"
@@ -655,8 +679,10 @@ def deploy_doc(p: dict, out: Path) -> None:
            ["配置来源", "NACOS_SERVER_ADDR / NAMESPACE / TENANT / GROUP / DATA_ID / USERNAME / PASSWORD / AUTH_ENABLED", "Nacos 连接与鉴权"],
            ["平台", "PLATFORM_TENANT", "平台租户编码，默认 log-system"],
            ["数据库", "DB_FLAVOR", "gaussdb / polardb"],
+           ["数据库", "DB_DIALECT", "gaussdb / postgres / mysql，决定 SQL 是否改写成 MySQL 方言"],
            ["数据库", "GAUSSDB_HOST / PORT / USER / DB / PASSWORD / SSLMODE", "GaussDB 连接（端口一般 8000）"],
-           ["数据库", "POLARDB_HOST / PORT / USER / DB / PASSWORD / SSLMODE", "PolarDB/PG 连接"],
+           ["数据库", "POLARDB_HOST / PORT / USER / DB / PASSWORD / SSLMODE", "PolarDB PG 连接（5432）"],
+           ["数据库", "POLARDB_MYSQL_HOST / PORT / USER / DB / PASSWORD / SSLMODE", "PolarDB MySQL 连接（3306）"],
            ["数据库", "DB_POOL_MAX / DB_POOL_MIN", "连接池大小"],
            ["Redis", "REDIS_HOST / PORT / DB / PASSWORD", "计数与心跳"],
            ["检索", "SEARCH_URL / USER / PASSWORD / INSECURE", "Elasticsearch 连接"],
@@ -684,7 +710,8 @@ def deploy_doc(p: dict, out: Path) -> None:
     h1(doc, "附录 C 版本记录")
     table(doc, ["版本", "日期", "内容"],
           [["0.2.0 / V1.0", "2026-12-11", "Java 版首版交付：8 服务 + 前端、149 端点对齐、三套清单"],
-           ["0.2.1 / V1.0", DATE, "配置改为 Nacos 模式、补 nacos 配置模板与启动清单、ActiveMQ/云 Redis 口径对齐、去掉 GaussDB 代理"]],
+           ["0.2.1 / V1.0", DATE, "配置改为 Nacos 模式、补 nacos 配置模板与启动清单、ActiveMQ/云 Redis 口径对齐、去掉 GaussDB 代理"],
+           ["0.2.1 / V1.0", DATE, "新增 MySQL 方言支持：PolarDB MySQL 5.7/8.0 与 GaussDB 共用一套代码与镜像，按 DB_DIALECT 切换"]],
           [3.6, 3.4, 11.8])
 
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -751,7 +778,7 @@ def feature_doc(out: Path) -> None:
     table(doc, ["层", "选型", "说明"],
           [["前端", "Vue 单页 + nginx", "一个镜像，网关配置运行期渲染"],
            ["后端", "Spring Boot 3.2 + JDK 17 + MyBatis-Plus", "8 个服务，一个镜像，SERVICE_NAME 选择"],
-           ["数据库", "PostgreSQL 协议（GaussDB / PolarDB PG）", "服务启动自建表"],
+           ["数据库", "PostgreSQL（GaussDB / PolarDB PG）+ MySQL（PolarDB MySQL 5.7/8.0）", "一套 SQL，按 DB_DIALECT 运行期改写；服务启动自建表"],
            ["检索", "Elasticsearch 8.x / 7.10.2", "手写 HTTP 客户端，DSL 可对照排障"],
            ["缓存", "Redis 5.0", "心跳计数与短期状态"],
            ["消息队列", "ActiveMQ / RocketMQ / Kafka", "写入缓冲，三选一"],
@@ -879,7 +906,7 @@ def feature_doc(out: Path) -> None:
     h1(doc, "6 版本说明与已知限制")
     para(doc, "本版 " + VERSION + "（文档 " + DOC_VERSION + "）覆盖 Python 版全部功能与 149 个端点，"
               "接口路径、请求体、返回字段、错误结构（detail）逐一对齐，前端零改动。")
-    bullet(doc, "已知限制：数据库只支持 PostgreSQL 协议；PolarDB MySQL 版暂不支持。")
+    bullet(doc, "已知限制：数据库支持 PostgreSQL 与 MySQL 两类协议（DB_DIALECT 切换）；MySQL 下建库需 utf8mb4。")
     bullet(doc, "已知限制：配置启动时加载，改 Nacos 需滚动重启。")
     bullet(doc, "已知限制：MQ 不可用时写入降级直写 ES，返回 degraded=true。")
     bullet(doc, "已知限制：智能问答依赖外部模型可达，内网不通时只有规则类功能可用。")
