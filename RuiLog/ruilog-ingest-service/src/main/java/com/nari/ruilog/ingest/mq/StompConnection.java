@@ -111,7 +111,11 @@ public class StompConnection implements AutoCloseable {
         socket.setSoTimeout(timeoutMs);
     }
 
-    public Frame readFrame() throws IOException {
+    /**
+     * 读一帧。必须与 {@link #send} 一起串行使用：同一个 socket 上并发读会互相抢帧，
+     * 导致 RECEIPT 被别的线程读走、帧边界错乱，最终整条连接被判死（Socket closed）。
+     */
+    public synchronized Frame readFrame() throws IOException {
         ByteArrayOutputStream line = new ByteArrayOutputStream();
         String command = null;
         Map<String, String> headers = new LinkedHashMap<>();

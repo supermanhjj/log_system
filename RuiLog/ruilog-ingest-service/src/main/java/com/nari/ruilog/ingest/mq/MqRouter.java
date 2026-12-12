@@ -304,59 +304,84 @@ public class MqRouter {
     }
 
     private int publishStomp(List<Map<String, Object>> docs, String tenant) {
-        StompConnection conn = stompConnection();
-        String dest = stompDestination();
-        String runId = UUID.randomUUID().toString().substring(0, 8);
-        List<String> receipts = new ArrayList<>();
-        try {
-            int i = 0;
-            for (Map<String, Object> d : docs) {
-                Map<String, Object> payload = new LinkedHashMap<>(d);
-                payload.putIfAbsent("event_id", eventId(d, i));
-                String body = Json.write(payload);
-                String rid = "ruilog-" + runId + "-" + (i++);
-                receipts.add(rid);
-                conn.send(dest, body, ACTIVEMQ_PERSISTENT, "application/json", rid, tenant);
-            }
-            // 等回执：broker 收到几条就回几个 RECEIPT，未确认的不算写入成功
-            int expected = receipts.size();
-            int got = 0;
-            long deadline = System.currentTimeMillis()
-                    + (long) (Env.getDouble("ACTIVEMQ_RECEIPT_TIMEOUT", 8) * 1000);
-            conn.setTimeout(1500);
+        // STOMP 是单连接、单 socket：多线程共用时「发帧 + 等回执」必须整段串行，
+        // 否则 A 线程会读走 B 线程的 RECEIPT、帧边界也会串，最后连接被判死（Socket closed）。
+        RuntimeException last = null;
+        for (int attempt = 1; attempt <= 2; attempt++) {
             try {
-                while (got < expected && System.currentTimeMillis() < deadline) {
+                return publishStompOnce(docs, tenant);
+            } catch (RuntimeException ex) {
+                last = ex;
+                dropStomp();
+                if (attempt == 1) {
                     try {
-                        StompConnection.Frame frame = conn.readFrame();
-                        if ("RECEIPT".equals(frame.command())) {
-                            got++;
-                        } else if ("ERROR".equals(frame.command())) {
-                            throw new IllegalStateException("ActiveMQ 返回错误："
-                                    + frame.headers().getOrDefault("message", ""));
-                        }
-                    } catch (java.net.SocketTimeoutException ex) {
-                        // 没等到回执，继续在超时窗口内轮询
+                        Thread.sleep(100L);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        break;
                     }
                 }
-            } finally {
-                // 恢复连接读超时，避免影响后续复用
-                try {
-                    conn.setTimeout(30000);
-                } catch (IOException ignored) {
-                    // 连接已不可用时由重连兜底
+            }
+        }
+        throw last;
+    }
+
+    private int publishStompOnce(List<Map<String, Object>> docs, String tenant) {
+        synchronized (stompLock) {
+            StompConnection conn = stompConnection();
+            String dest = stompDestination();
+            String runId = UUID.randomUUID().toString().substring(0, 8);
+            List<String> receipts = new ArrayList<>();
+            try {
+                int i = 0;
+                for (Map<String, Object> d : docs) {
+                    Map<String, Object> payload = new LinkedHashMap<>(d);
+                    payload.putIfAbsent("event_id", eventId(d, i));
+                    String body = Json.write(payload);
+                    String rid = "ruilog-" + runId + "-" + (i++);
+                    receipts.add(rid);
+                    conn.send(dest, body, ACTIVEMQ_PERSISTENT, "application/json", rid, tenant);
                 }
+                // 等回执：broker 收到几条就回几个 RECEIPT，未确认的不算写入成功
+                int expected = receipts.size();
+                int got = 0;
+                long deadline = System.currentTimeMillis()
+                        + (long) (Env.getDouble("ACTIVEMQ_RECEIPT_TIMEOUT", 8) * 1000);
+                conn.setTimeout(1500);
+                try {
+                    while (got < expected && System.currentTimeMillis() < deadline) {
+                        try {
+                            StompConnection.Frame frame = conn.readFrame();
+                            if ("RECEIPT".equals(frame.command())) {
+                                got++;
+                            } else if ("ERROR".equals(frame.command())) {
+                                throw new IllegalStateException("ActiveMQ 返回错误："
+                                        + frame.headers().getOrDefault("message", ""));
+                            }
+                        } catch (java.net.SocketTimeoutException ex) {
+                            // 没等到回执，继续在超时窗口内轮询
+                        }
+                    }
+                } finally {
+                    // 恢复连接读超时，避免影响后续复用
+                    try {
+                        conn.setTimeout(30000);
+                    } catch (IOException ignored) {
+                        // 连接已不可用时由重连兜底
+                    }
+                }
+                if (got < expected) {
+                    throw new IllegalStateException("ActiveMQ 写入未确认：未收到 " + (expected - got)
+                            + "/" + expected + " 条 broker 回执");
+                }
+                return expected;
+            } catch (IOException ex) {
+                dropStomp();
+                throw new IllegalStateException("ActiveMQ 写入失败：" + ex.getMessage(), ex);
+            } catch (RuntimeException ex) {
+                dropStomp();
+                throw ex;
             }
-            if (got < expected) {
-                throw new IllegalStateException("ActiveMQ 写入未确认：未收到 " + (expected - got)
-                        + "/" + expected + " 条 broker 回执");
-            }
-            return expected;
-        } catch (IOException | RuntimeException ex) {
-            dropStomp();
-            if (ex instanceof IllegalStateException ise) {
-                throw ise;
-            }
-            throw new IllegalStateException("ActiveMQ 写入失败：" + ex.getMessage(), ex);
         }
     }
 
