@@ -94,6 +94,25 @@ spec:
       protocol: TCP
 
 ---
+# 消费实例的 Service：仅集群内可达（供 /monitor 全链路检测探活），不对外暴露 NodePort
+apiVersion: v1
+kind: Service
+metadata:
+  name: ingest-consumer
+  namespace: ruilog-managed
+  labels:
+    app.kubernetes.io/part-of: ruilog
+spec:
+  type: ClusterIP
+  selector:
+    app: ingest-consumer
+  ports:
+    - name: http
+      port: 8000
+      targetPort: 8000
+      protocol: TCP
+
+---
 apiVersion: v1
 kind: Service
 metadata:

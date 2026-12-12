@@ -82,6 +82,8 @@ public class MonitorService {
     private final String redisHost = env("REDIS_HOST", "redis");
     private final int redisPort = Integer.parseInt(env("REDIS_PORT", "6379"));
     private final String flinkJobmanager = env("FLINK_JOBMANAGER", "");
+    /** 消费端独立部署后的探活地址；老形态没有该 Service 时会回退问接入实例。 */
+    private final String consumerUrl = env("INGEST_CONSUMER_URL", "http://ingest-consumer:8000");
     private final String dbFlavor = resolveDbFlavor();
     private final String dbLabel = labelForFlavor();
 
@@ -471,17 +473,42 @@ public class MonitorService {
             return dataItem("consumer", "内置消费端", "计算层", "ok", "未启用（直写形态不经 MQ）", 0,
                     Map.of("enabled", false));
         }
-        Map<String, Object> res = httpJson("http://ingest-service:8000/health", Duration.ofSeconds(3));
+        // 消费端已拆成独立实例：优先问 ingest-consumer；老形态（接入实例自己消费）回退问 ingest-service
+        boolean fromConsumerSvc = true;
+        Map<String, Object> res = httpJson(consumerUrl + "/health", Duration.ofSeconds(3));
+        if (!Boolean.TRUE.equals(res.get("ok"))) {
+            fromConsumerSvc = false;
+            res = httpJson("http://ingest-service:8000/health", Duration.ofSeconds(3));
+        }
         if (!Boolean.TRUE.equals(res.get("ok"))) {
             return dataItem("consumer", "内置消费端", "计算层", "warn",
                     "健康读取失败：" + (res.get("error") != null ? res.get("error") : res.get("code")),
                     res.get("latencyMs"), null);
         }
         JsonNode payload = res.get("payload") instanceof JsonNode n ? n : mapper.createObjectNode();
+        Map<String, Object> item = consumerItem(payload, res.get("latencyMs"), fromConsumerSvc);
+        item.put("group", "计算层");
+        return item;
+    }
+
+    /**
+     * 消费端状态判定：接入实例（role=ingest）不再消费，此时必须指向独立的 ingest-consumer，
+     * 不能再笼统写成「由 Flink 消费」，否则界面上会误判成没这个组件。
+     */
+    static Map<String, Object> consumerItem(JsonNode payload, Object latency, boolean fromConsumerSvc) {
         JsonNode mc = payload.path("mqConsumer");
-        if (!mc.path("enabled").asBoolean(false)) {
-            return dataItem("consumer", "内置消费端", "计算层", "ok",
-                    "未启用（由 Flink 作业消费）", res.get("latencyMs"), Map.of("enabled", false));
+        String role = payload.path("role").asText("");
+        boolean enabled = mc.path("enabled").asBoolean(false);
+        if (!enabled) {
+            String detail = "consumer".equals(role)
+                    ? "消费实例已启动但未连上 MQ（role=consumer）"
+                    : "未发现独立消费实例：接入实例只受理不消费（role="
+                    + (role.isEmpty() ? "ingest" : role) + "），请检查 ingest-consumer 部署与 Service";
+            Map<String, Object> extra = new LinkedHashMap<>();
+            extra.put("enabled", true);
+            extra.put("role", role);
+            extra.put("reason", detail);
+            return dataItem("consumer", "内置消费端", "计算层", "warn", detail, latency, extra);
         }
         long failed = mc.path("failed").asLong(0);
         String lastErr = mc.path("lastError").isNull() ? null : mc.path("lastError").asText(null);
@@ -489,25 +516,29 @@ public class MonitorService {
         long okTs = mc.path("lastOkTs").asLong(0);
         boolean activeErr = lastErr != null && !lastErr.isEmpty() && (okTs == 0 || errTs >= okTs);
         String status = activeErr ? "warn" : "ok";
-        JsonNode p = payload.path("pipeline");
-        String detail = "已消费 " + mc.path("consumed").asText("0")
-                + " / 回写 " + mc.path("written").asText("0")
-                + "，队列 " + mc.path("queues").asText("0");
-        if (failed > 0 && !activeErr) {
-            detail += "；历史失败 " + failed + " 次已自愈";
-        }
-        if (!p.isMissingNode() && p.size() > 0) {
-            detail += "；解析管线 " + p.path("mode").asText("未知")
-                    + "，规则 " + p.path("rules").asText("—") + " 条";
-            if (!p.path("processed").isMissingNode()) {
-                detail += "，累计处理 " + p.path("processed").asText("0") + " 条";
+        StringBuilder detail = new StringBuilder("已消费 ")
+                .append(mc.path("consumed").asText("0"))
+                .append(" / 回写 ").append(mc.path("written").asText("0"))
+                .append("，队列 ").append(mc.path("queues").asText("0"));
+        long batch = mc.path("batch").asLong(0);
+        if (batch > 0) {
+            detail.append("，批量 ").append(batch).append(" 条");
+            long flushMs = mc.path("flushMs").asLong(0);
+            if (flushMs > 0) {
+                detail.append("/ ").append(flushMs).append("ms");
             }
         }
+        if (failed > 0 && !activeErr) {
+            detail.append("；历史失败 ").append(failed).append(" 次已自愈");
+        }
         Map<String, Object> extra = new LinkedHashMap<>();
+        extra.put("enabled", true);
+        extra.put("role", role);
+        extra.put("instance", fromConsumerSvc ? "ingest-consumer" : "ingest-service");
         extra.put("topic", mc.path("topic").asText(""));
         extra.put("consumerGroup", mc.path("group").asText(""));
         extra.put("reason", activeErr ? EsClient.truncate(lastErr, 160) : "");
-        return dataItem("consumer", "内置计算", "计算层", status, detail, res.get("latencyMs"), extra);
+        return dataItem("consumer", "内置消费端", "计算层", status, detail.toString(), latency, extra);
     }
 
     private Map<String, Object> checkCompute() {
@@ -515,10 +546,7 @@ public class MonitorService {
             return dataItem("compute", "内置计算", "计算层", "ok", "未启用（由 Flink 承担）", 0,
                     Map.of("enabled", false));
         }
-        if (ingestMode.equals("kafka") || ingestMode.equals("mq")) {
-            return dataItem("compute", "内置计算", "计算层", "ok",
-                    "未启用（由内置 MQ 消费端承担）", 0, Map.of("enabled", false));
-        }
+        // 解析管线在接入实例里执行（无论是否走 MQ 都由生产者侧解析），所以固定看 ingest-service
         Map<String, Object> res = httpJson("http://ingest-service:8000/health", Duration.ofSeconds(3));
         if (!Boolean.TRUE.equals(res.get("ok"))) {
             return dataItem("compute", "内置计算", "计算层", "warn",
@@ -526,11 +554,16 @@ public class MonitorService {
                     res.get("latencyMs"), null);
         }
         JsonNode payload = res.get("payload") instanceof JsonNode n ? n : mapper.createObjectNode();
-        JsonNode p = payload.path("pipeline");
+        return computeItem(payload.path("pipeline"), res.get("latencyMs"));
+    }
+
+    /** 解析管线状态：mode=off 视为告警（只做字段归一），有解析错误也告警。 */
+    static Map<String, Object> computeItem(JsonNode p, Object latency) {
         String mode = p.path("mode").asText("未知").toLowerCase();
         if ("off".equals(mode)) {
             return dataItem("compute", "内置计算", "计算层", "warn",
-                    "解析管线已关闭（仅做字段归一）", res.get("latencyMs"), Map.of("mode", mode));
+                    "解析管线已关闭（仅做字段归一）", latency,
+                    Map.of("enabled", true, "mode", mode));
         }
         long errors = p.path("errors").asLong(0);
         StringBuilder detail = new StringBuilder("解析管线 ").append(mode);
@@ -544,13 +577,14 @@ public class MonitorService {
             detail.append("，命中 ").append(p.path("matched").asText()).append(" 条");
         }
         Map<String, Object> extra = new LinkedHashMap<>();
+        extra.put("enabled", true);
         extra.put("mode", mode);
         extra.put("rules", p.path("rules").isMissingNode() ? null : p.path("rules").asLong());
         extra.put("processed", p.path("processed").isMissingNode() ? null : p.path("processed").asLong());
         extra.put("matched", p.path("matched").isMissingNode() ? null : p.path("matched").asLong());
         extra.put("errors", errors);
         return dataItem("compute", "内置计算", "计算层", errors > 0 ? "warn" : "ok",
-                detail.toString(), res.get("latencyMs"), extra);
+                detail.toString(), latency, extra);
     }
 
     // ------------------------------------------------------------------ 健康汇总
@@ -896,11 +930,13 @@ public class MonitorService {
             Map<String, Object> meta = new LinkedHashMap<>();
             meta.put("detail", hc == null ? "" : hc.get("detail"));
             meta.put("reason", hc == null ? "" : hc.get("reason"));
-            nodes.add(node("consumer", "内置计算", "compute", "计算",
+            meta.put("instance", hc == null ? "" : hc.get("instance"));
+            nodes.add(node("consumer", "内置消费端", "compute", "计算",
                     hc == null ? "unknown" : String.valueOf(hc.get("status")),
                     hc == null ? "MQ 消费 → ES/CH" : String.valueOf(hc.get("detail")), meta));
         }
-        boolean computeOn = !mqOn && !flinkOn;
+        // 解析管线始终在接入实例里跑（生产者侧解析，消费端只做 bulk 回写），所以固定挂一个计算节点
+        boolean computeOn = !flinkOn;
         if (computeOn) {
             Map<String, Object> hc = healthMap.get("compute");
             Map<String, Object> meta = new LinkedHashMap<>();
@@ -961,7 +997,7 @@ public class MonitorService {
                 }
             } else {
                 Map<String, Object> consumer = healthMap.get("consumer");
-                addEdgeIfPresent(edges, nodeIds, healthMap, "mq", "consumer", "消息拉取/解析",
+                addEdgeIfPresent(edges, nodeIds, healthMap, "mq", "consumer", "拉取/批量回写",
                         consumer == null ? "" : String.valueOf(consumer.get("detail")));
                 addEdgeIfPresent(edges, nodeIds, healthMap, "consumer", "es", "明细回写",
                         "近15分钟 " + recentTotal + " 条");
