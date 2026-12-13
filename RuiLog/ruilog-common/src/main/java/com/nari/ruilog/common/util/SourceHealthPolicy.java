@@ -36,8 +36,8 @@ public final class SourceHealthPolicy {
     private SourceHealthPolicy() {
     }
 
-    /** 同时段基线：每小时均值 + 有流量的天数。 */
-    public record Baseline(double perHour, int days) {
+    /** 同时段基线：每小时均值 + 有流量的天数 + 估算方式（slot=同时段，all_hours=全天均值降级，none=无数据）。 */
+    public record Baseline(double perHour, int days, String mode) {
 
         /** 由近 7 天同一小时的逐日计数得出基线；只统计有流量的日子，避免窗口缺数据把基线摊成 0。 */
         public static Baseline of(long[] sameSlotCounts) {
@@ -52,25 +52,46 @@ public final class SourceHealthPolicy {
                     sum += c;
                 }
             }
-            return new Baseline(days == 0 ? 0 : (double) sum / days, days);
+            return new Baseline(days == 0 ? 0 : (double) sum / days, days, days == 0 ? "none" : "slot");
         }
 
         public static Baseline empty() {
-            return new Baseline(0, 0);
+            return new Baseline(0, 0, "none");
+        }
+
+        /** 样本不足时的降级：按近 7 天日均折算每小时，标注 all_hours 供页面说明。 */
+        public static Baseline fallback(double dailyAvg) {
+            return new Baseline(dailyAvg > 0 ? dailyAvg / 24.0 : 0, 0, "all_hours");
+        }
+
+        public boolean usable() {
+            return perHour > 0;
         }
     }
 
     /**
-     * 健康度 = 最近 1 小时接收量 / 同时段基线。
+     * 基线估算的降级链：同时段有效天数够就用同时段，不够退回近 7 天日均估算。
      *
-     * <p>基线样本不足 {@link #MIN_BASELINE_DAYS} 天时返回 {@code null}，表示"基线不足，不判定"。
+     * <p>降级时基线仍是"有流量的量级参考"，不会因为窗口只有一两天数据就让整页变成"不判定"；
+     * 量比告警另有"近 24 小时持续走低"门槛，降级期间的误差不会直接变成误报。
+     */
+    public static Baseline estimate(long[] sameSlotCounts, double daily7d) {
+        Baseline slot = Baseline.of(sameSlotCounts);
+        if (slot.days() >= MIN_BASELINE_DAYS) {
+            return slot;
+        }
+        Baseline fallback = Baseline.fallback(daily7d);
+        return fallback.usable() ? fallback : slot;
+    }
+
+    /**
+     * 健康度 = 最近 1 小时接收量 / 基线。
+     *
+     * <p>基线为 0（该来源近 7 天没有任何数据）时返回 {@code null}，表示无从判断。
      */
     public static Integer health(long recent1h, Baseline baseline) {
-        if (baseline == null || baseline.days() < MIN_BASELINE_DAYS) {
+        if (baseline == null || !baseline.usable()) {
             return null;
-        }
-        if (baseline.perHour() <= 0) {
-            return recent1h > 0 ? 100 : 0;
         }
         return (int) Math.min(100, Math.round(recent1h / baseline.perHour() * 100));
     }

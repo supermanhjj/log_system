@@ -58,6 +58,7 @@ public class DashboardController {
     private static final ZoneId CST = ZoneId.of("Asia/Shanghai");
 
     private static final String ALARM_SERVICE_URL = env("ALARM_SERVICE_URL", "http://alarm-service:8000");
+    private static final String INGEST_SERVICE_URL = env("INGEST_SERVICE_URL", "http://ingest-service:8000");
     private static final String SEARCH_METRICS_INDEX = env("SEARCH_METRICS_INDEX", "ruilog-metrics-search-*");
     private static final String QUERY_INSIGHTS_INDEX = env("QUERY_INSIGHTS_INDEX", "top_queries-*");
 
@@ -386,87 +387,24 @@ public class DashboardController {
         long h1Now = nowMs();
         long h1From = h1Now - 3_600_000L;
         long d7From = h1Now - 7 * 86_400_000L;
-        Map<String, Long> recentSrc = termsOn(idx, "source", h1From, h1Now, 100);
-        Map<String, Long> baseSrc = termsOn(idx, "source", d7From, h1Now, 100);
-        // 同时段基线 + 最后一次写入 + 近 24 小时量：概览卡与数据源页共用同一套判定所需的事实
-        SourceFacts facts = sourceFacts(idx, d7From, h1Now);
-        Map<String, Map<String, Object>> sourceCfgs = sourceConfigs(t);
-        List<String> allSrc = new ArrayList<>();
-        if (!aliases.isEmpty()) {
-            allSrc.addAll(aliases.keySet());
-        } else {
-            java.util.LinkedHashSet<String> keys = new java.util.LinkedHashSet<>();
-            keys.addAll(recentSrc.keySet());
-            keys.addAll(baseSrc.keySet());
-            keys.removeIf(k -> k == null || k.isEmpty());
-            allSrc.addAll(keys);
+        // 数据源健康度以 ingest「数据源页」的判定为唯一口径：同一份基线、同一份阈值、同一套状态，
+        // 概览卡不再自己算一套，从根上避免两页"一绿一红"。ingest 不可用时退回本地 ES 汇总兜底。
+        List<Map<String, Object>> sources = sourceCardsFromIngest(t, authorization);
+        boolean sourceFallback = sources.isEmpty();
+        if (sourceFallback) {
+            sources = sourceCardsFromEs(idx, t, aliases, h1From, d7From, h1Now);
         }
-
-        List<Map<String, Object>> sources = new ArrayList<>();
         int abnormal = 0;
         int offline = 0;
-        for (String name : allSrc) {
-            long total7 = baseSrc.getOrDefault(name, 0L);
-            long recent = recentSrc.getOrDefault(name, 0L);
-            double daily7d = total7 / 7.0;
-            Map<String, Object> cfg = sourceCfgs.getOrDefault(name, Map.of());
-            boolean noTraffic = "no_traffic".equals(metricsModeOf(cfg.get("extra")));
-            SourceHealthPolicy.Baseline baseline =
-                    SourceHealthPolicy.Baseline.of(facts.slots().getOrDefault(name, new long[7]));
-            Integer health = noTraffic ? null : SourceHealthPolicy.health(recent, baseline);
-            long lastTs = facts.lastTs().getOrDefault(name, 0L);
-            long last24 = facts.last24h().getOrDefault(name, -1L);
-            int warn = toInt(cfg.get("silence_warn_min"), 15);
-            int offlineMin = toInt(cfg.get("silence_offline_min"), 120);
-            int[] th = SourceHealthPolicy.silenceThresholds(last24 > 0 ? last24 : daily7d, warn, offlineMin);
-            String label;
-            if (total7 == 0 && recent == 0) {
-                label = "待接入";
-            } else {
-                double gapMin = lastTs > 0 ? Math.max(0, (h1Now - lastTs) / 60000.0) : 0;
-                label = SourceHealthPolicy.status(gapMin, health, daily7d, last24, th[0], th[1], noTraffic);
-            }
-            String status;
-            String tag;
-            if (noTraffic && SourceHealthPolicy.RUNNING.equals(label)) {
-                status = "idle";
-                tag = "无流量指标";
-            } else if (SourceHealthPolicy.FAULT.equals(label)) {
-                status = "fault";
-                tag = "异常";
-            } else if (SourceHealthPolicy.ALARMING.equals(label)) {
-                status = "warning";
-                tag = "告警中";
-            } else if (!SourceHealthPolicy.RUNNING.equals(label)) {
-                status = "idle";
-                tag = label;
-            } else {
-                status = "normal";
-                tag = "正常";
-            }
-            if ("fault".equals(status) || "warning".equals(status)) {
+        for (Map<String, Object> src : sources) {
+            String st = str(src.get("status"));
+            if ("fault".equals(st) || "warning".equals(st)) {
                 abnormal++;
             }
-            if ("fault".equals(status)) {
+            if ("fault".equals(st)) {
                 offline++;
             }
-            long ratePerDay = Math.round(total7 / 7.0);
-            String label2 = aliases.getOrDefault(name, name == null || name.isEmpty() ? "未识别来源" : name);
-            Map<String, Object> item = new LinkedHashMap<>();
-            item.put("name", label2);
-            item.put("sourceKey", name);
-            item.put("rate", ratePerDay > 0 ? String.format("%,d 条/日", ratePerDay) : "");
-            item.put("health", health);
-            item.put("status", status);
-            item.put("tag", tag);
-            item.put("noTraffic", noTraffic);
-            sources.add(item);
         }
-        // 异常优先：故障 → 告警 → 待接入/无流量 → 正常，同级里健康度低的排前面
-        Map<String, Integer> severity = Map.of("fault", 0, "warning", 1, "idle", 2, "normal", 3);
-        sources.sort(Comparator
-                .comparingInt((Map<String, Object> x) -> severity.getOrDefault(String.valueOf(x.get("status")), 9))
-                .thenComparingLong(x -> x.get("health") == null ? 200L : ((Number) x.get("health")).longValue()));
 
         Map<String, Object> stats = new LinkedHashMap<>();
         Map<String, Object> writeVolume = new LinkedHashMap<>();
@@ -501,12 +439,13 @@ public class DashboardController {
 
         Map<String, Object> sourceCount = new LinkedHashMap<>();
         sourceCount.put("label", "在线数据源");
-        sourceCount.put("value", allSrc.size() - abnormal);
-        sourceCount.put("total", allSrc.size());
+        sourceCount.put("value", sources.size() - abnormal);
+        sourceCount.put("total", sources.size());
         sourceCount.put("unit", "个");
         sourceCount.put("status", abnormal > 0 ? "warning" : "normal");
         sourceCount.put("statusText", abnormal > 0 ? abnormal + " 个异常" : "全部正常");
-        sourceCount.put("sub", "离线 " + offline + " · 异常 " + abnormal);
+        sourceCount.put("sub", "离线 " + offline + " · 异常 " + abnormal
+                + (sourceFallback ? "（概览兜底口径）" : ""));
         stats.put("sourceCount", sourceCount);
 
         Map<String, Object> latency = new LinkedHashMap<>();
@@ -1139,6 +1078,160 @@ public class DashboardController {
     }
 
     /**
+     * 概览卡数据源列表：直接取 ingest 数据源页的判定结果，两页共用同一份 health/status/阈值。
+     *
+     * <p>调用失败返回空列表，由调用方退回本地 ES 汇总。
+     */
+    private List<Map<String, Object>> sourceCardsFromIngest(String tenant, String authorization) {
+        try {
+            String url = INGEST_SERVICE_URL.replaceAll("/+$", "") + "/sources?tenant="
+                    + java.net.URLEncoder.encode(tenant, java.nio.charset.StandardCharsets.UTF_8);
+            HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(url))
+                    .timeout(Duration.ofSeconds(5)).GET();
+            if (authorization != null && !authorization.isEmpty()) {
+                builder.header("Authorization", authorization);
+            }
+            HttpResponse<String> resp = http.send(builder.build(), HttpResponse.BodyHandlers.ofString());
+            if (resp.statusCode() >= 400) {
+                throw new IllegalStateException("HTTP " + resp.statusCode());
+            }
+            List<Object> items = listOf(mapOf(MAPPER.readValue(resp.body(),
+                    new com.fasterxml.jackson.core.type.TypeReference<LinkedHashMap<String, Object>>() {
+                    })).get("items"));
+            List<Map<String, Object>> rows = new ArrayList<>();
+            for (Object o : items) {
+                Map<String, Object> it = mapOf(o);
+                String key = str(it.get("sourceKey"));
+                if (key.isEmpty()) {
+                    continue;
+                }
+                boolean noTraffic = "no_traffic".equals(str(it.get("metricsMode")));
+                String label = str(it.get("status"));
+                String status;
+                String tag;
+                switch (label) {
+                    case "异常", "离线" -> {
+                        status = "fault";
+                        tag = label;
+                    }
+                    case "告警中" -> {
+                        status = "warning";
+                        tag = "告警中";
+                    }
+                    case "待接入", "维护中" -> {
+                        status = "idle";
+                        tag = label;
+                    }
+                    default -> {
+                        status = noTraffic ? "idle" : "normal";
+                        tag = noTraffic ? "无流量指标" : "正常";
+                    }
+                }
+                long last7 = numOf(it.get("last7dCount"));
+                long ratePerDay = Math.round(last7 / 7.0);
+                Map<String, Object> item = new LinkedHashMap<>();
+                item.put("name", orDash(it.get("name"), orDash(it.get("displayName"), key)));
+                item.put("sourceKey", key);
+                item.put("rate", ratePerDay > 0 ? String.format("%,d 条/日", ratePerDay) : "");
+                item.put("health", it.get("health"));
+                item.put("status", status);
+                item.put("tag", tag);
+                item.put("noTraffic", noTraffic);
+                rows.add(item);
+            }
+            sortSources(rows);
+            return rows;
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            return new ArrayList<>();
+        } catch (Exception ex) {
+            log.warn("概览卡读取数据源判定失败，退回本地汇总：{}", ex.getMessage());
+            return new ArrayList<>();
+        }
+    }
+
+    /** 兜底：ingest 不可用时用本地 ES 汇总，口径尽量与数据源页一致（同时段基线 + 静默阈值）。 */
+    private List<Map<String, Object>> sourceCardsFromEs(String idx, String tenant, Map<String, String> aliases,
+                                                        long h1From, long d7From, long h1Now) {
+        Map<String, Long> recentSrc = termsOn(idx, "source", h1From, h1Now, 100);
+        Map<String, Long> baseSrc = termsOn(idx, "source", d7From, h1Now, 100);
+        SourceFacts facts = sourceFacts(idx, d7From, h1Now);
+        Map<String, Map<String, Object>> sourceCfgs = sourceConfigs(tenant);
+        List<String> allSrc = new ArrayList<>();
+        if (!aliases.isEmpty()) {
+            allSrc.addAll(aliases.keySet());
+        } else {
+            java.util.LinkedHashSet<String> keys = new java.util.LinkedHashSet<>();
+            keys.addAll(recentSrc.keySet());
+            keys.addAll(baseSrc.keySet());
+            keys.removeIf(k -> k == null || k.isEmpty());
+            allSrc.addAll(keys);
+        }
+        List<Map<String, Object>> sources = new ArrayList<>();
+        for (String name : allSrc) {
+            long total7 = baseSrc.getOrDefault(name, 0L);
+            long recent = recentSrc.getOrDefault(name, 0L);
+            double daily7d = total7 / 7.0;
+            Map<String, Object> cfg = sourceCfgs.getOrDefault(name, Map.of());
+            boolean noTraffic = "no_traffic".equals(metricsModeOf(cfg.get("extra")));
+            SourceHealthPolicy.Baseline baseline = SourceHealthPolicy.estimate(
+                    facts.slots().getOrDefault(name, new long[7]), daily7d);
+            Integer health = noTraffic ? null : SourceHealthPolicy.health(recent, baseline);
+            long lastTs = facts.lastTs().getOrDefault(name, 0L);
+            long last24 = facts.last24h().getOrDefault(name, -1L);
+            int warn = toInt(cfg.get("silence_warn_min"), 15);
+            int offlineMin = toInt(cfg.get("silence_offline_min"), 120);
+            int[] th = SourceHealthPolicy.silenceThresholds(last24 > 0 ? last24 : daily7d, warn, offlineMin);
+            String label;
+            if (total7 == 0 && recent == 0) {
+                label = "待接入";
+            } else {
+                double gapMin = lastTs > 0 ? Math.max(0, (h1Now - lastTs) / 60000.0) : 0;
+                label = SourceHealthPolicy.status(gapMin, health, daily7d, last24, th[0], th[1], noTraffic);
+            }
+            String status;
+            String tag;
+            if (noTraffic && SourceHealthPolicy.RUNNING.equals(label)) {
+                status = "idle";
+                tag = "无流量指标";
+            } else if (SourceHealthPolicy.FAULT.equals(label)) {
+                status = "fault";
+                tag = "异常";
+            } else if (SourceHealthPolicy.ALARMING.equals(label)) {
+                status = "warning";
+                tag = "告警中";
+            } else if (!SourceHealthPolicy.RUNNING.equals(label)) {
+                status = "idle";
+                tag = label;
+            } else {
+                status = "normal";
+                tag = "正常";
+            }
+            long ratePerDay = Math.round(total7 / 7.0);
+            String label2 = aliases.getOrDefault(name, name == null || name.isEmpty() ? "未识别来源" : name);
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("name", label2);
+            item.put("sourceKey", name);
+            item.put("rate", ratePerDay > 0 ? String.format("%,d 条/日", ratePerDay) : "");
+            item.put("health", health);
+            item.put("status", status);
+            item.put("tag", tag);
+            item.put("noTraffic", noTraffic);
+            sources.add(item);
+        }
+        sortSources(sources);
+        return sources;
+    }
+
+    /** 异常优先：故障 → 告警 → 待接入/无流量 → 正常，同级里健康度低的排前面。 */
+    private static void sortSources(List<Map<String, Object>> sources) {
+        Map<String, Integer> severity = Map.of("fault", 0, "warning", 1, "idle", 2, "normal", 3);
+        sources.sort(Comparator
+                .comparingInt((Map<String, Object> x) -> severity.getOrDefault(String.valueOf(x.get("status")), 9))
+                .thenComparingLong(x -> x.get("health") == null ? 200L : ((Number) x.get("health")).longValue()));
+    }
+
+    /**
      * 概览卡判定所需的事实：近 7 天「同一小时」各来源计数、最后一次写入、近 24 小时量。
      *
      * <p>查询失败时返回空事实，调用方按"基线不足"降级，不影响总览其他卡片。
@@ -1210,15 +1303,16 @@ public class DashboardController {
     }
 
     private static String metricsModeOf(Object extra) {
-        Object v = extra;
-        if (v instanceof String s && !s.isBlank()) {
+        Map<String, Object> e = mapOf(extra);
+        // PostgreSQL 的 jsonb 经 JdbcTemplate 回来是 PGobject，不是 Map：统一按 JSON 文本再解一次
+        if (e.isEmpty() && extra != null && !"".equals(extra)) {
             try {
-                v = MAPPER.readValue(s, Map.class);
+                e = MAPPER.readValue(String.valueOf(extra), Map.class);
             } catch (Exception ex) {
                 return "volume";
             }
         }
-        String mode = str(mapOf(v).get("metrics_mode"));
+        String mode = str(e.get("metrics_mode"));
         return mode.isBlank() ? "volume" : mode;
     }
 

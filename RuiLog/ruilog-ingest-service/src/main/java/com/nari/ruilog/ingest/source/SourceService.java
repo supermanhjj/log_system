@@ -462,8 +462,9 @@ public class SourceService {
                 }
             }
             long totalD1 = ((Number) Json.mapOf(b.get("d1")).getOrDefault("doc_count", 0)).longValue();
-            SourceHealthPolicy.Baseline baseline =
-                    SourceHealthPolicy.Baseline.of(slotCounts.get(LogSchema.str(b.get("key"))));
+            long totalD7 = ((Number) Json.mapOf(b.get("d7")).getOrDefault("doc_count", 0)).longValue();
+            SourceHealthPolicy.Baseline baseline = SourceHealthPolicy.estimate(
+                    slotCounts.get(LogSchema.str(b.get("key"))), totalD7 / 7.0);
             Map<String, Object> item = new LinkedHashMap<>();
             item.put("sourceKey", LogSchema.str(b.get("key")));
             item.put("docCount30d", ((Number) b.getOrDefault("doc_count", 0)).longValue());
@@ -472,9 +473,10 @@ public class SourceService {
             item.put("todayCount", ((Number) Json.mapOf(b.get("today")).getOrDefault("doc_count", 0)).longValue());
             item.put("last24hCount", totalD1);
             item.put("last1hCount", ((Number) Json.mapOf(b.get("h1")).getOrDefault("doc_count", 0)).longValue());
-            item.put("last7dCount", ((Number) Json.mapOf(b.get("d7")).getOrDefault("doc_count", 0)).longValue());
+            item.put("last7dCount", totalD7);
             item.put("baseline1h", Math.round(baseline.perHour() * 10) / 10.0);
             item.put("baselineDays", baseline.days());
+            item.put("baselineMode", baseline.mode());
             item.put("errorRate", totalD1 > 0 ? Math.round(err * 1000.0 / totalD1) / 10.0 : 0.0);
             item.put("levels", new LinkedHashMap<>(levels));
             item.put("hosts", counts(b.get("hosts")));
@@ -511,11 +513,13 @@ public class SourceService {
         Map<String, Object> out = new LinkedHashMap<>();
         Object override = cfg.get("statusOverride");
         boolean noTraffic = "no_traffic".equals(metricsMode(cfg.get("extra")));
+        // 健康度用「同时段基线」（样本不足时 discover 已降级为近 7 天日均，mode=all_hours）
         SourceHealthPolicy.Baseline baseline = stats == null
                 ? SourceHealthPolicy.Baseline.empty()
                 : new SourceHealthPolicy.Baseline(toDouble(stats.get("baseline1h")),
-                        (int) toLong(stats.get("baselineDays")));
-        // 健康度用「同时段基线」；无流量指标来源不参与量比，健康度留空由界面按"无流量"展示
+                        (int) toLong(stats.get("baselineDays")),
+                        LogSchema.str(stats.get("baselineMode")).isBlank()
+                                ? "slot" : LogSchema.str(stats.get("baselineMode")));
         Integer health = stats == null || noTraffic
                 ? null
                 : SourceHealthPolicy.health(toLong(stats.get("last1hCount")), baseline);
@@ -526,6 +530,7 @@ public class SourceService {
             out.put("metricsMode", noTraffic ? "no_traffic" : "volume");
             out.put("baseline1h", baseline.perHour());
             out.put("baselineDays", baseline.days());
+            out.put("baselineMode", baseline.mode());
             out.put("health", health);
             out.put("gapMin", null);
             out.put("warnMin", null);
@@ -539,6 +544,7 @@ public class SourceService {
             out.put("metricsMode", noTraffic ? "no_traffic" : "volume");
             out.put("baseline1h", 0.0);
             out.put("baselineDays", 0);
+            out.put("baselineMode", baseline.mode());
             out.put("health", null);
             out.put("gapMin", null);
             out.put("warnMin", null);
@@ -571,8 +577,10 @@ public class SourceService {
             reason = round1(gapMin) + " 分钟前有日志写入";
             if (noTraffic) {
                 reason += "；该来源无流量指标（未接入请求日志），仅按静默判定";
+            } else if ("all_hours".equals(baseline.mode())) {
+                reason += "；同时段样本不足 " + SourceHealthPolicy.MIN_BASELINE_DAYS + " 天，按近 7 天日均估算";
             } else if (health == null) {
-                reason += "；同时段基线不足 " + SourceHealthPolicy.MIN_BASELINE_DAYS + " 天，仅按静默判定";
+                reason += "；近 7 天无可用基线，仅按静默判定";
             }
         }
         if (lowFreq && !"运行中".equals(label)) {
@@ -584,6 +592,7 @@ public class SourceService {
         out.put("metricsMode", noTraffic ? "no_traffic" : "volume");
         out.put("baseline1h", Math.round(baseline.perHour() * 10) / 10.0);
         out.put("baselineDays", baseline.days());
+        out.put("baselineMode", baseline.mode());
         out.put("health", health);
         out.put("gapMin", round1(gapMin));
         out.put("warnMin", warn);
@@ -709,6 +718,7 @@ public class SourceService {
             item.put("metricsMode", st.get("metricsMode"));
             item.put("baseline1h", st.get("baseline1h"));
             item.put("baselineDays", st.get("baselineDays"));
+            item.put("baselineMode", st.get("baselineMode"));
             item.put("gapMin", st.get("gapMin"));
             item.put("warnMin", st.get("warnMin"));
             item.put("offlineMin", st.get("offlineMin"));
@@ -717,6 +727,7 @@ public class SourceService {
             item.put("todayCount", stats == null ? 0 : stats.getOrDefault("todayCount", 0));
             item.put("last24hCount", stats == null ? 0 : stats.getOrDefault("last24hCount", 0));
             item.put("last1hCount", stats == null ? 0 : stats.getOrDefault("last1hCount", 0));
+            item.put("last7dCount", stats == null ? 0 : stats.getOrDefault("last7dCount", 0));
             item.put("docCount30d", stats == null ? 0 : stats.getOrDefault("docCount30d", 0));
             item.put("errorRate", stats == null ? 0.0 : stats.getOrDefault("errorRate", 0.0));
             item.put("levels", stats == null ? new LinkedHashMap<>() : stats.getOrDefault("levels", new LinkedHashMap<>()));

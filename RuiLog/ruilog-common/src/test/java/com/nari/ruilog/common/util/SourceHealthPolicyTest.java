@@ -22,17 +22,23 @@ class SourceHealthPolicyTest {
     }
 
     @Test
-    @DisplayName("有流量天数不足 3 天时返回 null：基线不足，不判定")
-    void baselineTooShort() {
-        SourceHealthPolicy.Baseline b = SourceHealthPolicy.Baseline.of(new long[] {0, 0, 0, 0, 0, 133, 0});
-        assertThat(b.days()).isEqualTo(1);
-        assertThat(SourceHealthPolicy.health(0, b)).isNull();
+    @DisplayName("同时段样本不足 3 天时降级为近 7 天日均，不让整页变成不判定")
+    void baselineFallsBackWhenSampleShort() {
+        long[] slots = new long[] {0, 0, 0, 0, 0, 133, 0};
+        assertThat(SourceHealthPolicy.Baseline.of(slots).days()).isEqualTo(1);
+        SourceHealthPolicy.Baseline b = SourceHealthPolicy.estimate(slots, 700);
+        assertThat(b.mode()).isEqualTo("all_hours");
+        assertThat(b.perHour()).isEqualTo(700 / 24.0);
+        // 近 7 天也没有数据时保留同时段结果，健康度无从判断
+        assertThat(SourceHealthPolicy.estimate(slots, 0).mode()).isEqualTo("slot");
+        assertThat(SourceHealthPolicy.health(0,
+                SourceHealthPolicy.estimate(new long[] {0, 0, 0, 0, 0, 0, 0}, 0))).isNull();
     }
 
     @Test
     @DisplayName("健康度 = 近 1 小时量 / 同时段基线，上限 100%")
     void healthRatio() {
-        SourceHealthPolicy.Baseline b = SourceHealthPolicy.Baseline.of(new long[] {20, 20, 20, 0, 0, 0, 0});
+        SourceHealthPolicy.Baseline b = SourceHealthPolicy.estimate(new long[] {20, 20, 20, 0, 0, 0, 0}, 480);
         assertThat(SourceHealthPolicy.health(20, b)).isEqualTo(100);
         assertThat(SourceHealthPolicy.health(10, b)).isEqualTo(50);
         assertThat(SourceHealthPolicy.health(40, b)).isEqualTo(100);
