@@ -406,6 +406,11 @@ onBeforeUnmount(() => stopAutoRefresh())
         @row-dblclick="openDetail"
       >
         <el-table-column type="selection" width="44" align="center" header-align="center" />
+        <el-table-column v-if="app.tenant === 'all'" label="租户" width="110" align="center" header-align="center">
+          <template #default="{ row }">
+            <el-tag size="small" effect="plain">{{ row.tenant === 'platform' ? '平台' : row.tenant }}</el-tag>
+          </template>
+        </el-table-column>
         <el-table-column prop="name" label="告警名称" min-width="200" show-overflow-tooltip align="left" header-align="left" />
         <el-table-column label="类型" width="100" align="center" header-align="center">
           <template #default="{ row }">

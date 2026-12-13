@@ -1,6 +1,7 @@
 package com.nari.ruilog.alarm.web;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -553,16 +554,18 @@ public class AlarmController {
         }
         String reason = payload.get("reason") == null ? null : String.valueOf(payload.get("reason"));
         String handler = payload.get("handler") == null ? null : String.valueOf(payload.get("handler"));
+        List<Map<String, Object>> visible = buildEvents(t);
         int skipped = 0;
         int closed = 0;
         for (Object id : ids) {
             String eid = String.valueOf(id);
+            String et = eventTenant(t, visible, eid);
             // 已恢复的事件直接跳过：重复关闭会覆盖首个处理人与关闭时间，关闭后的新命中判定也跟着漂移
-            if ("已恢复".equals(eventStatus(t, eid))) {
+            if ("已恢复".equals(eventStatus(et, eid))) {
                 skipped++;
                 continue;
             }
-            setEventState(t, eid, "已恢复", handler, reason);
+            setEventState(et, eid, "已恢复", handler, reason);
             closed++;
         }
         if (closed > 0) {
@@ -590,14 +593,15 @@ public class AlarmController {
         TenantSecurity.Identity identity = security.currentIdentity(auth);
         String t = security.resolveTenant(identity, tenant);
         Map<String, Object> out = new LinkedHashMap<>();
-        if ("已恢复".equals(eventStatus(t, eventId))) {
+        String et = eventTenant(t, buildEvents(t), eventId);
+        if ("已恢复".equals(eventStatus(et, eventId))) {
             out.put("ok", true);
             out.put("eventId", eventId);
             out.put("status", "已恢复");
             out.put("skipped", true);
             return out;
         }
-        setEventState(t, eventId, "已恢复",
+        setEventState(et, eventId, "已恢复",
                 payload == null ? null : RuleEvaluator.str(payload.get("handler")),
                 payload == null ? null : RuleEvaluator.str(payload.get("reason")));
         out.put("ok", true);
@@ -613,7 +617,8 @@ public class AlarmController {
                                            @RequestHeader(value = "Authorization", required = false) String auth) {
         TenantSecurity.Identity identity = security.currentIdentity(auth);
         String t = security.resolveTenant(identity, tenant);
-        setEventState(t, eventId, "维护中",
+        String et = eventTenant(t, buildEvents(t), eventId);
+        setEventState(et, eventId, "维护中",
                 payload == null ? null : RuleEvaluator.str(payload.get("handler")),
                 payload == null ? null : RuleEvaluator.str(payload.get("reason")));
         Map<String, Object> out = new LinkedHashMap<>();
@@ -634,7 +639,6 @@ public class AlarmController {
             List<Map<String, Object>> data = (List<Map<String, Object>>) cached[1];
             return data;
         }
-        String idx = indexFor(tenant);
         long now = System.currentTimeMillis();
         // 规则严格按归属租户取用：避免 A 租户规则扫描 B 租户日志产生串租户告警
         List<Map<String, Object>> rules = "all".equals(tenant)
@@ -643,10 +647,13 @@ public class AlarmController {
                         tenant);
 
         List<Map<String, Object>> events = new ArrayList<>();
+        Map<String, String> idxByTenant = new HashMap<>();
         for (Map<String, Object> r : rules) {
+            // 规则只看自己租户的索引，否则“全部租户”下每条规则都会扫 logs-*，同一批日志被重复计数
+            String ruleTenant = RuleEvaluator.str(r.get("tenant"));
             Map<String, Object> ev;
             try {
-                ev = evaluator.evaluate(r, idx, now);
+                ev = evaluator.evaluate(r, idxByTenant.computeIfAbsent(ruleTenant, AlarmController::indexFor), now);
             } catch (BizException ex) {
                 throw ex;
             } catch (RuntimeException ex) {
@@ -659,15 +666,16 @@ public class AlarmController {
             String eventId = "rule:" + r.get("id");
             ev.put("id", eventId);
             ev.put("eventType", "log_rule");
+            ev.put("tenant", ruleTenant);
 
             List<Map<String, Object>> st = jdbc.queryForList(
                     "SELECT status, handler, reason, updated_at FROM alarm_event_states "
-                            + "WHERE tenant = ? AND event_id = ?", tenant, eventId);
+                            + "WHERE tenant = ? AND event_id = ?", ruleTenant, eventId);
             if (!st.isEmpty()) {
                 Map<String, Object> state = st.get(0);
                 if (closedEventHasNewHit(state, ev)) {
                     // 关闭后又出现新日志：视为一次新告警，自动回到告警中并清掉上一位处理人
-                    setEventState(tenant, eventId, "告警中", null, null);
+                    setEventState(ruleTenant, eventId, "告警中", null, null);
                     state.put("status", "告警中");
                     state.put("handler", null);
                     state.put("reason", null);
@@ -794,9 +802,16 @@ public class AlarmController {
                     }
                 }
             }
+            String evTenant = "platform";
+            if (eid.startsWith("source:")) {
+                String rest = eid.substring("source:".length());
+                int cut = rest.indexOf(':');
+                evTenant = cut > 0 ? rest.substring(0, cut) : rest;
+            }
             Map<String, Object> ev = new LinkedHashMap<>();
             ev.put("id", eid);
             ev.put("eventType", "platform_health");
+            ev.put("tenant", evTenant);
             ev.put("ruleId", null);
             ev.put("name", r.get("name") == null ? "平台组件异常" : r.get("name"));
             ev.put("level", r.get("level") == null ? "警告" : r.get("level"));
@@ -839,8 +854,19 @@ public class AlarmController {
                     SET status = EXCLUDED.status, handler = EXCLUDED.handler,
                         reason = EXCLUDED.reason, updated_at = now()
                 """, tenant, eventId, status, handler, reason);
-        // 状态变更立即可见
+        // 状态变更立即可见；跨租户视图缓存也要一起失效
         evalCache.remove(tenant);
+        evalCache.remove("all");
+    }
+
+    /** 写状态时用的租户：事件自带归属租户（全部租户视图下不能都记到 all）。 */
+    private static String eventTenant(String scope, List<Map<String, Object>> events, String eventId) {
+        Map<String, Object> ev = findEvent(events, eventId);
+        String et = ev == null ? "" : RuleEvaluator.str(ev.get("tenant"));
+        if (et.isEmpty() || "all".equals(et) || "platform".equals(et)) {
+            return scope;
+        }
+        return et;
     }
 
     private static Map<String, Object> findEvent(List<Map<String, Object>> events, String eventId) {
