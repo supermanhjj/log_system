@@ -2,7 +2,7 @@
 # Nacos: namespace=<nacos-namespace>  group=<nacos-group>  dataId=ruilog-application  format=YAML
 #
 # 约定：
-#   common            8 个服务共享
+#   common            9 个服务共享（接入与消费两个 Deployment 共用）
 #   services.<名称>   当前服务专属，覆盖 common 同名键
 #   键名就是程序读的环境变量名，启动时由 NacosEnvironmentPostProcessor 注入。
 # 所有组件密码按现场要求放在本文件；启动 YAML 只保留 Nacos 连接账号。
@@ -18,10 +18,9 @@ common:
   # ---- 数据库：阿里云 PolarDB MySQL 版 ----
   # Java 版按「业务 SQL 写 PG 语法 + 运行时按方言改写」实现：同一镜像既可连
   # GaussDB / PolarDB PG（DB_DIALECT=postgres/gaussdb），也可连 PolarDB MySQL 5.7/8.0
-  # （DB_DIALECT=mysql）。MySQL 侧首启会自动执行 db/ruilog_schema_mysql.sql 建 30 张表。
+  # （DB_DIALECT=mysql）。MySQL 侧首启会自动执行 db/ruilog_schema_mysql.sql 建 29 张表。
   # 若现场给的是 PolarDB PostgreSQL 版：把下面改成 DB_DIALECT=postgres、
   # POLARDB_HOST/PORT(5432)/USER/DB/PASSWORD 即可，其余不用动。
-  # 容器 shell 启动阶段读不到 Nacos：启动清单必须在 Deployment env 里再注入 DB_FLAVOR/DB_DIALECT
   DB_FLAVOR: polardb
   DB_DIALECT: mysql
   POLARDB_MYSQL_HOST: "<polardb-mysql-host>"
@@ -56,18 +55,25 @@ common:
   SEARCH_REPLICAS: "1"
   SEARCH_TIMEOUT: "30"
   SEARCH_READY_TIMEOUT: "60"
+  # 启动时幂等安装索引模板与 ILM；关掉后只能手工跑 scripts/02-apply-template.sh
   SEARCH_TEMPLATE_AUTO_INSTALL: "true"
 
   # ---- 消息队列：阿里云测试环境用 RocketMQ ----
   MQ_TYPE: "rocketmq"
   ROCKETMQ_NAMESRV: "<namesrv-host>:9876"
   ROCKETMQ_TOPIC: "ruilog-logs-raw"
-  # 无法入库的消息落到应用级死信主题；RocketMQ 的 %DLQ% 只在重投耗尽时生效，不能覆盖主动丢弃分支
-  ROCKETMQ_DLQ: "ruilog-logs-dlq"
   ROCKETMQ_GROUP: "ruilog-ingest"
+
+  # 解析失败/无法入库的消息落到应用级死信主题（%DLQ% 只接重投耗尽，不覆盖主动丢弃）
+  ROCKETMQ_DLQ: "ruilog-logs-dlq"
   MQ_CONSUMER_ENABLED: "1"
   MQ_CONSUMER_START: "latest"
-  MQ_CONSUMER_BATCH: "128"
+  # 消费端攒批：满 500 条或 200ms 就整批 _bulk 写一次，写完再批量 ack。
+  # 128 太小，bulk 次数多、吞吐上不去；按 5000 条/s 目标给 500/200ms。
+  MQ_CONSUMER_BATCH: "500"
+  MQ_CONSUMER_FLUSH_MS: "200"             # 攒批最长等待，满批立即写
+  MQ_CONSUMER_LAG_BATCHES: "10"           # 连续 N 批满批即打「疑似积压」日志（60 秒节流）
+  MQ_CONSUMER_SLOW_MS: "1000"             # 单批写入超过该毫秒数打「批量写入偏慢」日志
   MQ_CONSUMER_GROUP: "ruilog-ingest"
   INGEST_STORAGE_MODE: "kafka"
 
@@ -80,12 +86,14 @@ common:
   ACTIVEMQ_DEST_TYPE: "queue"
   ACTIVEMQ_SSL: "0"
   ACTIVEMQ_PERSISTENT: "true"
+  # 发送侧按事务批量：BEGIN → 批量 SEND → COMMIT，每块只等 1 个 RECEIPT。
+  # 关闭此项会退回逐条 SEND + 逐条等回执，吞吐会掉到几百条/秒。
+  ACTIVEMQ_TX_BATCH: "true"
+  ACTIVEMQ_TX_MAX: "1000"                 # 单事务最多带多少条消息
 
   # ---- Kafka：阿里云不用，留空 ----
   KAFKA_BROKER: ""
   KAFKA_TOPIC_RAW: "ruilog.logs.raw"
-  # 无法入库的消息（无租户/JSON 非法/mapping 冲突）落到这里留证
-  KAFKA_TOPIC_DLQ: "ruilog.logs.dlq"
   KAFKA_SECURITY_PROTOCOL: ""
   KAFKA_SASL_MECHANISM: ""
   KAFKA_SASL_USERNAME: ""
@@ -101,31 +109,52 @@ common:
   # ---- 接入与运行参数 ----
   INGEST_MAX_BATCH: "1000"
   INGEST_MAX_PAYLOAD: "1048576"
+  # 背压与入口限流：在途请求超限直接 429（带 Retry-After: 1），保护 ES 写入口
+  INGEST_MAX_INFLIGHT: "64"
+  INGEST_MAX_EPS: "0"                     # 0=不按速率限流；防刷或压测时可设具体值
+  # 租户级准入：单租户 1 秒窗口限速 + 存储配额，超限直接 429（改完需重启 Pod 生效）
+  INGEST_TENANT_MAX_EPS: "2000"           # 每实例每租户每秒受理条数，0=关闭；N 副本实际为 N×该值
+  INGEST_QUOTA_ENFORCE: "true"            # false=只统计不拦截
+  INGEST_QUOTA_TTL_SECONDS: "60"          # 配额值（tenant_quotas.quota_gb）缓存秒数
+  INGEST_QUOTA_USAGE_TTL_SECONDS: "300"   # ES 用量（_cat pri.store.size）缓存秒数
+  INDEX_ALIAS_VERIFY_SECONDS: "60"        # write 别名复核间隔，0=每个请求都复核
   INGEST_COLLECTOR_KEYS: ""
-  # 默认给出一个可用 key（k=租户编码），首次部署可直接用；修改 key 后必须重启 ingest-service 才生效
-  INGEST_API_KEYS: "ruilog-collector-key=i6000"
-  # ---- P1 可靠性与性能（都有默认值，可不配；改了需重启对应服务）----
-  # 接入请求体上限（MB），超过返回 413；需与网关 client_max_body_size 保持一致
-  INGEST_MAX_BODY_MB: "64"
-  # MQ 不可用时的降级写 ES 队列（批），满了直接 503，避免压垮进程
-  INGEST_FALLBACK_QUEUE: "2000"
-  # MQ 回执异步等待（true 时请求线程不等回执，回执由后台线程核对）
-  ACTIVEMQ_ASYNC_RECEIPT: "true"
-  # 检索指标异步写队列（条），满了丢弃并计数，不阻塞查询
-  SEARCH_METRICS_QUEUE: "5000"
-  # PPL 分组聚合最多返回的分组数，超出标记 truncated
-  PPL_STATS_MAX_GROUPS: "10000"
-  # 登录身份缓存秒数（0 表示每次现查库）
-  IDENTITY_CACHE_SECONDS: "15"
+  # 接入凭证规则：<自定义一个 Key>=<准备配置的租户编码>，多个用逗号分隔。
+  # 左边 Key 由现场自定，右边必须是平台里已创建或计划创建的租户编码，两边一字不差、大小写敏感。
+  # 下面给了一个默认值，首次部署即可直接联调：平台建租户时编码填 ruilog-i6000，
+  # 采集器请求头带 X-Api-Key: ruilog-collector-key 就能写入。
+  # 修改 Key 或租户编码后，必须重启「内置计算」即 ingest-service 才生效：
+  #   kubectl -n <命名空间> rollout restart deploy/ingest-service
+  # 只新建租户、不改这行时无需重启，租户建好即刻生效（每次请求都会校验租户存在且启用）。
+  # 该默认 Key 仅便于首次联通验证，生产环境请替换为现场自定随机串（openssl rand -hex 16）。
+  INGEST_API_KEYS: "ruilog-collector-key=ruilog-i6000"
   AGENT_SERVICE_URL: "http://agent-service:8000"
   SOURCE_HEALTH_INTERVAL_SEC: "300"
 
   # ---- 服务间地址（集群内 DNS，前缀与 Service 名一致）----
   AI_INGEST_META_URL: "http://ingest-service:8000/meta"
   ALARM_SERVICE_URL: "http://alarm-service:8000"
+  # 告警后台调度与 Webhook 通知：无需前端打开页面也会周期评估
+  ALARM_SCHEDULER_ENABLED: "true"
+  ALARM_SCHEDULER_INITIAL_DELAY_MS: "30000"
+  ALARM_SCHEDULER_INTERVAL_MS: "60000"
+  ALARM_SCHEDULER_LOG_SECONDS: "600"      # 汇总日志节流秒数
+  ALARM_WEBHOOK_URL: ""                   # 留空=只评估不推送；填企微/钉钉机器人地址后按规则 notify 投递
+  ALARM_NOTIFY_COOLDOWN_SECONDS: "1800"   # 同一事件重复通知冷却
+  ALARM_WEBHOOK_TIMEOUT_SECONDS: "5"
   AGENT_INGEST_URL: "http://ingest-service:8000"
+  INGEST_CONSUMER_URL: "http://ingest-consumer:8000"   # 全链路检测探活消费端
 
   # ---- 可选微调（不填走程序默认值，现场排障时再动）----
+  # 检索保护：并发超限直接 429，慢查询只告警不拦
+  SEARCH_MAX_CONCURRENT: "0"              # 0=不限并发
+  SEARCH_SLOW_MS: "3000"
+  # 检索分页保护：单页封顶与最大可翻页深度，越界返回 400
+  SEARCH_MAX_PAGE_SIZE: "200"
+  SEARCH_MAX_WINDOW: "10000"
+  SEARCH_TRACK_TOTAL_HITS: "true"         # true=精确总数（有开销），false=按窗口封顶
+  SEARCH_META_CACHE_SECONDS: "30"         # 租户目录/来源名缓存秒数
+  AGENT_HB_LOG_SECONDS: "60"              # 采集器心跳日志限流（秒），避免刷屏
   SEARCH_ENGINE: "elasticsearch"          # 搜索后端类型：elasticsearch / opensearch
   ACTIVEMQ_RECEIPT_TIMEOUT: "8"           # 等 broker 持久化回执的超时（秒）
   SOURCE_EVENT_STALE_HOURS: "24"          # 源事件多久没更新算陈旧
@@ -145,8 +174,10 @@ services:
   dashboard-service: {}
   alarm-service: {}
   ingest-service:
+    # 服务段按 addFirst 合并、优先于 common；common 已是 500/200，这里显式声明便于现场核对
     MQ_CONSUMER_BATCH: "500"
     MQ_CONSUMER_FLUSH_MS: "200"
+    # 模板缺失时不放行：接入不接收写入、消费不启动，避免动态 mapping 先写脏索引
     SEARCH_REQUIRE_TEMPLATE: "true"
   agent-service: {}
   system-service: {}
