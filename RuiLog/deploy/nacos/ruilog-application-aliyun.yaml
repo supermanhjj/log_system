@@ -56,11 +56,14 @@ common:
   SEARCH_REPLICAS: "1"
   SEARCH_TIMEOUT: "30"
   SEARCH_READY_TIMEOUT: "60"
+  SEARCH_TEMPLATE_AUTO_INSTALL: "true"
 
   # ---- 消息队列：阿里云测试环境用 RocketMQ ----
   MQ_TYPE: "rocketmq"
   ROCKETMQ_NAMESRV: "<namesrv-host>:9876"
   ROCKETMQ_TOPIC: "ruilog-logs-raw"
+  # 无法入库的消息落到应用级死信主题；RocketMQ 的 %DLQ% 只在重投耗尽时生效，不能覆盖主动丢弃分支
+  ROCKETMQ_DLQ: "ruilog-logs-dlq"
   ROCKETMQ_GROUP: "ruilog-ingest"
   MQ_CONSUMER_ENABLED: "1"
   MQ_CONSUMER_START: "latest"
@@ -141,7 +144,10 @@ services:
   search-service: {}
   dashboard-service: {}
   alarm-service: {}
-  ingest-service: {}
+  ingest-service:
+    MQ_CONSUMER_BATCH: "500"
+    MQ_CONSUMER_FLUSH_MS: "200"
+    SEARCH_REQUIRE_TEMPLATE: "true"
   agent-service: {}
   system-service: {}
   ai-service: {}

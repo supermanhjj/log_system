@@ -54,6 +54,8 @@ common:
   SEARCH_REPLICAS: "1"
   SEARCH_TIMEOUT: "30"
   SEARCH_READY_TIMEOUT: "60"
+  # ingest 启动时幂等安装索引模板与 ILM；ReadyController 通过该开关校验模板是否真的就绪
+  SEARCH_TEMPLATE_AUTO_INSTALL: "true"
 
   # ---- 消息队列：华为云测试环境用 ActiveMQ（STOMP 61613）----
   MQ_TYPE: "activemq"
@@ -62,6 +64,8 @@ common:
   ACTIVEMQ_USER: "admin"
   ACTIVEMQ_PASSWORD: "<activemq-password>"
   ACTIVEMQ_QUEUE: "ruilog.logs.raw"
+  # 无法入库的消息（非法 JSON、无租户、mapping 冲突）落到这里留证；应用级队列，不依赖 broker DLQ 策略
+  ACTIVEMQ_DLQ: "ruilog.logs.dlq"
   ACTIVEMQ_DEST_TYPE: "queue"
   ACTIVEMQ_SSL: "0"
   ACTIVEMQ_PERSISTENT: "true"
@@ -142,7 +146,12 @@ services:
   search-service: {}
   dashboard-service: {}
   alarm-service: {}
-  ingest-service: {}
+  ingest-service:
+    # Nacos 服务段覆盖 common：common 的 128 只是兜底，消费实例实际按 500/200ms 攒批。
+    MQ_CONSUMER_BATCH: "500"
+    MQ_CONSUMER_FLUSH_MS: "200"
+    # 模板缺失时 ingest 不就绪，避免按动态 mapping 先写脏索引
+    SEARCH_REQUIRE_TEMPLATE: "true"
   agent-service: {}
   system-service: {}
   ai-service: {}
