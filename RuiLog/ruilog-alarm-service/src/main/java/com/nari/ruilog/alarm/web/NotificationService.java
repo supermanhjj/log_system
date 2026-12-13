@@ -200,6 +200,15 @@ public class NotificationService {
         }
     }
 
+    /** 事件被关闭后重新触发：清掉批次记录，下一次评估就是新批次、会重新推站内信。 */
+    public void resetEpisode(String tenant, String eventId) {
+        try {
+            jdbc.update("DELETE FROM alarm_event_episodes WHERE tenant = ? AND event_id = ?", tenant, eventId);
+        } catch (RuntimeException ex) {
+            log.warn("告警批次重置失败 tenant={} event={}：{}", tenant, eventId, ex.getMessage());
+        }
+    }
+
     /** 本轮距上次命中在间隔内 → 同一次告警；否则视为新一轮。 */
     static boolean sameEpisode(Long lastSeen, long now, long gapMs) {
         return lastSeen != null && now - lastSeen <= gapMs;

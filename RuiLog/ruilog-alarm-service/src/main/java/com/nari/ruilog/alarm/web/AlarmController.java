@@ -54,16 +54,19 @@ public class AlarmController {
 
     private final AlarmSecurity security;
     private final JdbcTemplate jdbc;
+    private final NotificationService notifications;
     private final EsClient es;
     private final RuleEvaluator evaluator;
 
     private final Map<String, Object[]> evalCache = new ConcurrentHashMap<>();
     private final Map<String, Long> analysisLogTs = new ConcurrentHashMap<>();
 
-    public AlarmController(AlarmSecurity security, JdbcTemplate jdbc, EsClient es) {
+    public AlarmController(AlarmSecurity security, JdbcTemplate jdbc, EsClient es,
+                           NotificationService notifications) {
         this.security = security;
         this.jdbc = jdbc;
         this.es = es;
+        this.notifications = notifications;
         this.evaluator = new RuleEvaluator(es);
     }
 
@@ -674,7 +677,8 @@ public class AlarmController {
             if (!st.isEmpty()) {
                 Map<String, Object> state = st.get(0);
                 if (closedEventHasNewHit(state, ev)) {
-                    // 关闭后又出现新日志：视为一次新告警，自动回到告警中并清掉上一位处理人
+                    // 关闭后又出现新日志：视为一次新告警，重新计一个通知批次
+                    notifications.resetEpisode(ruleTenant, eventId);
                     setEventState(ruleTenant, eventId, "告警中", null, null);
                     state.put("status", "告警中");
                     state.put("handler", null);
