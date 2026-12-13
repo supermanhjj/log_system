@@ -81,10 +81,10 @@ public final class LogSchema {
             "remote_addr", "remote_user", "request", "body_bytes", "referer", "user_agent",
             "err_code", "thread", "conn_id", "tid", "role", "duration_ms", "syslog_severity");
 
+    /** 续行形态：Java 栈帧（at x.y(...)、Caused by、... N common frames）、Python traceback 行。 */
     private static final Pattern CONT = Pattern.compile(
             "^\\s*(?:at [\\w$.]+\\(|\\.{3} \\d+ (?:more|common frames omitted)|Caused by:|Suppressed:|"
-                    + "Traceback \\(most recent call last\\):|File \"[^\"]+\", line \\d+|"
-                    + "\\w+(?:Error|Exception): )");
+                    + "Traceback \\(most recent call last\\):|File \"[^\"]+\", line \\d+)");
 
     private static final List<String> STREAM_KEYS = List.of("src_file", "file", "filename", "path");
     private static final List<String> TEXT_KEYS = List.of("message", "msg", "log", "raw");
@@ -273,18 +273,16 @@ public final class LogSchema {
     }
 
     public static boolean isContinuation(Map<String, Object> rec) {
-        if (!str(rec.get("level")).isEmpty() || rec.get("severity") != null
-                || !str(rec.get("event")).isEmpty()) {
-            return false;
-        }
         String text = recText(rec);
         if (text.trim().isEmpty()) {
             return false;
         }
-        if (!text.isEmpty() && Character.isWhitespace(text.charAt(0))) {
+        // 先看文本形态：采集端会给栈帧补兜底 level（INFO），不能因为“有 level”就当成独立事件，
+        // 否则 Java 堆栈会被拆成一堆 INFO 业务日志，真正异常的 ERROR 反而看不见。
+        if (Character.isWhitespace(text.charAt(0)) || CONT.matcher(text).find()) {
             return true;
         }
-        return CONT.matcher(text).find();
+        return false;
     }
 
     /** 把同一批内的续行合并进上一条记录（同来源 + 时间相邻）。 */
@@ -316,6 +314,13 @@ public final class LogSchema {
                         }
                     }
                     prev.put("continuation_merged", toInt(prev.get("continuation_merged"), 0) + 1);
+                    // 带堆栈说明上一条是异常事件：采集端兜底成 INFO 的，这里按 ERROR 归位
+                    String lvl = str(prev.get("level"));
+                    boolean weak = lvl.isEmpty() || "INFO".equalsIgnoreCase(lvl) || "DEBUG".equalsIgnoreCase(lvl);
+                    String frame = recText(rec);
+                    if (weak && (CONT.matcher(frame).find() || frame.contains("Caused by:"))) {
+                        prev.put("level", "ERROR");
+                    }
                     continue;
                 }
             }
