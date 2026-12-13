@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicLong;
 
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
@@ -50,7 +51,9 @@ class BackpressureTest {
     @Test
     @DisplayName("1 秒窗口内超过条数上限后拒收，未超限时放行")
     void rejectsWhenRateExceeded() {
-        Backpressure bp = new Backpressure();
+        // 固定时钟：避免测试执行跨过 1 秒窗口边界时重置计数，导致偶发不报错
+        AtomicLong now = new AtomicLong(1_000_000L);
+        Backpressure bp = new Backpressure(now::get);
         bp.acquire(2).close();
         bp.acquire(2).close();
         assertThatThrownBy(() -> bp.acquire(1))

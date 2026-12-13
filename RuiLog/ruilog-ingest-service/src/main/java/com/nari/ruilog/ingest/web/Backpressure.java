@@ -4,6 +4,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongSupplier;
 
 import org.springframework.stereotype.Component;
 
@@ -29,8 +30,19 @@ public class Backpressure {
     private static final int MAX_EPS = Math.max(0, Env.getInt("INGEST_MAX_EPS", 0));
 
     private final Semaphore inflight = new Semaphore(Math.max(1, MAX_INFLIGHT), true);
-    private final AtomicLong windowStart = new AtomicLong(System.currentTimeMillis());
+    private final LongSupplier clock;
+    private final AtomicLong windowStart;
     private final AtomicLong windowDocs = new AtomicLong();
+
+    public Backpressure() {
+        this(System::currentTimeMillis);
+    }
+
+    /** 测试注入时钟，避免 1 秒窗口在慢机器上跨边界导致限流单测偶发失效。 */
+    Backpressure(LongSupplier clock) {
+        this.clock = clock;
+        this.windowStart = new AtomicLong(clock.getAsLong());
+    }
 
     private final AtomicLong accepted = new AtomicLong();
     private final AtomicLong acceptedDocs = new AtomicLong();
@@ -63,7 +75,7 @@ public class Backpressure {
 
     /** 1 秒滑动窗口内已受理的条数达到上限就拒收；单批超限只允许一次越界，避免大批次永远被拒。 */
     private boolean takeEps(int docs) {
-        long now = System.currentTimeMillis();
+        long now = clock.getAsLong();
         long start = windowStart.get();
         if (now - start >= 1000) {
             synchronized (windowStart) {
