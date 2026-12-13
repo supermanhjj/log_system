@@ -10,6 +10,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
+import com.nari.ruilog.common.config.Config;
 import com.nari.ruilog.common.db.DbDialect;
 
 import jakarta.annotation.PostConstruct;
@@ -27,6 +28,10 @@ import jakarta.annotation.PostConstruct;
 public class NotificationService {
 
     private static final Logger log = LoggerFactory.getLogger(NotificationService.class);
+
+    /** 同一事件中断超过该间隔视为新一次告警，允许再推一条站内信（默认 5 分钟）。 */
+    private static final long EPISODE_GAP_MS = Math.max(60_000L,
+            Config.getInt("ALARM_EPISODE_GAP_SECONDS", 300) * 1000L);
 
     private final JdbcTemplate jdbc;
 
@@ -51,11 +56,13 @@ public class NotificationService {
                             `body` VARCHAR(1024) NOT NULL DEFAULT '',
                             `created_at` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
                             `read_at` DATETIME(3) NULL,
+                            `occurrence` BIGINT NOT NULL DEFAULT 0,
                             PRIMARY KEY (`id`),
-                            UNIQUE KEY `uq_notifications_user_event` (`user_id`, `event_id`),
+                            UNIQUE KEY `uq_notifications_user_event_occ` (`user_id`, `event_id`, `occurrence`),
                             KEY `idx_notifications_user_read` (`user_id`, `read_at`)
                         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
                         """);
+                migrateMysql();
                 return;
             }
             jdbc.execute("""
@@ -69,15 +76,60 @@ public class NotificationService {
                         title TEXT NOT NULL DEFAULT '',
                         body TEXT NOT NULL DEFAULT '',
                         created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-                        read_at TIMESTAMPTZ
+                        read_at TIMESTAMPTZ,
+                        occurrence BIGINT NOT NULL DEFAULT 0
                     )
                     """);
-            jdbc.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_notifications_user_event "
-                    + "ON notifications (user_id, event_id)");
+            jdbc.execute("ALTER TABLE notifications ADD COLUMN IF NOT EXISTS occurrence BIGINT NOT NULL DEFAULT 0");
+            jdbc.execute("DROP INDEX IF EXISTS uq_notifications_user_event");
+            jdbc.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_notifications_user_event_occ "
+                    + "ON notifications (user_id, event_id, occurrence)");
+            jdbc.execute("""
+                    CREATE TABLE IF NOT EXISTS alarm_event_episodes (
+                        tenant VARCHAR(191) NOT NULL,
+                        event_id VARCHAR(191) NOT NULL,
+                        episode_start BIGINT NOT NULL,
+                        last_seen BIGINT NOT NULL,
+                        PRIMARY KEY (tenant, event_id)
+                    )
+                    """);
             jdbc.execute("CREATE INDEX IF NOT EXISTS idx_notifications_user_read "
                     + "ON notifications (user_id, read_at)");
         } catch (RuntimeException ex) {
             log.warn("站内通知建表失败（不影响告警判定）：{}: {}", ex.getClass().getSimpleName(), ex.getMessage());
+        }
+    }
+
+    /** MySQL 老表升级：加 occurrence 列，唯一键从 (user,event) 扩到 (user,event,occurrence)。 */
+    private void migrateMysql() {
+        try {
+            jdbc.execute("ALTER TABLE notifications ADD COLUMN occurrence BIGINT NOT NULL DEFAULT 0");
+        } catch (RuntimeException ex) {
+            log.debug("notifications.occurrence 已存在：{}", ex.getMessage());
+        }
+        try {
+            jdbc.execute("ALTER TABLE notifications DROP INDEX uq_notifications_user_event");
+        } catch (RuntimeException ex) {
+            log.debug("旧唯一键不存在或已删除：{}", ex.getMessage());
+        }
+        try {
+            jdbc.execute("CREATE UNIQUE INDEX uq_notifications_user_event_occ "
+                    + "ON notifications (user_id, event_id, occurrence)");
+        } catch (RuntimeException ex) {
+            log.debug("新唯一键已存在：{}", ex.getMessage());
+        }
+        try {
+            jdbc.execute("""
+                    CREATE TABLE IF NOT EXISTS alarm_event_episodes (
+                        tenant VARCHAR(191) NOT NULL,
+                        event_id VARCHAR(191) NOT NULL,
+                        episode_start BIGINT NOT NULL,
+                        last_seen BIGINT NOT NULL,
+                        PRIMARY KEY (tenant, event_id)
+                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+                    """);
+        } catch (RuntimeException ex) {
+            log.warn("事件批次表创建失败（不影响告警判定）：{}", ex.getMessage());
         }
     }
 
@@ -97,16 +149,19 @@ public class NotificationService {
             }
             String name = RuleEvaluator.str(ev.get("name"));
             String level = RuleEvaluator.str(ev.get("level"));
+            long occurrence = episodeStart(tenant, eventId, System.currentTimeMillis());
             try {
                 added += jdbc.update("""
-                        INSERT%s INTO notifications (tenant, user_id, event_id, rule_name, level, title, body)
-                        SELECT ?, u.id, ?, ?, ?, ?, ?
+                        INSERT%s INTO notifications
+                            (tenant, user_id, event_id, occurrence, rule_name, level, title, body)
+                        SELECT ?, u.id, ?, ?, ?, ?, ?, ?
                           FROM users u
                           JOIN tenants t ON t.id = u.tenant_id
                          WHERE t.code = ? AND u.enabled
                         %s
-                        """.formatted(DbDialect.isMysql() ? " IGNORE" : "", DbDialect.isMysql() ? "" : "ON CONFLICT (user_id, event_id) DO NOTHING"),
-                        tenant, eventId, name, level,
+                        """.formatted(DbDialect.isMysql() ? " IGNORE" : "",
+                        DbDialect.isMysql() ? "" : "ON CONFLICT (user_id, event_id, occurrence) DO NOTHING"),
+                        tenant, eventId, occurrence, name, level,
                         "【" + (level.isEmpty() ? "告警" : level) + "】" + name,
                         body(tenant, ev), tenant);
             } catch (RuntimeException ex) {
@@ -115,6 +170,56 @@ public class NotificationService {
             }
         }
         return added;
+    }
+
+    /**
+     * 事件本次「告警批次」的稳定标识：同一次持续告警始终返回同一个批次起点，
+     * 中断超过 {@link #EPISODE_GAP_MS} 后再次触发才算新批次，避免每分钟重复推送。
+     */
+    private long episodeStart(String tenant, String eventId, long now) {
+        try {
+            List<Map<String, Object>> rows = jdbc.queryForList(
+                    "SELECT episode_start, last_seen FROM alarm_event_episodes WHERE tenant = ? AND event_id = ?",
+                    tenant, eventId);
+            if (!rows.isEmpty()) {
+                Map<String, Object> r = rows.get(0);
+                long start = ((Number) r.get("episode_start")).longValue();
+                long last = ((Number) r.get("last_seen")).longValue();
+                if (sameEpisode(last, now, EPISODE_GAP_MS)) {
+                    touchEpisode(tenant, eventId, start, now);
+                    return start;
+                }
+                touchEpisode(tenant, eventId, now, now);
+                return now;
+            }
+            touchEpisode(tenant, eventId, now, now);
+            return now;
+        } catch (RuntimeException ex) {
+            log.warn("告警批次读写失败 tenant={} event={}：{}", tenant, eventId, ex.getMessage());
+            return now;
+        }
+    }
+
+    /** 本轮距上次命中在间隔内 → 同一次告警；否则视为新一轮。 */
+    static boolean sameEpisode(Long lastSeen, long now, long gapMs) {
+        return lastSeen != null && now - lastSeen <= gapMs;
+    }
+
+    private void touchEpisode(String tenant, String eventId, long start, long now) {
+        if (DbDialect.isMysql()) {
+            jdbc.update("""
+                    INSERT INTO alarm_event_episodes (tenant, event_id, episode_start, last_seen)
+                    VALUES (?, ?, ?, ?)
+                    ON DUPLICATE KEY UPDATE episode_start = VALUES(episode_start), last_seen = VALUES(last_seen)
+                    """, tenant, eventId, start, now);
+        } else {
+            jdbc.update("""
+                    INSERT INTO alarm_event_episodes (tenant, event_id, episode_start, last_seen)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT (tenant, event_id) DO UPDATE
+                        SET episode_start = EXCLUDED.episode_start, last_seen = EXCLUDED.last_seen
+                    """, tenant, eventId, start, now);
+        }
     }
 
     /** 通知正文：租户、窗口命中、关联来源、首次命中时间，与 Webhook 正文保持一致的口径。 */
