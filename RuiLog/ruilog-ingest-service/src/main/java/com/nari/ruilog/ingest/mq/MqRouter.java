@@ -12,6 +12,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Properties;
 import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.apache.kafka.clients.producer.KafkaProducer;
@@ -347,6 +349,20 @@ public class MqRouter {
         throw last;
     }
 
+    /**
+     * 回执异步化：提交后不在请求线程里等 RECEIPT，改由单线程读取回执。
+     * broker 抖动时只影响回执确认，不再把接入线程池顶满；关掉后退回同步等待（排障用）。
+     */
+    private static final boolean ACTIVEMQ_ASYNC_RECEIPT = Env.flag("ACTIVEMQ_ASYNC_RECEIPT", true);
+    private static final ExecutorService RECEIPT_WAITER = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "mq-receipt-waiter");
+        t.setDaemon(true);
+        return t;
+    });
+    /** 回执失败计数：>0 说明有已发送但未确认的批次，看 /health 的 mq 段。 */
+    private static final AtomicInteger RECEIPT_FAILURES = new AtomicInteger();
+    private static final AtomicInteger RECEIPT_PENDING = new AtomicInteger();
+
     /** 单次事务最多装多少条：过大 broker 提交耗时高，过小回执次数多。 */
     private static final int ACTIVEMQ_TX_MAX = Math.max(1, Env.getInt("ACTIVEMQ_TX_MAX", 1000));
     /** 批量提交开关：关掉退回「逐条 SEND + 逐条 RECEIPT」的老写法，仅用于对照排障。 */
@@ -398,7 +414,7 @@ public class MqRouter {
             conn.begin(txId);
             conn.sendBatch(dest, bodies, ACTIVEMQ_PERSISTENT, "application/json", tenant, txId, null);
             conn.commit(txId, receiptId);
-            awaitReceipts(conn, 1);
+            confirmAsync(conn, 1);
             return bodies.size();
         } catch (IOException | RuntimeException ex) {
             conn.abort(txId);
@@ -418,8 +434,43 @@ public class MqRouter {
         }
         String receiptId = "ruilog-plain-" + UUID.randomUUID().toString().substring(0, 8);
         conn.sendBatch(dest, bodies, ACTIVEMQ_PERSISTENT, "application/json", tenant, null, receiptId);
-        awaitReceipts(conn, 1);
+        confirmAsync(conn, 1);
         return bodies.size();
+    }
+
+    /**
+     * 提交后的确认：默认交给单线程异步收，请求线程立即返回。
+     *
+     * <p>STOMP 单连接必须串行读写，异步确认也在这把锁内完成，避免和发送线程抢帧。
+     */
+    private void confirmAsync(StompConnection conn, int expected) throws IOException {
+        if (!ACTIVEMQ_ASYNC_RECEIPT) {
+            awaitReceipts(conn, expected);
+            return;
+        }
+        RECEIPT_PENDING.incrementAndGet();
+        RECEIPT_WAITER.submit(() -> {
+            synchronized (stompLock) {
+                try {
+                    awaitReceipts(conn, expected);
+                } catch (IOException | RuntimeException ex) {
+                    int n = RECEIPT_FAILURES.incrementAndGet();
+                    log.warn("MQ 回执未确认（第 {} 次）：{}: {}；该批已发出，由客户端重试或消费端去重兜底",
+                            n, ex.getClass().getSimpleName(), ex.getMessage());
+                    dropStomp();
+                } finally {
+                    RECEIPT_PENDING.decrementAndGet();
+                }
+            }
+        });
+    }
+
+    /** 回执状态：pending=排队待确认，failures=已发送但未确认的批次数。 */
+    public java.util.Map<String, Object> receiptStats() {
+        return java.util.Map.of(
+                "async", ACTIVEMQ_ASYNC_RECEIPT,
+                "pending", RECEIPT_PENDING.get(),
+                "failures", RECEIPT_FAILURES.get());
     }
 
     /** 在超时窗口内等回执；未确认即视为写入失败，交由上层重连重试。 */

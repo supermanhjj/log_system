@@ -36,6 +36,21 @@ public class TenantSecurity {
         this.jwt = jwt;
     }
 
+    /** 身份短缓存：检索/列表每个请求都要查一次 users+tenants+roles，高 QPS 下是隐性瓶颈。 */
+    private final java.util.Map<Long, CachedIdentity> identityCache = new java.util.concurrent.ConcurrentHashMap<>();
+    private static final long IDENTITY_TTL_MS = Math.max(0, (long) (Double.parseDouble(identityTtl()) * 1000));
+
+    private static String identityTtl() {
+        String v = com.nari.ruilog.common.config.RuntimeConfig.get("IDENTITY_CACHE_SECONDS");
+        if (v == null || v.isBlank()) {
+            v = System.getenv().getOrDefault("IDENTITY_CACHE_SECONDS", "15");
+        }
+        return v;
+    }
+
+    private record CachedIdentity(Identity identity, long at) {
+    }
+
     public Identity currentIdentity(String authorization) {
         if (authorization == null || !authorization.toLowerCase().startsWith("bearer ")) {
             throw BizException.unauthorized("未登录，请先登录");
@@ -46,6 +61,15 @@ public class TenantSecurity {
             sub = String.valueOf(jwt.parse(token).get("sub"));
         } catch (InvalidTokenException | IllegalArgumentException ex) {
             throw BizException.unauthorized("登录态无效或已过期，请重新登录");
+        }
+        long uid = Long.parseLong(sub);
+        long now = System.currentTimeMillis();
+        CachedIdentity hit = identityCache.get(uid);
+        if (hit != null && IDENTITY_TTL_MS > 0 && now - hit.at() < IDENTITY_TTL_MS) {
+            if (!hit.identity().enabled()) {
+                throw BizException.unauthorized("账号已被停用，请联系管理员");
+            }
+            return hit.identity();
         }
         List<Identity> rows = jdbc.query("""
                 SELECT u.id, u.account, u.name, u.role_key, u.enabled,
@@ -64,8 +88,10 @@ public class TenantSecurity {
         }
         Identity identity = rows.get(0);
         if (!identity.enabled()) {
+            identityCache.remove(uid);
             throw BizException.unauthorized("账号已被停用，请联系管理员");
         }
+        identityCache.put(uid, new CachedIdentity(identity, now));
         return identity;
     }
 

@@ -96,7 +96,21 @@ common:
   INGEST_MAX_BATCH: "1000"
   INGEST_MAX_PAYLOAD: "1048576"
   INGEST_COLLECTOR_KEYS: ""
-  INGEST_API_KEYS: "<key>=<租户编码>"
+  # 默认给出一个可用 key（k=租户编码），首次部署可直接用；修改 key 后必须重启 ingest-service 才生效
+  INGEST_API_KEYS: "ruilog-collector-key=i6000"
+  # ---- P1 可靠性与性能（都有默认值，可不配；改了需重启对应服务）----
+  # 接入请求体上限（MB），超过返回 413；需与网关 client_max_body_size 保持一致
+  INGEST_MAX_BODY_MB: "64"
+  # MQ 不可用时的降级写 ES 队列（批），满了直接 503，避免压垮进程
+  INGEST_FALLBACK_QUEUE: "2000"
+  # MQ 回执异步等待（true 时请求线程不等回执，回执由后台线程核对）
+  ACTIVEMQ_ASYNC_RECEIPT: "true"
+  # 检索指标异步写队列（条），满了丢弃并计数，不阻塞查询
+  SEARCH_METRICS_QUEUE: "5000"
+  # PPL 分组聚合最多返回的分组数，超出标记 truncated
+  PPL_STATS_MAX_GROUPS: "10000"
+  # 登录身份缓存秒数（0 表示每次现查库）
+  IDENTITY_CACHE_SECONDS: "15"
   AGENT_SERVICE_URL: "http://agent-service:8000"
   SOURCE_HEALTH_INTERVAL_SEC: "300"
 

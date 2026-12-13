@@ -84,6 +84,23 @@ public class SearchController {
             .contains(env("SEARCH_METRICS_ENABLED", "1").toLowerCase());
 
     private final Map<String, Boolean> metricsReady = new java.util.concurrent.ConcurrentHashMap<>();
+    /** 指标写入队列：满即丢并计数，检索线程绝不因写指标而阻塞。 */
+    private final java.util.concurrent.BlockingQueue<Map<String, Object>> metricQueue =
+            new java.util.concurrent.ArrayBlockingQueue<>(Math.max(1,
+                    (int) doubleEnv("SEARCH_METRICS_QUEUE", 5000)));
+    private final java.util.concurrent.ExecutorService metricWorker =
+            java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "search-metrics-writer");
+                t.setDaemon(true);
+                return t;
+            });
+    private final java.util.concurrent.atomic.AtomicLong metricDropped =
+            new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicLong metricWritten =
+            new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicBoolean metricsPolicyReady =
+            new java.util.concurrent.atomic.AtomicBoolean();
+    private volatile boolean metricsRunning = true;
 
     /** 精确总数开关：大索引可关掉，退化为 10000 上限的估算。 */
     private static final boolean EXACT_TOTAL = boolEnv("SEARCH_TRACK_TOTAL_HITS", true);
@@ -105,6 +122,31 @@ public class SearchController {
             this.names = names;
             this.at = at;
         }
+    }
+
+    @jakarta.annotation.PostConstruct
+    void startMetricsWriter() {
+        if (!metricsEnabled || metricsPrefix.isEmpty()) {
+            return;
+        }
+        metricWorker.submit(() -> {
+            while (metricsRunning) {
+                Map<String, Object> doc;
+                try {
+                    doc = metricQueue.take();
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+                writeMetricNow(doc);
+            }
+        });
+    }
+
+    @jakarta.annotation.PreDestroy
+    void stopMetricsWriter() {
+        metricsRunning = false;
+        metricWorker.shutdownNow();
     }
 
     public SearchController(SearchSecurity security, EsClient es, JdbcTemplate jdbc) {
@@ -282,7 +324,8 @@ public class SearchController {
         try {
             Map<String, Object> postBody = new LinkedHashMap<>(body);
             postBody.remove("meta");
-            Map<String, Object> resp = es.search(idx, postBody);
+            CompositePage page = searchComposite(idx, postBody, body);
+            Map<String, Object> resp = page.resp();
             Map<String, Object> shape = PplEs.toPplShape(resp, body);
             recordMetric(tenant, idx, "pql", round1((System.nanoTime() - t0) / 1_000_000.0), true);
             Map<String, Object> out = new LinkedHashMap<>();
@@ -292,6 +335,11 @@ public class SearchController {
             out.put("tenant", tenant);
             out.put("index", idx);
             out.put("engine", "elasticsearch");
+            if (page.truncated()) {
+                out.put("truncated", true);
+                out.put("notice", "分组数超过 " + PPL_STATS_MAX_GROUPS + "，仅返回前 "
+                        + PPL_STATS_MAX_GROUPS + " 组");
+            }
             return localizeTenantColumns(out, directory);
         } catch (RuntimeException ex) {
             recordMetric(tenant, idx, "pql", round1((System.nanoTime() - t0) / 1_000_000.0), false);
@@ -929,16 +977,92 @@ public class SearchController {
         return conds.isEmpty() ? null : "where " + String.join(" and ", conds);
     }
 
+    /** 聚合分组上限：composite 单页 1000，按 after_key 循环取到该上限为止。 */
+    private static final int PPL_STATS_MAX_GROUPS =
+            (int) doubleEnv("PPL_STATS_MAX_GROUPS", 10000);
+
+    private record CompositePage(Map<String, Object> resp, boolean truncated) {
+    }
+
+    /**
+     * stats by 分组翻页：composite 聚合单页最多 1000 组，之前只取第一页，
+     * 分组数过千时结果静默截断。这里按 after_key 循环汇总，到达上限才停并标记 truncated。
+     */
+    @SuppressWarnings("unchecked")
+    private CompositePage searchComposite(String idx, Map<String, Object> body, Map<String, Object> built) {
+        Map<String, Object> resp = es.search(idx, body);
+        Map<String, Object> aggs = mapOf(built.get("aggs"));
+        if (!aggs.containsKey("groupby")) {
+            return new CompositePage(resp, false);
+        }
+        List<Object> all = new ArrayList<>();
+        boolean truncated = false;
+        for (int i = 0; i < 100; i++) {
+            Map<String, Object> groupby = mapOf(mapOf(resp.get("aggregations")).get("groupby"));
+            List<Object> buckets = listOf(groupby.get("buckets"));
+            int remain = PPL_STATS_MAX_GROUPS - all.size();
+            if (buckets.size() > remain) {
+                all.addAll(buckets.subList(0, Math.max(remain, 0)));
+                truncated = true;
+                break;
+            }
+            all.addAll(buckets);
+            Map<String, Object> after = mapOf(groupby.get("after_key"));
+            if (after.isEmpty() || buckets.isEmpty() || all.size() >= PPL_STATS_MAX_GROUPS) {
+                truncated = all.size() >= PPL_STATS_MAX_GROUPS;
+                break;
+            }
+            Map<String, Object> gb = new LinkedHashMap<>(mapOf(aggs.get("groupby")));
+            Map<String, Object> comp = new LinkedHashMap<>(mapOf(gb.get("composite")));
+            comp.put("after", after);
+            gb.put("composite", comp);
+            Map<String, Object> aggsNext = new LinkedHashMap<>(aggs);
+            aggsNext.put("groupby", gb);
+            Map<String, Object> next = new LinkedHashMap<>(body);
+            next.put("aggs", aggsNext);
+            next.put("size", 0);
+            resp = es.search(idx, next);
+            body = next;
+        }
+        Map<String, Object> merged = new LinkedHashMap<>(resp);
+        Map<String, Object> aggMerged = new LinkedHashMap<>(mapOf(resp.get("aggregations")));
+        Map<String, Object> gbMerged = new LinkedHashMap<>(mapOf(aggMerged.get("groupby")));
+        gbMerged.put("buckets", all);
+        aggMerged.put("groupby", gbMerged);
+        merged.put("aggregations", aggMerged);
+        return new CompositePage(merged, truncated);
+    }
+
+    /** 检索指标：只做入队，写 ES 由后台单线程完成（队列满丢弃并计数，不影响检索结果）。 */
     private void recordMetric(String tenant, String idx, String kind, double latencyMs, boolean ok) {
         if (!metricsEnabled || metricsPrefix.isEmpty()) {
             return;
         }
+        Map<String, Object> doc = new LinkedHashMap<>();
+        doc.put("timestamp", UTC_MILLIS.format(Instant.now()));
+        doc.put("latency_ms", latencyMs);
+        doc.put("tenant", tenant);
+        doc.put("indices", idx);
+        doc.put("engine", "elasticsearch");
+        doc.put("kind", kind);
+        doc.put("ok", ok);
+        if (!metricQueue.offer(doc)) {
+            metricDropped.incrementAndGet();
+        }
+    }
+
+    private void writeMetricNow(Map<String, Object> doc) {
         try {
             String index = metricsPrefix + "-" + LOCAL_FMT.format(Instant.now().atZone(CST))
                     .substring(0, 10).replace("-", ".");
             if (!metricsReady.containsKey(index)) {
+                ensureMetricsPolicy();
+                Map<String, Object> settings = new LinkedHashMap<>();
+                settings.put("number_of_shards", 1);
+                settings.put("number_of_replicas", 0);
+                settings.put("index.lifecycle.name", "ruilog-metrics-30d");
                 Map<String, Object> mapping = Map.of(
-                        "settings", Map.of("number_of_shards", 1, "number_of_replicas", 0),
+                        "settings", settings,
                         "mappings", Map.of("properties", Map.of(
                                 "timestamp", Map.of("type", "date"),
                                 "latency_ms", Map.of("type", "double"),
@@ -950,21 +1074,30 @@ public class SearchController {
                 try {
                     es.put("/" + index, mapping);
                 } catch (RuntimeException ex) {
-                    // 400 = 已存在；其他错误也只在首次尝试，避免每次检索都建索引
+                    // 400 = 已存在；其他错误也只尝试一次，避免每次指标都建索引
                 }
                 metricsReady.put(index, true);
             }
-            Map<String, Object> doc = new LinkedHashMap<>();
-            doc.put("timestamp", UTC_MILLIS.format(Instant.now()));
-            doc.put("latency_ms", latencyMs);
-            doc.put("tenant", tenant);
-            doc.put("indices", idx);
-            doc.put("engine", "elasticsearch");
-            doc.put("kind", kind);
-            doc.put("ok", ok);
             es.post("/" + index + "/_doc", doc, null);
+            metricWritten.incrementAndGet();
         } catch (RuntimeException ex) {
-            log.warn("检索指标写入跳过（不影响检索结果）：{}", ex.getMessage());
+            // 指标写失败不能影响检索，最多留一条告警
+            metricDropped.incrementAndGet();
+        }
+    }
+
+    /** 指标索引 30 天删除，避免 ruilog-metrics-* 无限增长。 */
+    private void ensureMetricsPolicy() {
+        if (!metricsPolicyReady.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            Map<String, Object> policy = Map.of("policy", Map.of("phases", Map.of(
+                    "hot", Map.of("min_age", "0ms", "actions", Map.of()),
+                    "delete", Map.of("min_age", "30d", "actions", Map.of("delete", Map.of())))));
+            es.put("/_ilm/policy/ruilog-metrics-30d", policy);
+        } catch (RuntimeException ex) {
+            metricsPolicyReady.set(false);
         }
     }
 

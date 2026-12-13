@@ -5,6 +5,9 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.UUID;
 import java.time.Duration;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
@@ -35,6 +38,7 @@ import com.nari.ruilog.ingest.Env;
 import com.nari.ruilog.ingest.db.IngestDb;
 import com.nari.ruilog.ingest.es.EsClient;
 import com.nari.ruilog.ingest.index.IndexManager;
+import com.nari.ruilog.ingest.mq.IngestFallbackWriter;
 import com.nari.ruilog.ingest.mq.MqConsumer;
 import com.nari.ruilog.ingest.mq.MqRouter;
 import com.nari.ruilog.ingest.pipeline.Pipeline;
@@ -65,6 +69,9 @@ public class IngestController {
 
     private static final int MAX_BATCH = Env.getInt("INGEST_MAX_BATCH", 1000);
     private static final int MAX_PAYLOAD = Env.getInt("INGEST_MAX_PAYLOAD", 50000);
+    /** 单请求体上限（字节）：与网关 client_max_body_size 对齐，超限直接给准确原因，不让网关先甩 413。 */
+    private static final long MAX_BODY_BYTES = Math.max(1,
+            Env.getInt("INGEST_MAX_BODY_MB", 64)) * 1024L * 1024L;
     /** 消费专用实例：只跑 MQ 消费，不对外提供写入入口（角色见 INGEST_ROLE）。 */
     private static final boolean CONSUMER_ONLY = MqConsumer.consumerOnly();
 
@@ -82,6 +89,7 @@ public class IngestController {
     private final IngestDb db;
     private final Backpressure backpressure;
     private final TenantGuard guard;
+    private final IngestFallbackWriter fallback;
 
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).build();
 
@@ -90,7 +98,7 @@ public class IngestController {
     public IngestController(IngestSecurity security, SourceService sources, TenantResolver tenants,
                             Pipeline pipeline, PipelineStore pipelineStore, EsClient es, IndexManager index,
                             MqRouter mq, MqHealth mqHealth, MqConsumer consumer, ChWriter ch, IngestDb db,
-                            Backpressure backpressure, TenantGuard guard) {
+                            Backpressure backpressure, TenantGuard guard, IngestFallbackWriter fallback) {
         this.security = security;
         this.sources = sources;
         this.tenants = tenants;
@@ -105,6 +113,7 @@ public class IngestController {
         this.db = db;
         this.backpressure = backpressure;
         this.guard = guard;
+        this.fallback = fallback;
     }
 
     // ------------------------------------------------------------------
@@ -128,6 +137,8 @@ public class IngestController {
         out.put("mqConsumer", consumer.health());
         out.put("mq", mqHealth.snapshot());
         out.put("backpressure", backpressure.health());
+        out.put("fallbackWriter", fallback.health());
+        out.put("mqReceipt", mq.receiptStats());
         out.put("tenantGuard", guard.health());
         return out;
     }
@@ -148,7 +159,9 @@ public class IngestController {
     @PostMapping("/ingest")
     public Map<String, Object> ingest(@RequestBody Map<String, Object> payload,
                                       @RequestHeader(value = "Authorization", required = false) String authorization,
-                                      @RequestHeader(value = "X-Api-Key", required = false) String apiKey) {
+                                      @RequestHeader(value = "X-Api-Key", required = false) String apiKey,
+                                      @RequestHeader(value = "Content-Length", required = false) String contentLength) {
+        guardBodySize(contentLength);
         if (CONSUMER_ONLY) {
             throw new BizException(503, "当前实例仅运行 MQ 消费端（CONSUMER_ONLY=true），不接收写入，请调用接入实例");
         }
@@ -212,6 +225,22 @@ public class IngestController {
         }
     }
 
+    /** 请求体超限时给出可读原因；Content-Length 缺失（分块传输）则交给容器兜底。 */
+    private static void guardBodySize(String contentLength) {
+        if (contentLength == null || contentLength.isBlank()) {
+            return;
+        }
+        try {
+            long len = Long.parseLong(contentLength.trim());
+            if (len > MAX_BODY_BYTES) {
+                throw new BizException(413, "单请求体 " + (len / 1024 / 1024) + "MB 超过上限 "
+                        + (MAX_BODY_BYTES / 1024 / 1024) + "MB，请减小采集批大小或拆成多次上报");
+            }
+        } catch (NumberFormatException ignore) {
+            // 非数字交给容器处理
+        }
+    }
+
     /** 已拿到背压名额后的实际写入：ES / MQ / CH 任一路成功即算受理。 */
     private Map<String, Object> writeAdmitted(List<Map<String, Object>> docs, String tenant) {
         Map<String, Object> written = new LinkedHashMap<>();
@@ -244,16 +273,15 @@ public class IngestController {
                 long now = System.currentTimeMillis() / 1000;
                 if (now - mqFailLogAt >= 30) {
                     mqFailLogAt = now;
-                    logBiz.warn("MQ 写入失败：{} 不可用，已降级直写 Elasticsearch，原因 {}: {}",
+                    logBiz.warn("MQ 写入失败：{} 不可用，改走直写队列（后台异步落 ES），原因 {}: {}",
                             backend, ex.getClass().getSimpleName(), ex.getMessage());
                 }
-                try {
-                    idx = index.ensureWriteTarget(es, tenant);
-                    es.bulk(actions(idx, docs));
+                if (fallback.offer(tenant, idx, docs)) {
                     written.put("elasticsearch", true);
                     written.put("opensearch", true);
-                } catch (RuntimeException ex2) {
-                    errors.add("opensearch: " + ex2.getMessage());
+                    written.put("fallback", "queued");
+                } else {
+                    errors.add("opensearch: 降级队列已满，请稍后重试");
                 }
             }
         }
@@ -286,7 +314,12 @@ public class IngestController {
     private static List<Map<String, Object>> actions(String idx, List<Map<String, Object>> docs) {
         List<Map<String, Object>> out = new ArrayList<>(docs.size());
         for (Map<String, Object> d : docs) {
-            out.add(Map.of("_index", idx, "_source", d));
+            String id = LogSchema.str(d.get("event_id"));
+            if (id.isEmpty()) {
+                out.add(Map.of("_index", idx, "_source", d));
+            } else {
+                out.add(Map.of("_index", idx, "_id", id, "_source", d));
+            }
         }
         return out;
     }
@@ -320,7 +353,34 @@ public class IngestController {
         if (!tenant.isEmpty()) {
             doc.put("tenant_id", tenant);
         }
+        if (LogSchema.str(doc.get("event_id")).isEmpty()) {
+            doc.put("event_id", eventId(doc, tenant));
+        }
         return doc;
+    }
+
+    /**
+     * 服务端生成稳定 event_id：租户 + 来源 + 主机 + 时间 + 内容做 SHA-1。
+     *
+     * <p>同一批数据被客户端重试（Filebeat/Fluent Bit 超时重发）时得到同一个 id，
+     * 写入 Elasticsearch 时直接复用为 _id，重复文档被天然覆盖；检索侧按 event_id 去重也才成立。
+     */
+    private static String eventId(Map<String, Object> doc, String tenant) {
+        String basis = tenant + "|" + LogSchema.str(doc.get("source")) + "|" + LogSchema.str(doc.get("host"))
+                + "|" + LogSchema.str(doc.get("@timestamp")) + "|" + LogSchema.str(doc.get("message"))
+                + "|" + LogSchema.str(doc.get("raw"));
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-1");
+            byte[] digest = md.digest(basis.getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder(44);
+            sb.append("evt-");
+            for (byte b : digest) {
+                sb.append(String.format("%02x", b));
+            }
+            return sb.toString();
+        } catch (NoSuchAlgorithmException ex) {
+            return "evt-" + UUID.randomUUID();
+        }
     }
 
     // ------------------------------------------------------------------
