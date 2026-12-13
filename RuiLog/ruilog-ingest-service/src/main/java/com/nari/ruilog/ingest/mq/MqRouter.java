@@ -52,6 +52,9 @@ public class MqRouter {
     public static final String ROCKETMQ_TOPIC = Env.get("ROCKETMQ_TOPIC", normalizeTopic(TOPIC_RAW));
     public static final String ACTIVEMQ_QUEUE = Env.first("ACTIVEMQ_QUEUE").isEmpty()
             ? TOPIC_RAW : Env.get("ACTIVEMQ_QUEUE", TOPIC_RAW);
+    /** ActiveMQ 应用级死信队列；与 broker 的 ActiveMQ.DLQ 区分，后者只会接住重投耗尽的消息。 */
+    public static final String ACTIVEMQ_DLQ = Env.get("ACTIVEMQ_DLQ", "ruilog.logs.dlq");
+    public static final String ROCKETMQ_DLQ = Env.get("ROCKETMQ_DLQ", "ruilog-logs-dlq");
     public static final String ACTIVEMQ_HOST = Env.get("ACTIVEMQ_HOST", "activemq");
     public static final int ACTIVEMQ_PORT = Env.getInt("ACTIVEMQ_PORT", 61613);
     public static final String ACTIVEMQ_USER = Env.get("ACTIVEMQ_USER", "admin");
@@ -77,9 +80,18 @@ public class MqRouter {
         return (topic == null ? "" : topic).replace('.', '-');
     }
 
-    /** 账面模式：direct / dual / kafka。 */
+    /** 账面模式：direct / dual / kafka（mq 是 kafka 的兼容别名，表示只写 MQ）。 */
     public String mode() {
-        return List.of("direct", "dual", "kafka").contains(STORAGE_MODE) ? STORAGE_MODE : "dual";
+        return normalizeMode(STORAGE_MODE);
+    }
+
+    /** 把历史别名收敛到三种真实模式；未知值按 dual 处理，避免静默变成只写 ES。 */
+    static String normalizeMode(String raw) {
+        String v = raw == null ? "" : raw.trim().toLowerCase(Locale.ROOT);
+        if ("mq".equals(v)) {
+            return "kafka";
+        }
+        return List.of("direct", "dual", "kafka").contains(v) ? v : "dual";
     }
 
     public boolean useKafka() {
@@ -157,9 +169,13 @@ public class MqRouter {
         };
     }
 
-    /** 死信只支持 Kafka 形态；其它 MQ 由消费端记日志留证。 */
+    /** 三种 MQ 都有应用级死信出口；broker 自带 DLQ 只在重投耗尽时生效，不覆盖主动丢弃的坏消息。 */
     public boolean dlqEnabled() {
-        return "kafka".equals(MQ_TYPE);
+        return dlqSupported(MQ_TYPE);
+    }
+
+    static boolean dlqSupported(String mqType) {
+        return "kafka".equals(mqType) || "activemq".equals(mqType) || "rocketmq".equals(mqType);
     }
 
     /**
@@ -171,14 +187,96 @@ public class MqRouter {
             return false;
         }
         try {
-            kafkaProducer().send(new ProducerRecord<>(TOPIC_DLQ, key == null ? "" : key, payload))
-                    .get(10, java.util.concurrent.TimeUnit.SECONDS);
-            return true;
+            return switch (backend()) {
+                case "activemq" -> sendStompDlq(key, payload);
+                case "rocketmq" -> sendRocketDlq(key, payload);
+                default -> {
+                    kafkaProducer().send(new ProducerRecord<>(TOPIC_DLQ, key == null ? "" : key, payload))
+                            .get(10, java.util.concurrent.TimeUnit.SECONDS);
+                    yield true;
+                }
+            };
         } catch (Exception ex) {
             lastError = "dlq: " + ex.getClass().getSimpleName() + ": " + ex.getMessage();
-            log.warn("死信写入失败（topic={}）：{}", TOPIC_DLQ, lastError);
+            log.warn("死信未确认或写入失败（backend={}，dlq={}）：{}", backend(), dlqTarget(), lastError);
             return false;
         }
+    }
+
+    private String dlqTarget() {
+        return switch (backend()) {
+            case "activemq" -> ACTIVEMQ_DLQ;
+            case "rocketmq" -> ROCKETMQ_DLQ;
+            default -> TOPIC_DLQ;
+        };
+    }
+
+    /**
+     * 复用生产者 STOMP 连接写死信；发送和读回执共用同一个 socket，必须在 stompLock 内串行。
+     *
+     * <p>死信要求 broker 回 RECEIPT（KahaDB 落盘后才回），否则只是「写进 socket」，
+     * broker 重启后死信可能根本没留下。但 RECEIPT 帧不带 receipt-id，无法定向匹配：
+     * 若此时有批量回执在排队，同步读会把它抢走，导致那批写入被判「未确认」。
+     * 因此必须在锁内确认没有排队回执后才发；检查放到锁外会在检查与加锁之间被批量写入插队。
+     */
+    private boolean sendStompDlq(String key, String payload) throws java.io.IOException {
+        long deadline = System.currentTimeMillis() + 5_000L;
+        while (true) {
+            synchronized (stompLock) {
+                if (RECEIPT_PENDING.get() == 0) {
+                    return sendStompDlqLocked(payload, "ruilog-dlq-"
+                            + UUID.randomUUID().toString().substring(0, 8));
+                }
+            }
+            if (System.currentTimeMillis() >= deadline) {
+                break;
+            }
+            try {
+                Thread.sleep(50L);
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+        log.warn("死信回执仍有 {} 批待确认，本次死信不等回执直接发送（可能未落盘）",
+                RECEIPT_PENDING.get());
+        synchronized (stompLock) {
+            return sendStompDlqLocked(payload, null);
+        }
+    }
+
+    /** 调用方必须已持有 stompLock；receiptId 为空时不等回执。 */
+    private boolean sendStompDlqLocked(String payload, String receiptId) throws java.io.IOException {
+        try {
+            // 长时间没写过，broker 可能已静默断链：先重连，避免死信写进死连接
+            if (stomp != null
+                    && System.currentTimeMillis() - stompLastWriteAt > STOMP_IDLE_RECONNECT_MS) {
+                dropStomp();
+            }
+            StompConnection conn = stompConnection();
+            conn.send("/queue/" + ACTIVEMQ_DLQ, payload == null ? "" : payload,
+                    ACTIVEMQ_PERSISTENT, "application/json", receiptId, null);
+            if (receiptId != null) {
+                awaitReceipts(conn, 1);
+            }
+            stompLastWriteAt = System.currentTimeMillis();
+            return true;
+        } catch (java.io.IOException | RuntimeException ex) {
+            // 连接已坏就丢掉，下一条死信重新连，避免一直往断掉的 socket 里写
+            dropStomp();
+            throw ex;
+        }
+    }
+
+    private boolean sendRocketDlq(String key, String payload) throws Exception {
+        String body = payload == null ? "" : payload;
+        org.apache.rocketmq.common.message.Message msg = new org.apache.rocketmq.common.message.Message(
+                ROCKETMQ_DLQ, body.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        if (key != null && !key.isEmpty()) {
+            msg.setKeys(key);
+        }
+        org.apache.rocketmq.client.producer.SendResult result = rocket().send(msg);
+        return result != null && result.getSendStatus() == org.apache.rocketmq.client.producer.SendStatus.SEND_OK;
     }
 
     private KafkaProducer<String, String> kafkaProducer() {

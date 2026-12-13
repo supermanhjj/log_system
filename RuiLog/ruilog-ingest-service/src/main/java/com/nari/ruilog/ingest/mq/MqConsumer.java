@@ -263,6 +263,8 @@ public class MqConsumer {
         Map<String, Object> envelope = new LinkedHashMap<>();
         envelope.put("reason", reason);
         envelope.put("sourceTopic", TOPIC);
+        // 原消息标识：Kafka/RocketMQ 用它做消息 key，STOMP 用 message-id，统一写进信封便于反查
+        envelope.put("key", key == null ? "" : key);
         envelope.put("at", System.currentTimeMillis());
         envelope.put("payload", payload);
         boolean ok = router.sendDlq(key, Json.write(envelope));
@@ -270,8 +272,8 @@ public class MqConsumer {
             String field = ok ? "dlq" : "dlqFailed";
             stats.put(field, ((Number) stats.getOrDefault(field, 0L)).longValue() + 1);
         }
-        if (!ok && !router.dlqEnabled()) {
-            log.warn("已丢弃无法入库的消息（当前 MQ 不支持 Kafka 死信）：{}，key={}，payload={}",
+        if (!ok) {
+            log.warn("死信未确认或写入失败，消息已丢弃：{}，key={}，payload={}",
                     reason, key, LogSchema.truncate(Json.write(payload), 500));
         }
     }
@@ -444,10 +446,13 @@ public class MqConsumer {
                     (msgs, context) -> {
                         List<Map<String, Object>> docs = new ArrayList<>();
                         for (org.apache.rocketmq.common.message.MessageExt m : msgs) {
+                            String body = new String(m.getBody(), java.nio.charset.StandardCharsets.UTF_8);
                             try {
-                                docs.add(Json.readMap(new String(m.getBody(), java.nio.charset.StandardCharsets.UTF_8)));
+                                docs.add(Json.readMap(body));
                             } catch (RuntimeException ex) {
+                                // 与 STOMP 一致：坏消息先落死信，再消费成功，避免反复重投堵住队列
                                 noteFailure(ex);
+                                deadLetter("JSON 解析失败：" + ex.getMessage(), body, m.getKeys());
                             }
                         }
                         synchronized (stats) {
@@ -537,8 +542,10 @@ public class MqConsumer {
                             try {
                                 docs.add(Json.readMap(frame.bodyText()));
                             } catch (RuntimeException ex) {
-                                // 坏消息无法解析：记一次失败并照样 ack，否则它会永远堵在队头
+                                // 坏消息无法解析：先写应用级死信留证，再 ack 原消息，避免永远堵在队头
                                 noteFailure(ex);
+                                deadLetter("JSON 解析失败：" + ex.getMessage(), frame.bodyText(),
+                                        frame.headers().get("message-id"));
                             }
                         }
                         synchronized (stats) {
