@@ -2,14 +2,17 @@ package com.nari.ruilog.alarm.web;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.ApplicationRunner;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
+
 
 /**
  * 告警库建表 + 模板种子 + 历史数据迁移（Python init_db 移植）。
@@ -84,19 +87,24 @@ public class AlarmBootstrap implements ApplicationRunner {
             jdbc.execute("ALTER TABLE alarm_rules ADD COLUMN IF NOT EXISTS match_log_class TEXT");
             jdbc.execute("ALTER TABLE alarm_rules ADD COLUMN IF NOT EXISTS match_source_type TEXT");
 
-            // 企业微信渠道已下线：历史规则里的 wecom 统一换短信并去重清空
-            jdbc.update("""
-                    UPDATE alarm_rules
-                       SET notify = COALESCE((
-                           SELECT array_to_string(ARRAY(
-                               SELECT DISTINCT x
-                                 FROM unnest(string_to_array(replace(notify, 'wecom', 'sms'), ',')) AS x
-                                WHERE x <> ''
-                                ORDER BY x
-                           ), ',')
-                       ), '')
-                     WHERE notify LIKE ?
-                    """, "%wecom%");
+            // 企业微信渠道已下线：历史规则里的 wecom 统一换短信并去重清空。
+            // MySQL 没有 unnest/array_to_string，这里在 Java 侧做同样的规整，双方言共用。
+            List<Map<String, Object>> wecomRules = jdbc.queryForList(
+                    "SELECT id, notify FROM alarm_rules WHERE notify LIKE ?", "%wecom%");
+            for (Map<String, Object> rule : wecomRules) {
+                String raw = rule.get("notify") == null ? "" : String.valueOf(rule.get("notify"));
+                Set<String> channels = new LinkedHashSet<>();
+                for (String part : raw.split(",")) {
+                    String ch = part.trim().replace("wecom", "sms");
+                    if (!ch.isEmpty()) {
+                        channels.add(ch);
+                    }
+                }
+                List<String> sorted = new ArrayList<>(channels);
+                sorted.sort(String::compareTo);
+                jdbc.update("UPDATE alarm_rules SET notify = ? WHERE id = ?",
+                        String.join(",", sorted), rule.get("id"));
+            }
 
             jdbc.execute("""
                     CREATE TABLE IF NOT EXISTS alarm_event_states (

@@ -5,9 +5,6 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
-import java.util.UUID;
 import java.time.Duration;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
@@ -354,33 +351,9 @@ public class IngestController {
             doc.put("tenant_id", tenant);
         }
         if (LogSchema.str(doc.get("event_id")).isEmpty()) {
-            doc.put("event_id", eventId(doc, tenant));
+            doc.put("event_id", LogSchema.eventId(doc, tenant));
         }
         return doc;
-    }
-
-    /**
-     * 服务端生成稳定 event_id：租户 + 来源 + 主机 + 时间 + 内容做 SHA-1。
-     *
-     * <p>同一批数据被客户端重试（Filebeat/Fluent Bit 超时重发）时得到同一个 id，
-     * 写入 Elasticsearch 时直接复用为 _id，重复文档被天然覆盖；检索侧按 event_id 去重也才成立。
-     */
-    private static String eventId(Map<String, Object> doc, String tenant) {
-        String basis = tenant + "|" + LogSchema.str(doc.get("source")) + "|" + LogSchema.str(doc.get("host"))
-                + "|" + LogSchema.str(doc.get("@timestamp")) + "|" + LogSchema.str(doc.get("message"))
-                + "|" + LogSchema.str(doc.get("raw"));
-        try {
-            MessageDigest md = MessageDigest.getInstance("SHA-1");
-            byte[] digest = md.digest(basis.getBytes(StandardCharsets.UTF_8));
-            StringBuilder sb = new StringBuilder(44);
-            sb.append("evt-");
-            for (byte b : digest) {
-                sb.append(String.format("%02x", b));
-            }
-            return sb.toString();
-        } catch (NoSuchAlgorithmException ex) {
-            return "evt-" + UUID.randomUUID();
-        }
     }
 
     // ------------------------------------------------------------------
@@ -1107,21 +1080,32 @@ public class IngestController {
         return out;
     }
 
+    /** 云厂商元数据/实例凭据地址黑名单（SSRF 最小防护；网络层仍建议限制出向）。 */
+    private static boolean isMetadataHost(String host) {
+        String h = host.trim().toLowerCase(Locale.ROOT);
+        return h.equals("169.254.169.254") || h.equals("100.100.100.200")
+                || h.equals("metadata.google.internal") || h.startsWith("metadata.");
+    }
+
     // ------------------------------------------------------------------
     // 连通性校验
     // ------------------------------------------------------------------
     @PostMapping("/sources/test")
-    public Map<String, Object> testConnectivity(@RequestBody Map<String, Object> req) {
+    public Map<String, Object> testConnectivity(@RequestBody Map<String, Object> req,
+                                                @RequestHeader(value = "Authorization", required = false) String authorization) {
         long started = System.nanoTime();
+        IngestSecurity.Identity identity = security.currentIdentity(authorization);
         String type = LogSchema.firstNonEmpty(req.get("ingest_type"), "Agent");
         String endpoint = LogSchema.str(req.get("endpoint"));
         String sourceKey = LogSchema.str(req.get("source_key"));
         String tenant = LogSchema.str(req.get("tenant"));
         String targetIndex = LogSchema.str(req.get("target_index"));
 
-        // 本端点无登录身份上下文，租户必须由调用方显式给出，不能靠兜底租户猜
+        // 租户归属以登录态为准：普通账号只能自测本租户，管理员可指定租户巡检
         if (tenant.isEmpty()) {
-            throw BizException.badRequest("请指定租户编码后再做连通性校验");
+            tenant = identity.tenantCode();
+        } else if (!security.isAdmin(identity) && !tenant.equals(identity.tenantCode())) {
+            throw BizException.forbidden("无权探测其他租户的接入地址");
         }
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("ok", false);
@@ -1202,6 +1186,10 @@ public class IngestController {
         }
         if (host == null || host.isEmpty()) {
             return done(result, false, "无法从「" + ep + "」解析出主机名", started);
+        }
+        // 云元数据地址一律拒绝：登录用户也不允许把探测当成读取实例凭据的跳板
+        if (isMetadataHost(host)) {
+            throw BizException.forbidden("不允许探测云元数据地址");
         }
         if (!MqRouter.tcpReachable(host, port, 2500)) {
             return done(result, false, "TCP 连接 " + host + ":" + port + " 失败：连接超时或被拒绝", started);

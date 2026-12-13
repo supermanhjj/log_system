@@ -96,6 +96,7 @@ public class MqConsumer {
     private final EsClient es;
     private final IndexManager index;
     private final ChWriter ch;
+    private final MqRouter router;
 
     private final Map<String, Object> stats = new LinkedHashMap<>();
     private final AtomicBoolean stop = new AtomicBoolean(false);
@@ -106,10 +107,11 @@ public class MqConsumer {
     private long sumSince = System.currentTimeMillis();
     private long failLogAt;
 
-    public MqConsumer(EsClient es, IndexManager index, ChWriter ch) {
+    public MqConsumer(EsClient es, IndexManager index, ChWriter ch, MqRouter router) {
         this.es = es;
         this.index = index;
         this.ch = ch;
+        this.router = router;
         synchronized (stats) {
             stats.put("enabled", ENABLED);
             stats.put("mqType", MQ_TYPE);
@@ -118,6 +120,9 @@ public class MqConsumer {
             stats.put("consumed", 0L);
             stats.put("written", 0L);
             stats.put("failed", 0L);
+            stats.put("dropped", 0L);
+            stats.put("dlq", 0L);
+            stats.put("dlqFailed", 0L);
             stats.put("lastTs", null);
             stats.put("lastError", null);
             stats.put("lastErrTs", null);
@@ -182,6 +187,8 @@ public class MqConsumer {
         for (Map<String, Object> d : docs) {
             String tenant = LogSchema.firstNonEmpty(d.get("tenant_id"), d.get("tenant")).trim();
             if (tenant.isEmpty()) {
+                // 无租户无法归属索引，重试也不会成功：落死信后跳过，不能静默丢
+                deadLetter("缺少 tenant_id/tenant", d, "");
                 continue;
             }
             byTenant.computeIfAbsent(tenant, k -> new ArrayList<>()).add(d);
@@ -190,13 +197,17 @@ public class MqConsumer {
         for (Map.Entry<String, List<Map<String, Object>>> e : byTenant.entrySet()) {
             String idx = index.ensureWriteTarget(es, e.getKey());
             List<Map<String, Object>> actions = new ArrayList<>(e.getValue().size());
+            Map<String, Map<String, Object>> byId = new HashMap<>();
             for (Map<String, Object> d : e.getValue()) {
-                String id = LogSchema.firstNonEmpty(d.get("event_id"), d.get("_event_id"));
+                Map<String, Object> doc = new LinkedHashMap<>(d);
+                String id = LogSchema.firstNonEmpty(doc.get("event_id"), doc.get("_event_id"));
                 if (id.isEmpty()) {
-                    actions.add(Map.of("_index", idx, "_source", d));
-                } else {
-                    actions.add(Map.of("_index", idx, "_id", id, "_source", d));
+                    // 补稳定 event_id：整批重试时同一文档得到同一个 _id，不会重复入库
+                    id = LogSchema.eventId(doc, e.getKey());
+                    doc.put("event_id", id);
                 }
+                byId.put(id, doc);
+                actions.add(Map.of("_index", idx, "_id", id, "_source", doc));
             }
             // 逐条看 bulk 结果：字段与索引 mapping 冲突（400 parser/illegal_argument）属于
             // 单条脏数据，重试一万次也不会成功，只能丢弃并留证；429/5xx 才值得整批重试。
@@ -210,6 +221,9 @@ public class MqConsumer {
                         continue;
                     }
                     dropped++;
+                    String id = LogSchema.str(err.get("id"));
+                    deadLetter("ES 文档非法：" + LogSchema.truncate(String.valueOf(err.get("error")), 300),
+                            byId.get(id), id);
                     if (dropped <= 3) {
                         log.warn("跳过无法入库的日志：字段与索引映射冲突，已丢弃该条（id={}，原因 {}）",
                                 err.get("id"), LogSchema.truncate(String.valueOf(err.get("error")), 200));
@@ -238,6 +252,27 @@ public class MqConsumer {
             stats.put("lastOkTs", now);
             // 成功即恢复：清掉上一次错误，避免一条历史报错把健康状态永久拖成 warn
             stats.put("lastError", null);
+        }
+    }
+
+    /**
+     * 死信留证：把被丢弃的原始消息和原因写到 KAFKA_TOPIC_DLQ。
+     * 写入失败不回退位点（否则死信主题不可用会把消费永久卡住），但要计入健康状态。
+     */
+    private void deadLetter(String reason, Object payload, String key) {
+        Map<String, Object> envelope = new LinkedHashMap<>();
+        envelope.put("reason", reason);
+        envelope.put("sourceTopic", TOPIC);
+        envelope.put("at", System.currentTimeMillis());
+        envelope.put("payload", payload);
+        boolean ok = router.sendDlq(key, Json.write(envelope));
+        synchronized (stats) {
+            String field = ok ? "dlq" : "dlqFailed";
+            stats.put(field, ((Number) stats.getOrDefault(field, 0L)).longValue() + 1);
+        }
+        if (!ok && !router.dlqEnabled()) {
+            log.warn("已丢弃无法入库的消息（当前 MQ 不支持 Kafka 死信）：{}，key={}，payload={}",
+                    reason, key, LogSchema.truncate(Json.write(payload), 500));
         }
     }
 
@@ -349,6 +384,8 @@ public class MqConsumer {
                         docs.add(Json.readMap(r.value()));
                     } catch (RuntimeException ex) {
                         noteFailure(ex);
+                        // 非法 JSON 重试也不会成功：落死信后随整批提交，避免卡住位点
+                        deadLetter("JSON 解析失败：" + ex.getMessage(), r.value(), r.key());
                     }
                 }
                 synchronized (stats) {

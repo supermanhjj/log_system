@@ -980,6 +980,9 @@ public class SearchController {
     /** 聚合分组上限：composite 单页 1000，按 after_key 循环取到该上限为止。 */
     private static final int PPL_STATS_MAX_GROUPS =
             (int) doubleEnv("PPL_STATS_MAX_GROUPS", 10000);
+    /** 分组翻页总耗时预算：避免大基数分组把一次查询拖成上百次往返。 */
+    private static final long PPL_STATS_MAX_MS =
+            (long) doubleEnv("PPL_STATS_MAX_MS", 3000);
 
     private record CompositePage(Map<String, Object> resp, boolean truncated) {
     }
@@ -997,7 +1000,13 @@ public class SearchController {
         }
         List<Object> all = new ArrayList<>();
         boolean truncated = false;
+        long deadline = System.currentTimeMillis() + PPL_STATS_MAX_MS;
         for (int i = 0; i < 100; i++) {
+            if (i > 0 && System.currentTimeMillis() > deadline) {
+                truncated = true;
+                log.debug("PPL 分组翻页超过 {} ms，已返回前 {} 组", PPL_STATS_MAX_MS, all.size());
+                break;
+            }
             Map<String, Object> groupby = mapOf(mapOf(resp.get("aggregations")).get("groupby"));
             List<Object> buckets = listOf(groupby.get("buckets"));
             int remain = PPL_STATS_MAX_GROUPS - all.size();

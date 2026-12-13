@@ -43,6 +43,8 @@ public class MqRouter {
     private static final Logger log = LoggerFactory.getLogger(MqRouter.class);
 
     public static final String TOPIC_RAW = Env.get("KAFKA_TOPIC_RAW", "ruilog.logs.raw");
+    /** 死信主题：无租户、JSON 非法、mapping 冲突等「重试也不会成功」的消息落到这里留证。 */
+    public static final String TOPIC_DLQ = Env.get("KAFKA_TOPIC_DLQ", "ruilog.logs.dlq");
     public static final String KAFKA_BROKER = Env.get("KAFKA_BROKER", "kafka:9092");
     public static final String MQ_TYPE = Env.get("MQ_TYPE", "kafka").toLowerCase(Locale.ROOT);
     public static final String ROCKETMQ_NAMESRV = Env.get("ROCKETMQ_NAMESRV", "rmqnamesrv:9876");
@@ -153,6 +155,30 @@ public class MqRouter {
             }
             default -> publishKafka(docs, tenant);
         };
+    }
+
+    /** 死信只支持 Kafka 形态；其它 MQ 由消费端记日志留证。 */
+    public boolean dlqEnabled() {
+        return "kafka".equals(MQ_TYPE);
+    }
+
+    /**
+     * 写一条死信，成功返回 true。失败只记录不抛出：调用方已经决定丢弃这条消息，
+     * 不能因为死信主题不可用把整批消费卡死。
+     */
+    public boolean sendDlq(String key, String payload) {
+        if (!dlqEnabled()) {
+            return false;
+        }
+        try {
+            kafkaProducer().send(new ProducerRecord<>(TOPIC_DLQ, key == null ? "" : key, payload))
+                    .get(10, java.util.concurrent.TimeUnit.SECONDS);
+            return true;
+        } catch (Exception ex) {
+            lastError = "dlq: " + ex.getClass().getSimpleName() + ": " + ex.getMessage();
+            log.warn("死信写入失败（topic={}）：{}", TOPIC_DLQ, lastError);
+            return false;
+        }
     }
 
     private KafkaProducer<String, String> kafkaProducer() {

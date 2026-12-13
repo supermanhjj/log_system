@@ -21,6 +21,7 @@ common:
   # （DB_DIALECT=mysql）。MySQL 侧首启会自动执行 db/ruilog_schema_mysql.sql 建 30 张表。
   # 若现场给的是 PolarDB PostgreSQL 版：把下面改成 DB_DIALECT=postgres、
   # POLARDB_HOST/PORT(5432)/USER/DB/PASSWORD 即可，其余不用动。
+  # 容器 shell 启动阶段读不到 Nacos：启动清单必须在 Deployment env 里再注入 DB_FLAVOR/DB_DIALECT
   DB_FLAVOR: polardb
   DB_DIALECT: mysql
   POLARDB_MYSQL_HOST: "<polardb-mysql-host>"
@@ -80,6 +81,8 @@ common:
   # ---- Kafka：阿里云不用，留空 ----
   KAFKA_BROKER: ""
   KAFKA_TOPIC_RAW: "ruilog.logs.raw"
+  # 无法入库的消息（无租户/JSON 非法/mapping 冲突）落到这里留证
+  KAFKA_TOPIC_DLQ: "ruilog.logs.dlq"
   KAFKA_SECURITY_PROTOCOL: ""
   KAFKA_SASL_MECHANISM: ""
   KAFKA_SASL_USERNAME: ""

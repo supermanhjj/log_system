@@ -41,9 +41,16 @@ public class JwtService {
     public JwtService(
             @Value("${ruilog.jwt.secret:${JWT_SECRET:dev-only-not-secret}}") String secret,
             @Value("${ruilog.jwt.algorithm:${JWT_ALGORITHM:HS256}}") String algorithm,
-            @Value("${ruilog.jwt.expire-minutes:${ACCESS_TOKEN_EXPIRE_MINUTES:1440}}") long expireMinutes) {
+            @Value("${ruilog.jwt.expire-minutes:${ACCESS_TOKEN_EXPIRE_MINUTES:1440}}") long expireMinutes,
+            @Value("${ruilog.jwt.allow-dev-secret:${JWT_ALLOW_DEV_SECRET:false}}") boolean allowDevSecret) {
         if (!"HS256".equalsIgnoreCase(algorithm)) {
             throw new IllegalStateException("当前仅支持 HS256，收到：" + algorithm);
+        }
+        // 默认密钥只能用于本地演示：漏配 JWT_SECRET 时任何人都能伪造管理员 Token。
+        // 显式设置 JWT_ALLOW_DEV_SECRET=true 才放行，避免「静默不安全」。
+        if (!allowDevSecret && ("dev-only-not-secret".equals(secret) || secret == null || secret.isBlank())) {
+            throw new IllegalStateException("JWT_SECRET 未配置或仍为默认值，拒绝启动；"
+                    + "请设置至少 16 位的随机密钥（本地演示可显式设置 JWT_ALLOW_DEV_SECRET=true）");
         }
         this.keyBytes = secret.getBytes(StandardCharsets.UTF_8);
         this.algorithm = "HS256";

@@ -78,6 +78,7 @@ ENV_ITEMS = [
     ("ROCKETMQ_GROUP", "ruilog-ingest", ""),
     ("KAFKA_BROKER", "@@KAFKA_BROKER@@", ""),
     ("KAFKA_TOPIC_RAW", "ruilog.logs.raw", ""),
+    ("KAFKA_TOPIC_DLQ", "ruilog.logs.dlq", "无法入库的消息落此主题留证（无租户/JSON 非法/mapping 冲突）"),
     ("KAFKA_SECURITY_PROTOCOL", "@@KAFKA_SECURITY_PROTOCOL@@", "PLAINTEXT / SASL_SSL"),
     ("KAFKA_SASL_MECHANISM", "@@KAFKA_SASL_MECHANISM@@", ""),
     ("KAFKA_SSL_CA_LOCATION", "@@KAFKA_SSL_CA_LOCATION@@", ""),

@@ -27,6 +27,8 @@ public final class DbSchema {
     private static final Logger log = LoggerFactory.getLogger(DbSchema.class);
     private static final String LOCK_NAME = "ruilog_schema_mysql";
     private static final String RESOURCE = "/db/ruilog_schema_mysql.sql";
+    /** 存量库增量迁移：可反复执行，重复列/索引错误按已迁移处理。 */
+    private static final String MIGRATION = "/db/ruilog_migration_mysql.sql";
 
     private static volatile boolean ready;
 
@@ -51,11 +53,12 @@ public final class DbSchema {
                     if (!locked) {
                         throw new SQLException("获取 MySQL schema 建表锁超时（" + LOCK_NAME + "）");
                     }
-                    for (String stmt : statements()) {
+                    for (String stmt : statements(RESOURCE)) {
                         try (Statement ddl = conn.createStatement()) {
                             ddl.execute(stmt);
                         }
                     }
+                    applyMigration(conn);
                 } finally {
                     if (locked) {
                         try (Statement st = conn.createStatement()) {
@@ -66,7 +69,7 @@ public final class DbSchema {
                     }
                 }
                 ready = true;
-                log.info("MySQL schema 就绪：{} 条语句，耗时 {} ms", statements().size(),
+                log.info("MySQL schema 就绪：{} 条语句，耗时 {} ms", statements(RESOURCE).size(),
                         System.currentTimeMillis() - started);
             } catch (SQLException | IOException ex) {
                 throw new IllegalStateException("MySQL schema 初始化失败：" + ex.getMessage(), ex);
@@ -74,10 +77,30 @@ public final class DbSchema {
         }
     }
 
-    private static List<String> statements() throws IOException {
-        try (InputStream in = DbSchema.class.getResourceAsStream(RESOURCE)) {
+    /**
+     * 存量库迁移。CREATE TABLE IF NOT EXISTS 不会改老表，必须显式 ALTER；
+     * 迁移语句无 IF NOT EXISTS（MySQL 8 不支持），重复执行产生的
+     * 1060 列已存在 / 1061 索引已存在 / 1091 索引不存在按成功处理。
+     */
+    private static void applyMigration(Connection conn) throws IOException {
+        for (String stmt : statements(MIGRATION)) {
+            try (Statement ddl = conn.createStatement()) {
+                ddl.execute(stmt);
+            } catch (SQLException ex) {
+                int code = ex.getErrorCode();
+                if (code == 1060 || code == 1061 || code == 1091) {
+                    log.debug("MySQL 迁移语句已执行过（{}）：{}", code, ex.getMessage());
+                } else {
+                    throw new IllegalStateException("MySQL 迁移失败：" + ex.getMessage(), ex);
+                }
+            }
+        }
+    }
+
+    private static List<String> statements(String resource) throws IOException {
+        try (InputStream in = DbSchema.class.getResourceAsStream(resource)) {
             if (in == null) {
-                throw new IOException("未找到 classpath:" + RESOURCE);
+                throw new IOException("未找到 classpath:" + resource);
             }
             String text = new String(in.readAllBytes(), StandardCharsets.UTF_8);
             List<String> out = new ArrayList<>();

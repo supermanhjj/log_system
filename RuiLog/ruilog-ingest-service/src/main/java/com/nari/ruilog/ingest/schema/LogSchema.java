@@ -1,5 +1,8 @@
 package com.nari.ruilog.ingest.schema;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.format.DateTimeParseException;
@@ -10,6 +13,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -581,6 +585,30 @@ public final class LogSchema {
 
     public static boolean isBlank(Object value) {
         return value == null || String.valueOf(value).isBlank();
+    }
+
+    /**
+     * 稳定的 event_id：租户 + 来源 + 主机 + 时间 + 内容做 SHA-1。
+     *
+     * <p>采集接入与内置 MQ 消费端共用同一口径，客户端重发/整批重试得到同一个 id，
+     * 写 ES 时复用为 _id，重复文档天然覆盖。
+     */
+    public static String eventId(Map<String, Object> doc, String tenant) {
+        String basis = str(tenant) + "|" + str(doc.get("source")) + "|" + str(doc.get("host"))
+                + "|" + str(doc.get("@timestamp")) + "|" + str(doc.get("message"))
+                + "|" + str(doc.get("raw"));
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-1");
+            byte[] digest = md.digest(basis.getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder(44);
+            sb.append("evt-");
+            for (byte b : digest) {
+                sb.append(String.format("%02x", b));
+            }
+            return sb.toString();
+        } catch (NoSuchAlgorithmException ex) {
+            return "evt-" + UUID.randomUUID();
+        }
     }
 
     public static String firstNonEmpty(Object... values) {

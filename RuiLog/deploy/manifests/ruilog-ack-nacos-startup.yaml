@@ -6,7 +6,9 @@
 #
 # 上线前两步：
 #   1) 全局替换 <IMAGE_PREFIX> 与 <TAG>（缺省 ruilog-java）
-#   2) 填 <NACOS_*>，把 nacos/ruilog-application-aliyun.yaml 发布到对应 Data ID
+#   2) 替换 <DB_FLAVOR>/<DB_DIALECT>：PolarDB MySQL 填 polardb/mysql，
+#      PolarDB PG 填 polardb/postgres，GaussDB 填 gaussdb/gaussdb
+#   3) 填 <NACOS_*>，把 nacos/ruilog-application-aliyun.yaml 发布到对应 Data ID
 #
 # 与 Python 版清单的差异：没有 ruilog-gaussdb-proxy，GaussDB 由 gsjdbc4 驱动直连。
 apiVersion: v1
@@ -244,6 +246,11 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
+            # 驱动选择发生在 shell 启动阶段，必须由容器 env 注入；Nacos 里的同名键到达太晚
+            - name: DB_FLAVOR
+              value: "<DB_FLAVOR>"
+            - name: DB_DIALECT
+              value: "<DB_DIALECT>"
           readinessProbe:
             httpGet:
               path: /health/ready
@@ -319,6 +326,11 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
+            # 驱动选择发生在 shell 启动阶段，必须由容器 env 注入；Nacos 里的同名键到达太晚
+            - name: DB_FLAVOR
+              value: "<DB_FLAVOR>"
+            - name: DB_DIALECT
+              value: "<DB_DIALECT>"
           readinessProbe:
             httpGet:
               path: /health/ready
@@ -394,6 +406,11 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
+            # 驱动选择发生在 shell 启动阶段，必须由容器 env 注入；Nacos 里的同名键到达太晚
+            - name: DB_FLAVOR
+              value: "<DB_FLAVOR>"
+            - name: DB_DIALECT
+              value: "<DB_DIALECT>"
           readinessProbe:
             httpGet:
               path: /health/ready
@@ -469,6 +486,11 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
+            # 驱动选择发生在 shell 启动阶段，必须由容器 env 注入；Nacos 里的同名键到达太晚
+            - name: DB_FLAVOR
+              value: "<DB_FLAVOR>"
+            - name: DB_DIALECT
+              value: "<DB_DIALECT>"
           readinessProbe:
             httpGet:
               path: /health/ready
@@ -544,6 +566,11 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
+            # 驱动选择发生在 shell 启动阶段，必须由容器 env 注入；Nacos 里的同名键到达太晚
+            - name: DB_FLAVOR
+              value: "<DB_FLAVOR>"
+            - name: DB_DIALECT
+              value: "<DB_DIALECT>"
           readinessProbe:
             httpGet:
               path: /health/ready
@@ -619,6 +646,11 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
+            # 驱动选择发生在 shell 启动阶段，必须由容器 env 注入；Nacos 里的同名键到达太晚
+            - name: DB_FLAVOR
+              value: "<DB_FLAVOR>"
+            - name: DB_DIALECT
+              value: "<DB_DIALECT>"
           readinessProbe:
             httpGet:
               path: /health/ready
@@ -694,6 +726,11 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
+            # 驱动选择发生在 shell 启动阶段，必须由容器 env 注入；Nacos 里的同名键到达太晚
+            - name: DB_FLAVOR
+              value: "<DB_FLAVOR>"
+            - name: DB_DIALECT
+              value: "<DB_DIALECT>"
           readinessProbe:
             httpGet:
               path: /health/ready
@@ -769,6 +806,11 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
+            # 驱动选择发生在 shell 启动阶段，必须由容器 env 注入；Nacos 里的同名键到达太晚
+            - name: DB_FLAVOR
+              value: "<DB_FLAVOR>"
+            - name: DB_DIALECT
+              value: "<DB_DIALECT>"
           readinessProbe:
             httpGet:
               path: /health/ready

@@ -19,6 +19,7 @@ common:
   # Java 版用 gsjdbc4 驱动直连，驱动自己完成 GaussDB 私有认证码握手，
   # 不再有 Python 版的 ruilog-gaussdb-proxy，也不需要 36543 中转端口。
   # 因此 GAUSSDB_HOST / GAUSSDB_PORT 填数据库真实地址（端口一般 8000）。
+  # 容器 shell 启动阶段读不到 Nacos：启动清单必须在 Deployment env 里再注入 DB_FLAVOR/DB_DIALECT
   DB_FLAVOR: gaussdb
   DB_DIALECT: gaussdb
   GAUSSDB_HOST: "<gaussdb-host>"
@@ -75,6 +76,8 @@ common:
   # ---- Kafka：与 ActiveMQ 二选一；切 Kafka 时 MQ_TYPE 改 kafka 并补齐下面几项 ----
   KAFKA_BROKER: ""
   KAFKA_TOPIC_RAW: "ruilog.logs.raw"
+  # 无法入库的消息（无租户/JSON 非法/mapping 冲突）落到这里留证
+  KAFKA_TOPIC_DLQ: "ruilog.logs.dlq"
   KAFKA_SECURITY_PROTOCOL: ""
   KAFKA_SASL_MECHANISM: ""
   KAFKA_SASL_USERNAME: ""

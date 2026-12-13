@@ -175,25 +175,37 @@ public class NotificationService {
     /**
      * 事件本次「告警批次」的稳定标识：同一次持续告警始终返回同一个批次起点，
      * 中断超过 {@link #EPISODE_GAP_MS} 后再次触发才算新批次，避免每分钟重复推送。
+     *
+     * <p>单条 UPSERT 完成「读旧值 + 判间隔 + 写新值」，不再先查后写；
+     * 多副本同时评估时通知的唯一键 (user,event,occurrence) 兜底去重。
      */
     private long episodeStart(String tenant, String eventId, long now) {
         try {
-            List<Map<String, Object>> rows = jdbc.queryForList(
-                    "SELECT episode_start, last_seen FROM alarm_event_episodes WHERE tenant = ? AND event_id = ?",
-                    tenant, eventId);
-            if (!rows.isEmpty()) {
-                Map<String, Object> r = rows.get(0);
-                long start = ((Number) r.get("episode_start")).longValue();
-                long last = ((Number) r.get("last_seen")).longValue();
-                if (sameEpisode(last, now, EPISODE_GAP_MS)) {
-                    touchEpisode(tenant, eventId, start, now);
-                    return start;
-                }
-                touchEpisode(tenant, eventId, now, now);
-                return now;
+            if (DbDialect.isMysql()) {
+                jdbc.update("""
+                        INSERT INTO alarm_event_episodes (tenant, event_id, episode_start, last_seen)
+                        VALUES (?, ?, ?, ?)
+                        ON DUPLICATE KEY UPDATE
+                            episode_start = IF(VALUES(last_seen) - last_seen > ?, VALUES(episode_start), episode_start),
+                            last_seen = VALUES(last_seen)
+                        """, tenant, eventId, now, now, EPISODE_GAP_MS);
+                List<Map<String, Object>> rows = jdbc.queryForList(
+                        "SELECT episode_start FROM alarm_event_episodes WHERE tenant = ? AND event_id = ?",
+                        tenant, eventId);
+                return rows.isEmpty() ? now : ((Number) rows.get(0).get("episode_start")).longValue();
             }
-            touchEpisode(tenant, eventId, now, now);
-            return now;
+            List<Map<String, Object>> rows = jdbc.queryForList("""
+                    INSERT INTO alarm_event_episodes (tenant, event_id, episode_start, last_seen)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT (tenant, event_id) DO UPDATE
+                        SET episode_start = CASE
+                                WHEN EXCLUDED.last_seen - alarm_event_episodes.last_seen > ?
+                                    THEN EXCLUDED.episode_start
+                                ELSE alarm_event_episodes.episode_start END,
+                            last_seen = EXCLUDED.last_seen
+                    RETURNING episode_start
+                    """, tenant, eventId, now, now, EPISODE_GAP_MS);
+            return rows.isEmpty() ? now : ((Number) rows.get(0).get("episode_start")).longValue();
         } catch (RuntimeException ex) {
             log.warn("告警批次读写失败 tenant={} event={}：{}", tenant, eventId, ex.getMessage());
             return now;
@@ -212,23 +224,6 @@ public class NotificationService {
     /** 本轮距上次命中在间隔内 → 同一次告警；否则视为新一轮。 */
     static boolean sameEpisode(Long lastSeen, long now, long gapMs) {
         return lastSeen != null && now - lastSeen <= gapMs;
-    }
-
-    private void touchEpisode(String tenant, String eventId, long start, long now) {
-        if (DbDialect.isMysql()) {
-            jdbc.update("""
-                    INSERT INTO alarm_event_episodes (tenant, event_id, episode_start, last_seen)
-                    VALUES (?, ?, ?, ?)
-                    ON DUPLICATE KEY UPDATE episode_start = VALUES(episode_start), last_seen = VALUES(last_seen)
-                    """, tenant, eventId, start, now);
-        } else {
-            jdbc.update("""
-                    INSERT INTO alarm_event_episodes (tenant, event_id, episode_start, last_seen)
-                    VALUES (?, ?, ?, ?)
-                    ON CONFLICT (tenant, event_id) DO UPDATE
-                        SET episode_start = EXCLUDED.episode_start, last_seen = EXCLUDED.last_seen
-                    """, tenant, eventId, start, now);
-        }
     }
 
     /** 通知正文：租户、窗口命中、关联来源、首次命中时间，与 Webhook 正文保持一致的口径。 */

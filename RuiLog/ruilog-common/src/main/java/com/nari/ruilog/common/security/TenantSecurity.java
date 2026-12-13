@@ -14,7 +14,8 @@ import com.nari.ruilog.common.web.BizException;
  *
  * <p>租户归属一律取自登录态，请求体里的 tenant 只当"管理员巡检意图"：
  * 普通账号只能看本租户；平台管理员可巡检任意已启用租户，all 仅管理员可用；
- * 账号被停用/删除立即失效（每次请求现查库）。
+ * 账号被停用/删除最长 {@code IDENTITY_CACHE_SECONDS}（默认 5 秒）后失效：
+ * 身份查询走短缓存，避免检索/列表每个请求都查 users+tenants+roles。
  *
  * <p>刻意不加 {@code @Component}：common 被所有服务扫描，加了会在没有 JdbcTemplate
  * 的服务里连带失败。各服务用自己的薄子类声明为 Bean。
@@ -43,7 +44,7 @@ public class TenantSecurity {
     private static String identityTtl() {
         String v = com.nari.ruilog.common.config.RuntimeConfig.get("IDENTITY_CACHE_SECONDS");
         if (v == null || v.isBlank()) {
-            v = System.getenv().getOrDefault("IDENTITY_CACHE_SECONDS", "15");
+            v = System.getenv().getOrDefault("IDENTITY_CACHE_SECONDS", "5");
         }
         return v;
     }

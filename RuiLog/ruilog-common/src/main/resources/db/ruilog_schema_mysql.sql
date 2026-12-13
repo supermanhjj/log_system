@@ -321,9 +321,18 @@ CREATE TABLE IF NOT EXISTS `notifications` (
   `body` VARCHAR(1024) NOT NULL DEFAULT '',
   `created_at` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
   `read_at` DATETIME(3),
+  `occurrence` BIGINT NOT NULL DEFAULT 0,
   PRIMARY KEY (`id`),
-  UNIQUE KEY `uq_notifications_user_event` (`user_id`, `event_id`),
+  UNIQUE KEY `uq_notifications_user_event_occ` (`user_id`, `event_id`, `occurrence`),
   KEY `idx_notifications_user_read` (`user_id`, `read_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `alarm_event_episodes` (
+  `tenant` VARCHAR(191) NOT NULL,
+  `event_id` VARCHAR(191) NOT NULL,
+  `episode_start` BIGINT NOT NULL,
+  `last_seen` BIGINT NOT NULL,
+  PRIMARY KEY (`tenant`, `event_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS `roles` (
