@@ -72,6 +72,13 @@ const splText = ref('')
 const loading = ref(false)
 const page = ref(1)
 const pageSize = ref(20)
+// 结果表格可视高度：默认约 10 条（多行内容也能看全几行），随窗口高低自适应
+const tableHeight = ref(700)
+function calcTableHeight() {
+  // 目标：默认一屏约 10 条。内容列按 2 行收敛、主机列单行省略后单条约 60px，
+  // 故 640 起步；窗口更高时顺势加高，最多 880，避免把分页条顶出屏幕。
+  tableHeight.value = Math.min(880, Math.max(640, window.innerHeight - 240))
+}
 function onPageSizeChange() { page.value = 1; doSearch() }
 
 const tableData = ref([])
@@ -811,11 +818,14 @@ onMounted(async () => {
   await nextTick()
   chart = echarts.init(chartEl.value)
   chart.on('click', onChartClick)
+  calcTableHeight()
   window.addEventListener('resize', resizeChart)
+  window.addEventListener('resize', calcTableHeight)
   doSearch()
 })
 onBeforeUnmount(() => {
   window.removeEventListener('resize', resizeChart)
+  window.removeEventListener('resize', calcTableHeight)
   chart && chart.dispose()
 })
 
@@ -947,7 +957,7 @@ watch(
             :data="pqlRows"
             size="small"
             stripe
-            max-height="480"
+            :max-height="tableHeight"
             v-loading="pqlLoading"
             style="cursor: pointer"
             @row-click="openPplDetail"
@@ -987,7 +997,8 @@ watch(
           <el-table
             :data="tableData"
             v-loading="loading"
-            height="420"
+            :height="tableHeight"
+            class="log-table"
             stripe
             @row-click="openDetail"
             @selection-change="onSelectionChange"
@@ -1013,7 +1024,7 @@ watch(
                 <span :title="row.source || ''">{{ row.sourceName || row.source || '—' }}</span>
               </template>
             </el-table-column>
-            <el-table-column v-if="isVisible('host')" prop="host" label="主机" width="140" />
+            <el-table-column v-if="isVisible('host')" prop="host" label="主机" width="168" show-overflow-tooltip />
             <el-table-column v-if="isVisible('app')" prop="app" label="应用" width="120" />
             <el-table-column v-if="isVisible('traceId')" prop="traceId" label="traceId" width="170" />
             <el-table-column v-if="isVisible('status')" prop="status" label="状态" width="80" />
@@ -1324,7 +1335,9 @@ watch(
 .ctx-line { font-family: 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace; font-size: 12px; line-height: 1.6; color: var(--color-text-1); background: #f5f7fa; border: 1px solid var(--color-border-1); border-radius: 4px; padding: 8px 10px; margin-bottom: 6px; cursor: pointer; white-space: pre-wrap; word-break: break-all; transition: background .15s; }
 .ctx-line:hover { background: var(--el-color-primary-light-9); border-color: var(--el-color-primary-light-7); }
 /* 列表里的内容列：直接换行展示，不截断、不靠悬浮提示 */
-.message-cell { display: block; white-space: pre-wrap; word-break: break-word; line-height: 1.55; font-size: 12px; color: var(--color-text-2); }
+.message-cell { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; white-space: pre-wrap; word-break: break-word; line-height: 1.5; font-size: 12px; color: var(--color-text-2); }
+.log-table :deep(.el-table__cell) { padding: 6px 0; }
+.log-table :deep(.el-table__cell .cell) { line-height: 1.5; }
 .ppl-wrap-cell { display: block; white-space: pre-wrap; word-break: break-word; line-height: 1.5; font-family: 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace; font-size: 12px; }
 /* 列表里的原始日志列：保留换行，最多展示 4 行，完整内容进详情抽屉看 */
 .raw-cell { display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; white-space: pre-wrap; font-family: 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace; font-size: 12px; line-height: 1.5; }
@@ -1367,10 +1380,10 @@ watch(
 .lnk { color: var(--color-link); cursor: pointer; }
 
 .main-layout { display: flex; gap: 12px; align-items: stretch; }
-.fields { width: 200px; flex-shrink: 0; background: #fff; border: 1px solid var(--color-border-1); border-radius: 4px; align-self: flex-start; }
+.fields { width: 200px; flex-shrink: 0; display: flex; flex-direction: column; background: #fff; border: 1px solid var(--color-border-1); border-radius: 4px; }
 .fields-head { display: flex; justify-content: space-between; align-items: center; padding: 10px 14px; border-bottom: 1px solid var(--color-border-1); }
 .fields-title { font-size: 14px; font-weight: 600; }
-.fields-body { padding: 6px 0 10px; max-height: 520px; overflow: auto; }
+.fields-body { flex: 1; min-height: 0; padding: 6px 0 10px; overflow: auto; }
 .fields-group { font-size: 12px; color: var(--color-text-3); padding: 8px 14px 4px; }
 .field-item { display: flex; justify-content: space-between; align-items: center; padding: 6px 14px; cursor: pointer; }
 .field-item:hover { background: var(--el-color-primary-light-9); }
