@@ -1,5 +1,7 @@
 package com.nari.ruilog.ingest.index;
 
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
@@ -16,6 +18,7 @@ import org.springframework.stereotype.Component;
 
 import com.nari.ruilog.ingest.Env;
 import com.nari.ruilog.ingest.es.EsClient;
+import com.nari.ruilog.ingest.util.Json;
 
 /**
  * 索引生命周期写入侧：按天建索引 + 读写别名维护（Python index_manager.py 移植）。
@@ -250,6 +253,70 @@ public class IndexManager {
                 return idx;
             }
         }
+    }
+
+    /**
+     * 启动时幂等安装索引模板与 ILM，避免“服务起来了但 mapping 是动态的”。
+     *
+     * <p>模板文件打进 ingest jar；失败不抛出，由 /health/ready 的模板校验把 Pod 摘流，
+     * 这样既有明确日志，也不会让一个没有模板的环境继续写脏索引。
+     *
+     * @return true 表示模板与 ILM 均已确认存在
+     */
+    public boolean ensureSearchTemplate(EsClient client) {
+        boolean autoInstall = Env.flag("SEARCH_TEMPLATE_AUTO_INSTALL", true);
+        String templatePath = "/_index_template/logs-daily-template";
+        String policyPath = "/_ilm/policy/" + EsClient.DETAIL_RETENTION_POLICY;
+        try {
+            if (autoInstall) {
+                client.requestJson("PUT", templatePath, templateBody(), null);
+                client.requestJson("PUT", policyPath, ilmBody(), null);
+                log.info("Elasticsearch 索引模板与 ILM 已就绪：{}，retention={}d",
+                        templatePath, retentionDays());
+            } else {
+                client.request("GET", templatePath, null, null, null);
+                client.request("GET", policyPath, null, null, null);
+            }
+            return true;
+        } catch (RuntimeException ex) {
+            log.error("Elasticsearch 索引模板/ILM 未就绪（autoInstall={}）：{}: {}；"
+                            + "请检查 SEARCH_URL/账号权限，或先执行 deploy/scripts/02-apply-template.sh",
+                    autoInstall, ex.getClass().getSimpleName(), ex.getMessage());
+            return false;
+        }
+    }
+
+    /** 模板资源随 jar 发布；shards/replicas 仍由部署参数覆盖，避免把生产分片数写死。 */
+    Map<String, Object> templateBody() {
+        try (InputStream in = IndexManager.class.getResourceAsStream("/es/logs-template.json")) {
+            if (in == null) {
+                throw new IndexException("classpath 缺少 /es/logs-template.json");
+            }
+            Map<String, Object> body = Json.readMap(new String(in.readAllBytes(), StandardCharsets.UTF_8));
+            Map<String, Object> template = Json.mapOf(body.get("template"));
+            Map<String, Object> settings = Json.mapOf(template.get("settings"));
+            settings.put("number_of_shards", Env.getInt("SEARCH_SHARDS", 1));
+            settings.put("number_of_replicas", Env.getInt("SEARCH_REPLICAS", 0));
+            template.put("settings", settings);
+            body.put("template", template);
+            return body;
+        } catch (java.io.IOException ex) {
+            throw new IndexException("读取 ES 模板失败：" + ex.getMessage());
+        }
+    }
+
+    private static Map<String, Object> ilmBody() {
+        Map<String, Object> hot = Map.of(
+                "min_age", "0ms",
+                "actions", Map.of("set_priority", Map.of("priority", 100)));
+        Map<String, Object> delete = Map.of(
+                "min_age", retentionDays() + "d",
+                "actions", Map.of("delete", Map.of()));
+        return Map.of("policy", Map.of("phases", Map.of("hot", hot, "delete", delete)));
+    }
+
+    private static int retentionDays() {
+        return Math.max(1, Env.getInt("SEARCH_RETENTION_DAYS", 90));
     }
 
     private void setup(EsClient client, String wa, String ra, String idx) {

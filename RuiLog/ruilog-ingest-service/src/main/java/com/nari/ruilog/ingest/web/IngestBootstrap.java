@@ -33,6 +33,9 @@ public class IngestBootstrap {
     private static final int READY_TIMEOUT_SEC = Env.getInt("SEARCH_READY_TIMEOUT", 60);
     private static final int HEALTH_INTERVAL_SEC = Env.getInt("SOURCE_HEALTH_INTERVAL_SEC", 300);
     private static final boolean CONSUMER_ONLY = MqConsumer.consumerOnly();
+    /** true 时模板/ILM 未就绪就不启动消费端，避免先用动态 mapping 写脏索引。 */
+    private static final boolean REQUIRE_TEMPLATE = Env.flag("SEARCH_REQUIRE_TEMPLATE", false);
+    private static final long TEMPLATE_RETRY_MS = 10_000L;
 
     private final IngestSchema schema;
     private final IngestDb db;
@@ -83,6 +86,13 @@ public class IngestBootstrap {
 
     private void bootstrapDownstream() {
         waitSearchReady();
+        // 模板/ILM 必须在建索引之前就绪；失败时由 /health/ready 把 Pod 摘流，不靠人工记得跑脚本。
+        // REQUIRE_TEMPLATE=true 时还要暂停消费端：否则 Pod 虽未就绪，消费线程仍可能先写脏索引。
+        if (!awaitSearchTemplate() && REQUIRE_TEMPLATE) {
+            log.error("Elasticsearch 索引模板/ILM 未就绪，消费端不启动；"
+                    + "修复 ES 权限/地址后重启 Pod，或设置 SEARCH_REQUIRE_TEMPLATE=false 跳过闸门");
+            return;
+        }
         // 消费专用实例（第 10 个 Deployment）只跑消费端：不建租户索引别名、不写业务表，
         // 这些由接入实例负责，避免两个角色互相覆盖。
         if (CONSUMER_ONLY) {
@@ -92,6 +102,26 @@ public class IngestBootstrap {
         }
         ensureTenantTargets();
         consumer.start();
+    }
+
+    /** 返回模板是否就绪；强制要求时按 10s 重试，避免 ES 短暂抖动导致 Pod 直接崩溃。 */
+    private boolean awaitSearchTemplate() {
+        while (!Thread.currentThread().isInterrupted()) {
+            if (index.ensureSearchTemplate(es)) {
+                return true;
+            }
+            if (!REQUIRE_TEMPLATE) {
+                return false;
+            }
+            log.error("索引模板/ILM 仍未就绪，{}s 后重试（消费端保持暂停）", TEMPLATE_RETRY_MS / 1000);
+            try {
+                Thread.sleep(TEMPLATE_RETRY_MS);
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
+        return false;
     }
 
     /** 就绪门：Docker/节点重启后 ES 要 20~40s 才监听，先等可消掉首条「消费失败」噪音。 */

@@ -81,6 +81,12 @@ public class ReadyController {
             ready &= Boolean.TRUE.equals(es.get("ok"));
         }
 
+        Map<String, Object> searchTemplate = checkSearchTemplate();
+        if (searchTemplate != null) {
+            deps.put("searchTemplate", searchTemplate);
+            ready &= Boolean.TRUE.equals(searchTemplate.get("ok"));
+        }
+
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("status", ready ? "ok" : "degraded");
         out.put("ready", ready);
@@ -168,6 +174,50 @@ public class ReadyController {
         if (Boolean.FALSE.equals(out.get("ok"))) {
             log.debug("就绪检查：Elasticsearch 不可用 {}", out);
         }
+        return out;
+    }
+
+    /**
+     * 模板/ILM 就绪检查：只对显式打开 SEARCH_REQUIRE_TEMPLATE 的服务生效。
+     * 模板缺失时返回 503，避免 ingest 按动态 mapping 先写出脏索引。
+     */
+    private Map<String, Object> checkSearchTemplate() {
+        if (!"1".equals(cfg("SEARCH_REQUIRE_TEMPLATE", "0"))
+                && !"true".equalsIgnoreCase(cfg("SEARCH_REQUIRE_TEMPLATE", "0"))) {
+            return null;
+        }
+        String url = cfg("SEARCH_URL", "");
+        if (url.isBlank()) {
+            return null;
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        long t0 = System.nanoTime();
+        String base = url.endsWith("/") ? url.substring(0, url.length() - 1) : url;
+        String user = cfg("SEARCH_USER", "");
+        String pass = cfg("SEARCH_PASSWORD", "");
+        try {
+            for (Map.Entry<String, String> item : Map.of(
+                    "template", "/_index_template/logs-daily-template",
+                    "ilmPolicy", "/_ilm/policy/ruilog-detail-retention").entrySet()) {
+                HttpRequest.Builder req = HttpRequest.newBuilder(URI.create(base + item.getValue()))
+                        .timeout(Duration.ofSeconds(3)).GET();
+                if (!user.isEmpty()) {
+                    String token = Base64.getEncoder()
+                            .encodeToString((user + ":" + pass).getBytes(StandardCharsets.UTF_8));
+                    req.header("Authorization", "Basic " + token);
+                }
+                HttpResponse<String> resp = http.send(req.build(), HttpResponse.BodyHandlers.ofString());
+                out.put(item.getKey() + "Status", resp.statusCode());
+                if (resp.statusCode() != 200) {
+                    out.put(item.getKey() + "Error", "HTTP " + resp.statusCode());
+                }
+            }
+            out.put("ok", out.get("templateStatus").equals(200) && out.get("ilmPolicyStatus").equals(200));
+        } catch (Exception ex) {
+            out.put("ok", false);
+            out.put("error", ex.getClass().getSimpleName() + ": " + ex.getMessage());
+        }
+        out.put("costMs", Math.round((System.nanoTime() - t0) / 1_000_000.0 * 10) / 10.0);
         return out;
     }
 }

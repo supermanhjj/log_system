@@ -121,6 +121,16 @@ public class EsClient {
 
     public Response request(String method, String path, Object body, String rawBody,
                             Map<String, String> params, int... ignoreStatuses) {
+        return request(method, path, body, rawBody, params, "application/x-ndjson", ignoreStatuses);
+    }
+
+    /** 普通 JSON API（索引模板、ILM 等）必须用 application/json；bulk 才用 x-ndjson。 */
+    public Response requestJson(String method, String path, Object body, Map<String, String> params) {
+        return request(method, path, body, null, params, "application/json");
+    }
+
+    private Response request(String method, String path, Object body, String rawBody,
+                             Map<String, String> params, String contentType, int... ignoreStatuses) {
         StringBuilder url = new StringBuilder(baseUrl).append(path);
         if (params != null && !params.isEmpty()) {
             StringBuilder qs = new StringBuilder();
@@ -147,13 +157,13 @@ public class EsClient {
         }
         if (payload == null || "GET".equals(method) || "HEAD".equals(method)) {
             if (payload != null && !"GET".equals(method)) {
-                builder.header("Content-Type", "application/x-ndjson");
+                builder.header("Content-Type", contentType);
                 builder.method(method, HttpRequest.BodyPublishers.ofString(payload, StandardCharsets.UTF_8));
             } else {
                 builder.method(method, HttpRequest.BodyPublishers.noBody());
             }
         } else {
-            builder.header("Content-Type", "application/x-ndjson");
+            builder.header("Content-Type", contentType);
             builder.method(method, HttpRequest.BodyPublishers.ofString(payload, StandardCharsets.UTF_8));
         }
 
