@@ -24,9 +24,14 @@ import com.nari.ruilog.ingest.db.IngestDb;
 import com.nari.ruilog.ingest.es.EsClient;
 import com.nari.ruilog.ingest.mq.MqRouter;
 import com.nari.ruilog.ingest.pipeline.PipelineStore;
+import com.nari.ruilog.common.util.SourceHealthPolicy;
 import com.nari.ruilog.ingest.schema.LogSchema;
 import com.nari.ruilog.ingest.util.Json;
 import com.nari.ruilog.ingest.util.Times;
+
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.temporal.ChronoUnit;
 
 /**
  * 数据源事实层 + 配置层合并（Python main.py 中的 discover / derive_status / merge_sources）。
@@ -39,6 +44,9 @@ import com.nari.ruilog.ingest.util.Times;
 public class SourceService {
 
     private static final Logger log = LoggerFactory.getLogger(SourceService.class);
+
+    /** 平台时间口径统一按国内时区切小时，同时段基线必须和展示的"同一小时"一致。 */
+    private static final ZoneId CST = ZoneId.of("Asia/Shanghai");
 
     public static final List<String> INGEST_TYPES = List.of("Agent", "Syslog", "HTTP", "Kafka", "自定义");
 
@@ -383,6 +391,17 @@ public class SourceService {
             }
         }
 
+        // 同时段基线：取近 7 天「同一小时」的接收量，替代原来的 7×24 全天均值。
+        // 全天均值在低峰时段天然偏低，会把正常服务判成掉流量；按小时对齐才配得上页面文案。
+        LocalDateTime slotStart = LocalDateTime.now(CST).truncatedTo(ChronoUnit.HOURS);
+        Map<String, Object> slotAggs = new LinkedHashMap<>();
+        for (int i = 1; i <= 7; i++) {
+            long slotFrom = slotStart.minusDays(i).atZone(CST).toInstant().toEpochMilli();
+            slotAggs.put("slot" + i, Map.of(
+                    "filter", Map.of("range", Map.of(tf, Map.of("gte", slotFrom, "lte", slotFrom + 3_600_000L))),
+                    "aggs", Map.of("s", Map.of("terms", Map.of("field", sf, "size", 500)))));
+        }
+
         List<Object> must = new ArrayList<>();
         must.add(Map.of("range", Map.of(tf, Map.of("gte", frm, "lte", to))));
         boolean requireCollector = Env.flag("DISCOVERY_REQUIRE_COLLECTOR", true);
@@ -390,10 +409,13 @@ public class SourceService {
         if (collectorFiltered) {
             must.add(Map.of("exists", Map.of("field", "cluster_id")));
         }
+        Map<String, Object> aggsBody = new LinkedHashMap<>();
+        aggsBody.put("sources", Map.of("terms", Map.of("field", sf, "size", 500), "aggs", sub));
+        aggsBody.putAll(slotAggs);
         Map<String, Object> body = Map.of(
                 "size", 0,
                 "query", Map.of("bool", Map.of("must", must)),
-                "aggs", Map.of("sources", Map.of("terms", Map.of("field", sf, "size", 500), "aggs", sub)));
+                "aggs", aggsBody);
 
         Map<String, Object> resp;
         try {
@@ -404,6 +426,21 @@ public class SourceService {
 
         Map<String, Map<String, Object>> out = new LinkedHashMap<>();
         Map<String, Object> aggs = Json.mapOf(resp.get("aggregations"));
+        // 同时段基线：按来源收集近 7 天同一小时各自的计数，缺哪天就是 0，由策略层决定样本够不够
+        Map<String, long[]> slotCounts = new LinkedHashMap<>();
+        for (int i = 1; i <= 7; i++) {
+            Map<String, Object> slot = Json.mapOf(aggs.get("slot" + i));
+            List<Object> slotBuckets = Json.listOf(Json.mapOf(slot.get("s")).get("buckets"));
+            for (Object so : slotBuckets) {
+                Map<String, Object> sb = Json.mapOf(so);
+                String sk = LogSchema.str(sb.get("key"));
+                if (sk.isBlank()) {
+                    continue;
+                }
+                long[] arr = slotCounts.computeIfAbsent(sk, x -> new long[7]);
+                arr[i - 1] = toLong(sb.get("doc_count"));
+            }
+        }
         List<Object> buckets = Json.listOf(Json.mapOf(aggs.get("sources")).get("buckets"));
         for (Object bucketObj : buckets) {
             Map<String, Object> b = Json.mapOf(bucketObj);
@@ -425,6 +462,8 @@ public class SourceService {
                 }
             }
             long totalD1 = ((Number) Json.mapOf(b.get("d1")).getOrDefault("doc_count", 0)).longValue();
+            SourceHealthPolicy.Baseline baseline =
+                    SourceHealthPolicy.Baseline.of(slotCounts.get(LogSchema.str(b.get("key"))));
             Map<String, Object> item = new LinkedHashMap<>();
             item.put("sourceKey", LogSchema.str(b.get("key")));
             item.put("docCount30d", ((Number) b.getOrDefault("doc_count", 0)).longValue());
@@ -434,6 +473,8 @@ public class SourceService {
             item.put("last24hCount", totalD1);
             item.put("last1hCount", ((Number) Json.mapOf(b.get("h1")).getOrDefault("doc_count", 0)).longValue());
             item.put("last7dCount", ((Number) Json.mapOf(b.get("d7")).getOrDefault("doc_count", 0)).longValue());
+            item.put("baseline1h", Math.round(baseline.perHour() * 10) / 10.0);
+            item.put("baselineDays", baseline.days());
             item.put("errorRate", totalD1 > 0 ? Math.round(err * 1000.0 / totalD1) / 10.0 : 0.0);
             item.put("levels", new LinkedHashMap<>(levels));
             item.put("hosts", counts(b.get("hosts")));
@@ -465,27 +506,26 @@ public class SourceService {
     // ------------------------------------------------------------------
     // 状态推导
     // ------------------------------------------------------------------
-    public static Integer healthOf(long recent1h, long total7d) {
-        if (total7d <= 0) {
-            return recent1h > 0 ? 100 : 0;
-        }
-        double avg = total7d / (7.0 * 24);
-        if (avg <= 0) {
-            return recent1h > 0 ? 100 : 0;
-        }
-        return Math.min(100, (int) Math.round(recent1h / avg * 100));
-    }
-
     public Map<String, Object> deriveStatus(Map<String, Object> stats, Map<String, Object> cfg,
                                             Map<String, Object> settings) {
         Map<String, Object> out = new LinkedHashMap<>();
         Object override = cfg.get("statusOverride");
-        Integer health = stats == null ? null
-                : healthOf(toLong(stats.get("last1hCount")), toLong(stats.get("last7dCount")));
+        boolean noTraffic = "no_traffic".equals(metricsMode(cfg.get("extra")));
+        SourceHealthPolicy.Baseline baseline = stats == null
+                ? SourceHealthPolicy.Baseline.empty()
+                : new SourceHealthPolicy.Baseline(toDouble(stats.get("baseline1h")),
+                        (int) toLong(stats.get("baselineDays")));
+        // 健康度用「同时段基线」；无流量指标来源不参与量比，健康度留空由界面按"无流量"展示
+        Integer health = stats == null || noTraffic
+                ? null
+                : SourceHealthPolicy.health(toLong(stats.get("last1hCount")), baseline);
         if (override != null && !"".equals(override)) {
             out.put("status", "维护中".equals(override) ? "维护中" : "离线");
             out.put("reason", "人工置为「" + override + "」");
             out.put("manual", true);
+            out.put("metricsMode", noTraffic ? "no_traffic" : "volume");
+            out.put("baseline1h", baseline.perHour());
+            out.put("baselineDays", baseline.days());
             out.put("health", health);
             out.put("gapMin", null);
             out.put("warnMin", null);
@@ -496,13 +536,16 @@ public class SourceService {
             out.put("status", "待接入");
             out.put("reason", "已登记配置，但索引中尚未检测到该来源的日志");
             out.put("manual", false);
+            out.put("metricsMode", noTraffic ? "no_traffic" : "volume");
+            out.put("baseline1h", 0.0);
+            out.put("baselineDays", 0);
             out.put("health", null);
             out.put("gapMin", null);
             out.put("warnMin", null);
             out.put("offlineMin", null);
             return out;
         }
-        double gapMin = (Times.nowMs() - toLong(stats.get("lastReceiveTs"))) / 60000.0;
+        double gapMin = Math.max(0, (Times.nowMs() - toLong(stats.get("lastReceiveTs"))) / 60000.0);
         int warn = firstInt(cfg.get("silenceWarnMin"), LogSchema.toInt(settings.get("silence_warn_min"), 15));
         int offline = firstInt(cfg.get("silenceOfflineMin"), LogSchema.toInt(settings.get("silence_offline_min"), 120));
 
@@ -515,24 +558,22 @@ public class SourceService {
         warn = thresholds[0];
         offline = thresholds[1];
 
-        String label;
+        double last24h = d1 instanceof Number ? ((Number) d1).doubleValue() : -1;
+        String label = SourceHealthPolicy.status(gapMin, health, daily7d, last24h, warn, offline, noTraffic);
         String reason;
-        if (gapMin <= warn) {
-            label = "运行中";
-            reason = round1(Math.max(0, gapMin)) + " 分钟前有日志写入";
-            if (daily7d >= 200 && health != null && health < 70) {
-                boolean sustained = d1 instanceof Number && ((Number) d1).doubleValue() < daily7d * 0.5;
-                if (sustained || d1 == null) {
-                    label = "告警中";
-                    reason = "近 1h 流量健康度 " + health + "%（低于 70%）";
-                }
-            }
-        } else if (gapMin <= offline) {
-            label = "告警中";
-            reason = "已静默 " + round1(gapMin) + " 分钟（告警阈值 " + warn + " 分钟）";
-        } else {
-            label = "异常";
+        if (SourceHealthPolicy.FAULT.equals(label)) {
             reason = "已静默 " + round1(gapMin) + " 分钟（异常阈值 " + offline + " 分钟）";
+        } else if (SourceHealthPolicy.ALARMING.equals(label) && gapMin > warn) {
+            reason = "已静默 " + round1(gapMin) + " 分钟（告警阈值 " + warn + " 分钟）";
+        } else if (SourceHealthPolicy.ALARMING.equals(label)) {
+            reason = "近 1h 流量健康度 " + health + "%（低于 70%，且近 24 小时持续走低）";
+        } else {
+            reason = round1(gapMin) + " 分钟前有日志写入";
+            if (noTraffic) {
+                reason += "；该来源无流量指标（未接入请求日志），仅按静默判定";
+            } else if (health == null) {
+                reason += "；同时段基线不足 " + SourceHealthPolicy.MIN_BASELINE_DAYS + " 天，仅按静默判定";
+            }
         }
         if (lowFreq && !"运行中".equals(label)) {
             reason += "；低频来源（近 24 小时 " + (int) daily + " 条，按自身节奏放大阈值判定）";
@@ -540,11 +581,31 @@ public class SourceService {
         out.put("status", label);
         out.put("reason", reason);
         out.put("manual", false);
+        out.put("metricsMode", noTraffic ? "no_traffic" : "volume");
+        out.put("baseline1h", Math.round(baseline.perHour() * 10) / 10.0);
+        out.put("baselineDays", baseline.days());
         out.put("health", health);
         out.put("gapMin", round1(gapMin));
         out.put("warnMin", warn);
         out.put("offlineMin", offline);
         return out;
+    }
+
+    /** 数据源 extra.metrics_mode："no_traffic" = 该来源没有流量指标（如未开 access log 的网关），不参与量比。 */
+    public static String metricsMode(Object extra) {
+        String mode = LogSchema.str(Json.mapOf(extra).get("metrics_mode"));
+        return mode.isBlank() ? "volume" : mode;
+    }
+
+    private static double toDouble(Object v) {
+        if (v instanceof Number n) {
+            return n.doubleValue();
+        }
+        try {
+            return v == null || "".equals(v) ? 0.0 : Double.parseDouble(String.valueOf(v));
+        } catch (NumberFormatException e) {
+            return 0.0;
+        }
     }
 
     private static int firstInt(Object a, int fallback) {
@@ -645,6 +706,9 @@ public class SourceService {
             item.put("statusReason", st.get("reason"));
             item.put("statusManual", st.get("manual"));
             item.put("health", st.get("health"));
+            item.put("metricsMode", st.get("metricsMode"));
+            item.put("baseline1h", st.get("baseline1h"));
+            item.put("baselineDays", st.get("baselineDays"));
             item.put("gapMin", st.get("gapMin"));
             item.put("warnMin", st.get("warnMin"));
             item.put("offlineMin", st.get("offlineMin"));

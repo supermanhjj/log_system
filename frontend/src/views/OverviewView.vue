@@ -77,8 +77,13 @@ const rangeShort = computed(() => {
   return m[rangeLabel.value] || rangeLabel.value
 })
 
-function fmt(d) {
-  const p = (n) => String(n).padStart(2, '0')
+// 健康条宽度：0% 也要看得见（留 2% 最小可见宽度），基线不足时整条置灰表示"不判定"
+function barWidth(src) {
+  if (src.health == null) return '100%'
+  return Math.max(2, Math.min(100, src.health)) + '%'
+}
+
+function fmt(d) {  const p = (n) => String(n).padStart(2, '0')
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`
 }
 
@@ -547,16 +552,18 @@ onBeforeUnmount(() => {
           <div v-for="src in overview.sources" :key="src.sourceKey || src.name" class="health-item">
             <div class="health-row">
               <span class="health-name">{{ src.name }}</span>
-              <span v-if="src.rate" class="hint">{{ src.rate }}</span>
-              <span v-else class="status-tag" :class="`status-tag--${src.status}`">
-                <i class="dot"></i>{{ src.tag }}
+              <span class="health-meta">
+                <span v-if="src.rate" class="hint">{{ src.rate }}</span>
+                <span class="status-tag" :class="`status-tag--${src.status}`">
+                  <i class="dot"></i>{{ src.tag }}
+                </span>
               </span>
             </div>
             <div class="health-bar">
               <div
                 class="health-bar__fill"
-                :class="`health-bar__fill--${src.status}`"
-                :style="{ width: src.health + '%' }"
+                :class="`health-bar__fill--${src.health == null ? 'unknown' : src.status}`"
+                :style="{ width: barWidth(src) }"
               ></div>
             </div>
           </div>
@@ -635,6 +642,10 @@ onBeforeUnmount(() => {
 .status-tag--normal .dot { background: var(--tag-normal-text); }
 .status-tag--warning { background: var(--tag-warning-bg); color: var(--tag-warning-text); }
 .status-tag--warning .dot { background: var(--tag-warning-text); }
+.status-tag--fault { background: #FDECEC; color: #A52A2A; }
+.status-tag--fault .dot { background: #A52A2A; }
+.status-tag--idle { background: #F2F4F7; color: #6B7785; }
+.status-tag--idle .dot { background: #6B7785; }
 
 .stat-value { margin-top: 12px; color: var(--color-text-1); }
 .stat-value .num { font-size: 28px; font-weight: 700; font-variant-numeric: tabular-nums; }
@@ -714,6 +725,8 @@ onBeforeUnmount(() => {
 .health-bar__fill--normal { background: #03857E; }
 .health-bar__fill--warning { background: #EA720F; }
 .health-bar__fill--fault { background: #E53935; }
+.health-bar__fill--idle, .health-bar__fill--unknown { background: #C9D2DB; }
+.health-meta { display: inline-flex; align-items: center; gap: 8px; }
 .health-note { margin: 14px 0 0; line-height: 1.6; }
 
 .muted { color: var(--color-text-3); }

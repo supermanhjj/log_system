@@ -486,7 +486,8 @@ onUnmounted(() => clearInterval(timer))
         </el-table-column>
         <el-table-column label="健康度" width="100" align="center" header-align="center">
           <template #default="{ row }">
-            <span v-if="row.health == null" class="muted">—</span>
+            <span v-if="row.metricsMode === 'no_traffic'" class="muted">无指标</span>
+            <span v-else-if="row.health == null" class="muted">—</span>
             <span v-else :style="{ color: healthColor(row.health), fontWeight: 600 }">{{ row.health }}%</span>
           </template>
         </el-table-column>

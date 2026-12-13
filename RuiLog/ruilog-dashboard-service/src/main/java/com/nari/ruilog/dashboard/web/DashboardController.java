@@ -14,6 +14,7 @@ import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
@@ -36,6 +37,7 @@ import org.springframework.web.bind.annotation.RestController;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.nari.ruilog.common.security.TenantSecurity;
+import com.nari.ruilog.common.util.SourceHealthPolicy;
 import com.nari.ruilog.common.web.BizException;
 import com.nari.ruilog.dashboard.ch.ChClient;
 import com.nari.ruilog.dashboard.es.EsClient;
@@ -386,6 +388,9 @@ public class DashboardController {
         long d7From = h1Now - 7 * 86_400_000L;
         Map<String, Long> recentSrc = termsOn(idx, "source", h1From, h1Now, 100);
         Map<String, Long> baseSrc = termsOn(idx, "source", d7From, h1Now, 100);
+        // 同时段基线 + 最后一次写入 + 近 24 小时量：概览卡与数据源页共用同一套判定所需的事实
+        SourceFacts facts = sourceFacts(idx, d7From, h1Now);
+        Map<String, Map<String, Object>> sourceCfgs = sourceConfigs(t);
         List<String> allSrc = new ArrayList<>();
         if (!aliases.isEmpty()) {
             allSrc.addAll(aliases.keySet());
@@ -402,44 +407,66 @@ public class DashboardController {
         int offline = 0;
         for (String name : allSrc) {
             long total7 = baseSrc.getOrDefault(name, 0L);
-            double avgPer1h = total7 > 0 ? total7 / (7.0 * 24) : 0;
             long recent = recentSrc.getOrDefault(name, 0L);
-            long health = avgPer1h <= 0 ? (recent > 0 ? 100 : 0)
-                    : Math.min(100, Math.round(recent / avgPer1h * 100));
-            if (recent == 0 && total7 > 0) {
-                offline++;
-            }
-            if (health < 70) {
-                abnormal++;
+            double daily7d = total7 / 7.0;
+            Map<String, Object> cfg = sourceCfgs.getOrDefault(name, Map.of());
+            boolean noTraffic = "no_traffic".equals(metricsModeOf(cfg.get("extra")));
+            SourceHealthPolicy.Baseline baseline =
+                    SourceHealthPolicy.Baseline.of(facts.slots().getOrDefault(name, new long[7]));
+            Integer health = noTraffic ? null : SourceHealthPolicy.health(recent, baseline);
+            long lastTs = facts.lastTs().getOrDefault(name, 0L);
+            long last24 = facts.last24h().getOrDefault(name, -1L);
+            int warn = toInt(cfg.get("silence_warn_min"), 15);
+            int offlineMin = toInt(cfg.get("silence_offline_min"), 120);
+            int[] th = SourceHealthPolicy.silenceThresholds(last24 > 0 ? last24 : daily7d, warn, offlineMin);
+            String label;
+            if (total7 == 0 && recent == 0) {
+                label = "待接入";
+            } else {
+                double gapMin = lastTs > 0 ? Math.max(0, (h1Now - lastTs) / 60000.0) : 0;
+                label = SourceHealthPolicy.status(gapMin, health, daily7d, last24, th[0], th[1], noTraffic);
             }
             String status;
             String tag;
-            if (health < 70) {
+            if (noTraffic && SourceHealthPolicy.RUNNING.equals(label)) {
+                status = "idle";
+                tag = "无流量指标";
+            } else if (SourceHealthPolicy.FAULT.equals(label)) {
                 status = "fault";
                 tag = "异常";
-            } else if (health < 85) {
+            } else if (SourceHealthPolicy.ALARMING.equals(label)) {
                 status = "warning";
                 tag = "告警中";
+            } else if (!SourceHealthPolicy.RUNNING.equals(label)) {
+                status = "idle";
+                tag = label;
             } else {
                 status = "normal";
                 tag = "正常";
             }
+            if ("fault".equals(status) || "warning".equals(status)) {
+                abnormal++;
+            }
+            if ("fault".equals(status)) {
+                offline++;
+            }
             long ratePerDay = Math.round(total7 / 7.0);
-            String label = aliases.getOrDefault(name, name == null || name.isEmpty() ? "未识别来源" : name);
+            String label2 = aliases.getOrDefault(name, name == null || name.isEmpty() ? "未识别来源" : name);
             Map<String, Object> item = new LinkedHashMap<>();
-            item.put("name", label);
+            item.put("name", label2);
             item.put("sourceKey", name);
             item.put("rate", ratePerDay > 0 ? String.format("%,d 条/日", ratePerDay) : "");
             item.put("health", health);
             item.put("status", status);
             item.put("tag", tag);
+            item.put("noTraffic", noTraffic);
             sources.add(item);
         }
-        // 异常优先：故障 → 告警 → 正常，同级里健康度低的排前面
-        Map<String, Integer> severity = Map.of("fault", 0, "warning", 1, "normal", 2);
+        // 异常优先：故障 → 告警 → 待接入/无流量 → 正常，同级里健康度低的排前面
+        Map<String, Integer> severity = Map.of("fault", 0, "warning", 1, "idle", 2, "normal", 3);
         sources.sort(Comparator
-                .comparingInt((Map<String, Object> x) -> severity.getOrDefault(String.valueOf(x.get("status")), 3))
-                .thenComparingLong(x -> ((Number) x.get("health")).longValue()));
+                .comparingInt((Map<String, Object> x) -> severity.getOrDefault(String.valueOf(x.get("status")), 9))
+                .thenComparingLong(x -> x.get("health") == null ? 200L : ((Number) x.get("health")).longValue()));
 
         Map<String, Object> stats = new LinkedHashMap<>();
         Map<String, Object> writeVolume = new LinkedHashMap<>();
@@ -1109,6 +1136,93 @@ public class DashboardController {
         } catch (RuntimeException ex) {
             throw new BizException(502, "opensearch search error: " + ex.getMessage());
         }
+    }
+
+    /**
+     * 概览卡判定所需的事实：近 7 天「同一小时」各来源计数、最后一次写入、近 24 小时量。
+     *
+     * <p>查询失败时返回空事实，调用方按"基线不足"降级，不影响总览其他卡片。
+     */
+    private SourceFacts sourceFacts(String idx, long d7From, long now) {
+        LocalDateTime slotStart = LocalDateTime.now(CST).truncatedTo(ChronoUnit.HOURS);
+        Map<String, Object> aggs = new LinkedHashMap<>();
+        Map<String, Object> sub = new LinkedHashMap<>();
+        sub.put("last", Map.of("max", Map.of("field", "@timestamp")));
+        sub.put("d1", Map.of("filter", Map.of("range", Map.of("@timestamp", Map.of(
+                "gte", now - 86_400_000L, "lte", now)))));
+        aggs.put("s", Map.of("terms", Map.of("field", "source", "size", 200), "aggs", sub));
+        for (int i = 1; i <= 7; i++) {
+            long slotFrom = slotStart.minusDays(i).atZone(CST).toInstant().toEpochMilli();
+            aggs.put("slot" + i, Map.of(
+                    "filter", Map.of("range", Map.of("@timestamp", Map.of("gte", slotFrom, "lte", slotFrom + 3_600_000L))),
+                    "aggs", Map.of("s", Map.of("terms", Map.of("field", "source", "size", 200)))));
+        }
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("size", 0);
+        body.put("query", Map.of("bool", Map.of("must", List.of(timeMust(d7From, now)))));
+        body.put("aggs", aggs);
+        Map<String, long[]> slots = new LinkedHashMap<>();
+        Map<String, Long> lastTs = new LinkedHashMap<>();
+        Map<String, Long> last24h = new LinkedHashMap<>();
+        try {
+            Map<String, Object> resp = aggSearch(idx, body);
+            Map<String, Object> a = mapOf(resp.get("aggregations"));
+            for (int i = 1; i <= 7; i++) {
+                for (Object o : listOf(mapOf(mapOf(a.get("slot" + i)).get("s")).get("buckets"))) {
+                    Map<String, Object> b = mapOf(o);
+                    String k = str(b.get("key"));
+                    if (k.isEmpty()) {
+                        continue;
+                    }
+                    slots.computeIfAbsent(k, x -> new long[7])[i - 1] = numOf(b.get("doc_count"));
+                }
+            }
+            for (Object o : listOf(mapOf(a.get("s")).get("buckets"))) {
+                Map<String, Object> b = mapOf(o);
+                String k = str(b.get("key"));
+                if (k.isEmpty()) {
+                    continue;
+                }
+                Map<String, Object> last = mapOf(b.get("last"));
+                lastTs.put(k, numOf(last.get("value")));
+                last24h.put(k, numOf(mapOf(b.get("d1")).get("doc_count")));
+            }
+        } catch (RuntimeException ex) {
+            log.warn("数据源同时段基线查询失败，概览卡按基线不足降级：{}", ex.getMessage());
+            return new SourceFacts(new LinkedHashMap<>(), new LinkedHashMap<>(), new LinkedHashMap<>());
+        }
+        return new SourceFacts(slots, lastTs, last24h);
+    }
+
+    /** 数据源人工配置里的判定参数（静默阈值、无流量指标标记）。查询失败按默认值处理。 */
+    private Map<String, Map<String, Object>> sourceConfigs(String tenant) {
+        Map<String, Map<String, Object>> out = new LinkedHashMap<>();
+        try {
+            for (Map<String, Object> r : jdbc.queryForList(
+                    "SELECT source_key, extra, silence_warn_min, silence_offline_min FROM data_sources "
+                            + "WHERE tenant = ? OR tenant = 'all'", tenant)) {
+                out.put(str(r.get("source_key")), r);
+            }
+        } catch (RuntimeException ex) {
+            log.warn("读取数据源配置失败，概览卡按默认阈值判定：{}", ex.getMessage());
+        }
+        return out;
+    }
+
+    private static String metricsModeOf(Object extra) {
+        Object v = extra;
+        if (v instanceof String s && !s.isBlank()) {
+            try {
+                v = MAPPER.readValue(s, Map.class);
+            } catch (Exception ex) {
+                return "volume";
+            }
+        }
+        String mode = str(mapOf(v).get("metrics_mode"));
+        return mode.isBlank() ? "volume" : mode;
+    }
+
+    private record SourceFacts(Map<String, long[]> slots, Map<String, Long> lastTs, Map<String, Long> last24h) {
     }
 
     private Map<String, Long> termsOn(String idx, String field, long gte, long lte, int size) {
