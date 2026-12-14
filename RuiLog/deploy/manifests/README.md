@@ -8,8 +8,8 @@
 
 ## 三处必改
 
-1. `<IMAGE_PREFIX>` → 你的仓库前缀，例如 `swr.cn-north-4.myhuaweicloud.com/ruilog/ruilog-java`
-2. `<TAG>` → `0.2.1`（双架构包里的版本号）
+1. `<IMAGE_PREFIX>` → 仓库命名空间，例如 `swr.cn-north-4.myhuaweicloud.com/i6000test`；镜像名固定 `ruilog-backend` / `ruilog-web`
+2. `<TAG>` → `0.2.2`（双架构包里的版本号）
 3. `<NACOS_*>`（Nacos 模式）或 `deploy.env`（模板模式）
 
 ## 几条硬规则
@@ -18,7 +18,7 @@
 - **只有一个后端镜像**：8 个 Deployment 用同一个镜像，靠 `SERVICE_NAME` 选择启动哪个 jar；不要拆成 8 个镜像。
 - **Nacos 模式不要塞业务配置**：`ruilog-nacos` 这个 ConfigMap 只放连接信息，业务键全部在配置中心的 `ruilog-application` 里，否则改配置要重打清单。
 - **Nacos 改了要重启**：Java 版启动时加载配置，没有热更新；`kubectl rollout restart deploy/<服务>`。
-- **探针统一走 `/health`**：8 个后端都是 `/health`，网关也是 `/health`（固定 200，不落前端单页回退）。
+- **探针分工**：`readinessProbe` 走 `/health/ready`（数据库初始化、ES 未就绪时 503，Pod 先不接流量）；`livenessProbe` 走 `/health`（固定 200，避免初始化慢被杀）。前端两个探针都走 `/`。
 - **滚动策略**：`maxUnavailable: 0` / `maxSurge: 1`，单副本也不中断；`preStop` 睡 15 秒等在途请求收尾。
 
 ## 校验

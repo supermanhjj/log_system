@@ -5,7 +5,7 @@
 # 清单里只有「怎么连 Nacos」和镜像地址，业务键（库/ES/Redis/MQ/口令）改 Nacos 即可
 #
 # 上线前两步：
-#   1) 全局替换 <IMAGE_PREFIX> 与 <TAG>（缺省 ruilog-java）
+#   1) 全局替换 <IMAGE_PREFIX>（仓库命名空间）与 <TAG>；镜像名固定 ruilog-backend / ruilog-web
 #   2) 数据库驱动已在 ConfigMap 里给默认值 polardb/mysql（本清单面向 PolarDB MySQL）；
 #      现场是 PolarDB PostgreSQL 版时改成 polardb/postgres。这两个键必须在容器 env 里，
 #      写 Nacos 无效——entrypoint 在 JVM 之前就要选驱动目录
@@ -253,7 +253,7 @@ spec:
     spec:
       containers:
         - name: auth-service
-          image: '<IMAGE_PREFIX>/backend:<TAG>'
+          image: '<IMAGE_PREFIX>/ruilog-backend:<TAG>'
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8000
@@ -328,7 +328,7 @@ spec:
     spec:
       containers:
         - name: system-service
-          image: '<IMAGE_PREFIX>/backend:<TAG>'
+          image: '<IMAGE_PREFIX>/ruilog-backend:<TAG>'
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8000
@@ -403,7 +403,7 @@ spec:
     spec:
       containers:
         - name: ingest-service
-          image: '<IMAGE_PREFIX>/backend:<TAG>'
+          image: '<IMAGE_PREFIX>/ruilog-backend:<TAG>'
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8000
@@ -481,7 +481,7 @@ spec:
     spec:
       containers:
         - name: ingest-consumer
-          image: '<IMAGE_PREFIX>/backend:<TAG>'
+          image: '<IMAGE_PREFIX>/ruilog-backend:<TAG>'
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8000
@@ -568,7 +568,7 @@ spec:
     spec:
       containers:
         - name: search-service
-          image: '<IMAGE_PREFIX>/backend:<TAG>'
+          image: '<IMAGE_PREFIX>/ruilog-backend:<TAG>'
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8000
@@ -643,7 +643,7 @@ spec:
     spec:
       containers:
         - name: dashboard-service
-          image: '<IMAGE_PREFIX>/backend:<TAG>'
+          image: '<IMAGE_PREFIX>/ruilog-backend:<TAG>'
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8000
@@ -718,7 +718,7 @@ spec:
     spec:
       containers:
         - name: alarm-service
-          image: '<IMAGE_PREFIX>/backend:<TAG>'
+          image: '<IMAGE_PREFIX>/ruilog-backend:<TAG>'
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8000
@@ -793,7 +793,7 @@ spec:
     spec:
       containers:
         - name: ai-service
-          image: '<IMAGE_PREFIX>/backend:<TAG>'
+          image: '<IMAGE_PREFIX>/ruilog-backend:<TAG>'
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8000
@@ -868,7 +868,7 @@ spec:
     spec:
       containers:
         - name: agent-service
-          image: '<IMAGE_PREFIX>/backend:<TAG>'
+          image: '<IMAGE_PREFIX>/ruilog-backend:<TAG>'
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8000
@@ -942,7 +942,7 @@ spec:
         # 网关配置在启动时渲染：DNS 与命名空间来自运行期，换集群不重建镜像。
         # 渲染脚本与模板都在后端镜像里（/app/config），因此这里也用后端镜像。
         - name: render-nginx-conf
-          image: '<IMAGE_PREFIX>/backend:<TAG>'
+          image: '<IMAGE_PREFIX>/ruilog-backend:<TAG>'
           imagePullPolicy: IfNotPresent
           command: ["/bin/sh", "/app/config/render-nginx.sh"]
           env:
@@ -962,7 +962,7 @@ spec:
               memory: 128Mi
       containers:
         - name: web
-          image: '<IMAGE_PREFIX>/frontend:<TAG>'
+          image: '<IMAGE_PREFIX>/ruilog-web:<TAG>'
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 80

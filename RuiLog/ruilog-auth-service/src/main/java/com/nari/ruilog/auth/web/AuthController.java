@@ -40,7 +40,7 @@ public class AuthController {
     public Map<String, Object> root() {
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("service", "auth-service");
-        body.put("version", "0.2.0");
+        body.put("version", com.nari.ruilog.common.config.Config.get("RUILOG_VERSION", "0.2.2"));
         body.put("scope", "登录 / JWT / 当前用户与权限");
         body.put("endpoints", new String[] {"/login", "/me", "/logout", "/password", "/tenants"});
         return body;

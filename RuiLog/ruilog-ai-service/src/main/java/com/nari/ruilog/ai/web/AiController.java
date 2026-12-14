@@ -112,7 +112,7 @@ public class AiController {
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("status", "ok");
         out.put("service", "ai-service");
-        out.put("version", "0.1.0");
+        out.put("version", com.nari.ruilog.common.config.Config.get("RUILOG_VERSION", "0.2.2"));
         return out;
     }
 
@@ -120,7 +120,7 @@ public class AiController {
     public Map<String, Object> root() {
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("service", "ai-service");
-        out.put("version", "0.1.0");
+        out.put("version", com.nari.ruilog.common.config.Config.get("RUILOG_VERSION", "0.2.2"));
         out.put("scope", "模型接入配置 / PPL 语法规则库 / AI 能力注册表 / NL→PPL 生成（仅生成与校验，不执行检索）");
         out.put("endpoints", List.of("/meta", "/providers", "/grammar", "/capabilities", "/nl2ppl"));
         return out;

@@ -44,6 +44,8 @@ common:
   GAUSSDB_JSON_MODE: "auto"
   GAUSSDB_INDEX_MODE: "auto"
   GAUSSDB_RETURNING_MODE: "auto"
+  # 能力自检开关：auto=启动时探测（建临时表+保存点+全回滚）；off=全部按未知处理，走最保守路径
+  DB_CAPABILITY_PROBE: "auto"
   DB_POOL_MAX: "10"
   DB_POOL_MIN: "1"
 

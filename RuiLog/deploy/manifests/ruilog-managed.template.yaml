@@ -49,6 +49,17 @@ data:
   # 每服务连接池上限
   DB_POOL_MAX: "10"
   DB_POOL_MIN: "1"
+  # 业务 schema。public 无建表权限时必须换（GaussDB 现场常见）；启动会核对 current_schema()，不符直接失败
+  # gaussdb/polardb 分支读 GAUSSDB_SCHEMA，mysql 分支读 DB_SCHEMA
+  GAUSSDB_SCHEMA: "public"
+  DB_SCHEMA: "public"
+  # 能力覆盖开关，默认 auto 按启动自检走；GaussDB 2.x 不要改成 native
+  GAUSSDB_UPSERT_MODE: "auto"
+  GAUSSDB_RETURNING_MODE: "auto"
+  GAUSSDB_JSON_MODE: "auto"
+  GAUSSDB_INDEX_MODE: "auto"
+  # auto=启动探测能力（临时表 + 保存点 + 全回滚）；off=全部按未知，走最保守路径
+  DB_CAPABILITY_PROBE: "auto"
   # ES 8.x 地址，带协议与端口
   SEARCH_URL: "__SEARCH_URL__"
   SEARCH_USER: "__SEARCH_USER__"
@@ -337,7 +348,7 @@ spec:
     spec:
       containers:
         - name: auth-service
-          image: '__IMAGE_PREFIX__/backend:__TAG__'
+          image: '__IMAGE_PREFIX__/ruilog-backend:__TAG__'
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8000
@@ -419,7 +430,7 @@ spec:
     spec:
       containers:
         - name: system-service
-          image: '__IMAGE_PREFIX__/backend:__TAG__'
+          image: '__IMAGE_PREFIX__/ruilog-backend:__TAG__'
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8000
@@ -501,7 +512,7 @@ spec:
     spec:
       containers:
         - name: ingest-service
-          image: '__IMAGE_PREFIX__/backend:__TAG__'
+          image: '__IMAGE_PREFIX__/ruilog-backend:__TAG__'
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8000
@@ -583,7 +594,7 @@ spec:
     spec:
       containers:
         - name: search-service
-          image: '__IMAGE_PREFIX__/backend:__TAG__'
+          image: '__IMAGE_PREFIX__/ruilog-backend:__TAG__'
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8000
@@ -665,7 +676,7 @@ spec:
     spec:
       containers:
         - name: dashboard-service
-          image: '__IMAGE_PREFIX__/backend:__TAG__'
+          image: '__IMAGE_PREFIX__/ruilog-backend:__TAG__'
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8000
@@ -747,7 +758,7 @@ spec:
     spec:
       containers:
         - name: alarm-service
-          image: '__IMAGE_PREFIX__/backend:__TAG__'
+          image: '__IMAGE_PREFIX__/ruilog-backend:__TAG__'
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8000
@@ -829,7 +840,7 @@ spec:
     spec:
       containers:
         - name: ai-service
-          image: '__IMAGE_PREFIX__/backend:__TAG__'
+          image: '__IMAGE_PREFIX__/ruilog-backend:__TAG__'
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8000
@@ -911,7 +922,7 @@ spec:
     spec:
       containers:
         - name: agent-service
-          image: '__IMAGE_PREFIX__/backend:__TAG__'
+          image: '__IMAGE_PREFIX__/ruilog-backend:__TAG__'
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8000
@@ -992,7 +1003,7 @@ spec:
         # 网关配置在启动时渲染：DNS 与命名空间来自运行期，换集群不重建镜像。
         # 渲染脚本与模板都在后端镜像里（/app/config），因此这里也用后端镜像。
         - name: render-nginx-conf
-          image: '__IMAGE_PREFIX__/backend:__TAG__'
+          image: '__IMAGE_PREFIX__/ruilog-backend:__TAG__'
           imagePullPolicy: IfNotPresent
           command: ["/bin/sh", "/app/config/render-nginx.sh"]
           envFrom:
@@ -1015,7 +1026,7 @@ spec:
               memory: 128Mi
       containers:
         - name: web
-          image: '__IMAGE_PREFIX__/frontend:__TAG__'
+          image: '__IMAGE_PREFIX__/ruilog-web:__TAG__'
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 80

@@ -66,11 +66,7 @@ public class RuiLogDataSourceConfig {
         if (DbDialect.isMysql()) {
             return;
         }
-        boolean configured = firstNonBlank(
-                Config.get(pgFlavor().toUpperCase(java.util.Locale.ROOT) + "_SCHEMA"),
-                Config.get("DB_SCHEMA"),
-                Config.get("GAUSSDB_SCHEMA")) != null;
-        if (!configured) {
+        if (!schemaConfigured()) {
             return;
         }
         String want = schemaName();
@@ -188,10 +184,20 @@ public class RuiLogDataSourceConfig {
                 params.add("sslrootcert=" + rootCert);
             }
         }
-        if ("gaussdb".equals(flavor)) {
+        // 显式配了 schema 就带上 currentSchema，不分 gaussdb / polardb：
+        // 否则 verifySchema 会读到库默认 schema，报"配了不生效"，而用户其实只想换 schema。
+        if (schemaConfigured()) {
             params.add("currentSchema=" + schemaName());
         }
         return "jdbc:postgresql://" + host + ":" + port + "/" + db + "?" + String.join("&", params);
+    }
+
+    /** 是否显式配置了目标 schema（三者任一非空）。 */
+    static boolean schemaConfigured() {
+        return firstNonBlank(
+                Config.get(pgFlavor().toUpperCase(java.util.Locale.ROOT) + "_SCHEMA"),
+                Config.get("DB_SCHEMA"),
+                Config.get("GAUSSDB_SCHEMA")) != null;
     }
 
     /**
