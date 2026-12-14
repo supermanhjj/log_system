@@ -34,6 +34,7 @@ common:
   GAUSSDB_UPSERT_MODE: "auto"
   GAUSSDB_JSON_MODE: "auto"
   GAUSSDB_INDEX_MODE: "auto"
+  GAUSSDB_RETURNING_MODE: "auto"
   DB_POOL_MAX: "10"
   DB_POOL_MIN: "1"
 

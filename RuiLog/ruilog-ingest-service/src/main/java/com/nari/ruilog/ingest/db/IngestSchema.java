@@ -47,7 +47,10 @@ public class IngestSchema {
         try {
             seedData();
         } catch (RuntimeException ex) {
-            log.warn("数据库种子/迁移未全部完成（不影响就绪）：{}", ex.getMessage(), ex);
+            // 默认流水线/解析规则缺失会让采集直接不可用，按硬失败处理，就绪探针摘流
+            BootstrapState.markFailed("seedData", ex);
+            log.error("初始化关键种子失败（默认流水线不可用，服务不就绪）：{}", ex.getMessage(), ex);
+            return;
         }
         BootstrapState.markOk();
     }
@@ -143,8 +146,21 @@ public class IngestSchema {
             step("tenantOf:" + host, () -> db.exec("UPDATE hosts SET tenant=? WHERE host=?", "log-system", host));
         }
         step("cleanupSimHosts", () -> db.exec("DELETE FROM hosts WHERE host LIKE ?", "%-sim"));
-        // 默认解析规则与流水线：初始化必须幂等，失败要能定位到具体哪一步
-        step("seedParsers", store::seedDefaults);
+        // 默认解析规则与流水线：初始化必须幂等，失败要能定位到具体哪一步；
+        // 这一步缺失等于采集不可用，必须向上抛而不是吞掉
+        mustStep("seedParsers", store::seedDefaults);
+    }
+
+    /** 关键步骤：失败直接抛出，由 init() 标记为不就绪。 */
+    private void mustStep(String name, Runnable action) {
+        long t0 = System.currentTimeMillis();
+        try {
+            action.run();
+            log.debug("初始化关键步骤 {} 完成（{}ms）", name, System.currentTimeMillis() - t0);
+        } catch (RuntimeException ex) {
+            log.error("初始化关键步骤 {} 失败：{}", name, ex.getMessage());
+            throw new IllegalStateException("初始化关键步骤失败：" + name, ex);
+        }
     }
 
     private void step(String name, Runnable action) {
@@ -152,6 +168,7 @@ public class IngestSchema {
             action.run();
         } catch (RuntimeException ex) {
             log.warn("初始化步骤 {} 失败（继续后续步骤）：{}", name, ex.getMessage());
+            BootstrapState.degrade("ingest-service", name, ex);
         }
     }
 

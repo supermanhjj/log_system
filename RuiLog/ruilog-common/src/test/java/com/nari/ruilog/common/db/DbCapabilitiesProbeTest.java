@@ -50,8 +50,8 @@ class DbCapabilitiesProbeTest {
                 .isEqualTo(CapabilityStatus.UNKNOWN);
         // 未知也要能落地：走两步法，不依赖 ON CONFLICT
         assertThat(DbCapabilities.upsertPath()).isEqualTo(DbCapabilities.UpsertPath.TWO_STEP);
-        // 未知不能当成"不支持 RETURNING"，否则所有 RETURNING 都会降级
-        assertThat(DbCapabilities.returningUsable()).isTrue();
+        // GaussDB 上 RETURNING 未知按"不可用"处理：走写后回查，不会把不确定的语法下发出去
+        assertThat(DbCapabilities.returningUsable()).isFalse();
     }
 
     @Test

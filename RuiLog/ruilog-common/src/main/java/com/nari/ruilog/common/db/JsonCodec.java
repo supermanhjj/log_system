@@ -51,6 +51,17 @@ public final class JsonCodec {
         return "JSON".equals(type()) ? "::json" : "";
     }
 
+    /**
+     * 建表 DDL 渲染：把模板里的 {{jsonObj}} / {{jsonArr}} / {{jsonObjNullable}}
+     * 换成当前模式的列定义，避免 DDL 里写死 JSONB。
+     */
+    public static String ddl(String sql) {
+        return sql.replace("{{jsonObj}}", objectColumn())
+                .replace("{{jsonArr}}", arrayColumn())
+                .replace("{{jsonArrNullable}}", nullableColumn())
+                .replace("{{jsonObjNullable}}", nullableColumn());
+    }
+
     /** 读出来以后统一按字符串处理，调用方自己用 Jackson 解析。 */
     public static String readAsText(String raw) {
         return raw == null ? null : raw;

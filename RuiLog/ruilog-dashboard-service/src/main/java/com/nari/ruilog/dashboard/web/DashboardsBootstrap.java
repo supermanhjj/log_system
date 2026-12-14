@@ -1,5 +1,6 @@
 package com.nari.ruilog.dashboard.web;
 
+import com.nari.ruilog.common.db.JsonCodec;
 import com.nari.ruilog.common.config.Config;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -33,7 +34,7 @@ public class DashboardsBootstrap implements ApplicationRunner {
     @Override
     public void run(org.springframework.boot.ApplicationArguments args) {
         try {
-            jdbc.execute("""
+            jdbc.execute(JsonCodec.ddl("""
                     CREATE TABLE IF NOT EXISTS dashboards (
                         id SERIAL PRIMARY KEY,
                         tenant TEXT NOT NULL DEFAULT 'default',
@@ -42,11 +43,11 @@ public class DashboardsBootstrap implements ApplicationRunner {
                         description TEXT NOT NULL DEFAULT '',
                         status TEXT NOT NULL DEFAULT 'running',
                         default_range TEXT NOT NULL DEFAULT '近 24 小时',
-                        widgets JSONB NOT NULL DEFAULT '[]'::jsonb,
+                        widgets {{jsonArr}},
                         created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
                         updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
                     )
-                    """);
+                    """));
             // 迁移：租户隔离列。存量看板归 default，避免升级后越权可见。
             jdbc.execute("ALTER TABLE dashboards ADD COLUMN IF NOT EXISTS tenant TEXT NOT NULL DEFAULT 'default'");
             jdbc.execute("CREATE INDEX IF NOT EXISTS idx_dashboards_tenant ON dashboards (tenant)");

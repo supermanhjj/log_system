@@ -1169,9 +1169,13 @@ public class MonitorService {
 
         Integer credCount;
         try {
-            credCount = jdbc.queryForObject(
-                    "SELECT COUNT(*) FROM log_collectors WHERE tenant_allow @> ?::jsonb",
-                    Integer.class, "[\"" + effective + "\"]");
+            // 不用 JSONB 的 @> 包含运算：json/text 列上没有这个运算符。
+            // 租户白名单是小数组，取回来在 Java 侧判断，三种列类型都能跑
+            List<String> allows = jdbc.queryForList("SELECT tenant_allow FROM log_collectors", String.class);
+            String needle = "\"" + effective + "\"";
+            credCount = (int) allows.stream()
+                    .filter(a -> a != null && a.replace(" ", "").contains(needle))
+                    .count();
         } catch (Exception ex) {
             credCount = null;
         }

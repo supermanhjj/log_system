@@ -1,5 +1,6 @@
 package com.nari.ruilog.ai.web;
 
+import com.nari.ruilog.common.db.JsonCodec;
 import java.util.List;
 
 import org.slf4j.Logger;
@@ -94,7 +95,7 @@ public class AiBootstrap implements ApplicationRunner {
     @Override
     public void run(org.springframework.boot.ApplicationArguments args) {
         try {
-            jdbc.execute("""
+            jdbc.execute(JsonCodec.ddl("""
                     CREATE TABLE IF NOT EXISTS ai_model_providers (
                         id SERIAL PRIMARY KEY,
                         tenant_id TEXT NOT NULL DEFAULT 'i6000',
@@ -111,11 +112,11 @@ public class AiBootstrap implements ApplicationRunner {
                         enabled BOOLEAN NOT NULL DEFAULT TRUE,
                         is_default BOOLEAN NOT NULL DEFAULT FALSE,
                         note TEXT NOT NULL DEFAULT '',
-                        extra JSONB NOT NULL DEFAULT '{}'::jsonb,
+                        extra {{jsonObj}},
                         created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
                         updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
                     )
-                    """);
+                    """));
             jdbc.execute("""
                     CREATE TABLE IF NOT EXISTS ai_grammar_rules (
                         id SERIAL PRIMARY KEY,
@@ -129,7 +130,7 @@ public class AiBootstrap implements ApplicationRunner {
                         updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
                     )
                     """);
-            jdbc.execute("""
+            jdbc.execute(JsonCodec.ddl("""
                     CREATE TABLE IF NOT EXISTS ai_capabilities (
                         tenant_id TEXT NOT NULL DEFAULT 'i6000',
                         cap_key TEXT NOT NULL,
@@ -137,12 +138,12 @@ public class AiBootstrap implements ApplicationRunner {
                         description TEXT NOT NULL DEFAULT '',
                         status TEXT NOT NULL DEFAULT 'planned',
                         enabled BOOLEAN NOT NULL DEFAULT FALSE,
-                        config JSONB NOT NULL DEFAULT '{}'::jsonb,
+                        config {{jsonObj}},
                         note TEXT NOT NULL DEFAULT '',
                         sort_order INTEGER NOT NULL DEFAULT 0,
                         updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
                     )
-                    """);
+                    """));
             // 老库平滑升级：CREATE TABLE IF NOT EXISTS 不会给已存在的表补列
             jdbc.execute("ALTER TABLE ai_model_providers ADD COLUMN IF NOT EXISTS tenant_id TEXT NOT NULL DEFAULT 'i6000'");
             jdbc.execute("ALTER TABLE ai_grammar_rules ADD COLUMN IF NOT EXISTS tenant_id TEXT NOT NULL DEFAULT 'i6000'");

@@ -183,44 +183,37 @@ public class NotificationService {
      * 多副本同时评估时通知的唯一键 (user,event,occurrence) 兜底去重。
      */
     private long episodeStart(String tenant, String eventId, long now) {
+        long threshold = now - EPISODE_GAP_MS;
         try {
-            Map<String, Object> row = one("""
-                    SELECT episode_start, last_seen FROM alarm_event_episodes
-                     WHERE tenant = ? AND event_id = ?
-                    """, tenant, eventId);
-            if (row.isEmpty()) {
-                jdbc.update("""
-                        INSERT INTO alarm_event_episodes (tenant, event_id, episode_start, last_seen)
-                        VALUES (?, ?, ?, ?)
-                        ON CONFLICT (tenant, event_id) DO NOTHING
-                        """, tenant, eventId, now, now);
-                // 并发下可能是别的副本先插进去，以库里最终值为准
-                row = one("""
-                        SELECT episode_start, last_seen FROM alarm_event_episodes
-                         WHERE tenant = ? AND event_id = ?
-                        """, tenant, eventId);
-                if (row.isEmpty()) {
-                    return now;
-                }
-            }
-            long prevStart = number(row.get("episode_start"), now);
-            Long lastSeen = row.get("last_seen") == null ? null : number(row.get("last_seen"), now);
-            if (sameEpisode(lastSeen, now, EPISODE_GAP_MS)) {
-                jdbc.update("""
-                        UPDATE alarm_event_episodes SET last_seen = ?
-                         WHERE tenant = ? AND event_id = ?
-                        """, now, tenant, eventId);
-                return prevStart;
-            }
+            // 先保证行存在；已存在时走冲突跳过，不覆盖别人的批次
             jdbc.update("""
-                    UPDATE alarm_event_episodes SET episode_start = ?, last_seen = ?
+                    INSERT INTO alarm_event_episodes (tenant, event_id, episode_start, last_seen)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT (tenant, event_id) DO NOTHING
+                    """, tenant, eventId, now, now);
+            // 单条 UPDATE 原子完成「判间隔 + 推进 last_seen + 必要时换批次」：
+            // 行锁保证多副本串行，不会两台各自读到过期 last_seen 而各开一个批次
+            jdbc.update("""
+                    UPDATE alarm_event_episodes
+                       SET episode_start = CASE WHEN last_seen < ? THEN ? ELSE episode_start END,
+                           last_seen = ?
                      WHERE tenant = ? AND event_id = ?
-                    """, now, now, tenant, eventId);
-            return now;
+                    """, threshold, now, now, tenant, eventId);
+            List<Long> start = jdbc.queryForList("""
+                    SELECT episode_start FROM alarm_event_episodes
+                     WHERE tenant = ? AND event_id = ?
+                    """, Long.class, tenant, eventId);
+            return start.isEmpty() ? fallbackEpisode(now) : start.get(0);
         } catch (RuntimeException ex) {
             log.warn("告警批次读写失败 tenant={} event={}：{}", tenant, eventId, ex.getMessage());
-            return now;
+            // 退化时按间隔向下取整，让多副本算出同一个批次号，交给唯一键去重
+            return fallbackEpisode(now);
         }
+    }
+
+    /** 批次表不可用时的兜底批次号：同一间隔窗口内多副本取值一致。 */
+    private static long fallbackEpisode(long now) {
+        return now - Math.floorMod(now, EPISODE_GAP_MS);
     }
 
     private static long number(Object value, long fallback) {

@@ -83,10 +83,12 @@ public class ReadyController {
 
         Map<String, Object> bootstrap = com.nari.ruilog.common.db.BootstrapState.describe();
         deps.put("bootstrap", bootstrap);
-        if (com.nari.ruilog.common.db.BootstrapState.failed()) {
-            // 建表没成功，接了流量也只会 500，必须摘流
+        if (com.nari.ruilog.common.db.BootstrapState.failed()
+                || com.nari.ruilog.common.db.BootstrapState.serviceFailed()) {
+            // 建表/关键种子没成功，接了流量也只会 500，必须摘流
             ready = false;
         }
+        Map<String, Object> services = com.nari.ruilog.common.db.BootstrapState.services();
 
         Map<String, Object> searchTemplate = checkSearchTemplate();
         if (searchTemplate != null) {
@@ -95,7 +97,11 @@ public class ReadyController {
         }
 
         Map<String, Object> out = new LinkedHashMap<>();
-        out.put("status", ready ? "ok" : "degraded");
+        boolean hasDegraded = services.values().stream()
+                .filter(java.util.Map.class::isInstance)
+                .map(java.util.Map.class::cast)
+                .anyMatch(row -> row.get("degraded") != null);
+        out.put("status", ready ? (hasDegraded ? "degraded" : "ok") : "not-ready");
         out.put("ready", ready);
         out.put("deps", deps);
         out.put("checkedAt", java.time.Instant.now().toString());

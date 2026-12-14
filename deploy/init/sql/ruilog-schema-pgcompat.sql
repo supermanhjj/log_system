@@ -4,6 +4,11 @@
 -- 重复执行安全：所有表为 CREATE TABLE IF NOT EXISTS 语义由业务侧兜底，如平台已启动过，
 -- 本脚本会因对象已存在而报错，属正常现象，可只执行缺失部分。
 --
+-- JSON 列：本文件按 pg_dump 原样导出为 jsonb。若目标 GaussDB 内核没有 jsonb（2.x 常见），
+-- 执行前替换成 json 再跑，与平台 GAUSSDB_JSON_MODE 的选择保持一致：
+--   sed -E 's/\bjsonb\b/json/g' ruilog-schema-pgcompat.sql > ruilog-schema-json.sql
+-- TEXT 模式（json/jsonb 都没有）请让平台在空库上自行建表，不要用本脚本。
+--
 -- 目标 schema：本脚本所有对象都不带 schema 前缀，建在下面的 search_path 首选 schema 里。
 -- GaussDB 现场通常没有 public 建表权限，执行前把下面这行改成业务 schema（与 DB_SCHEMA 保持一致）：
 --   SET search_path TO ruilog;

@@ -60,3 +60,10 @@ insert into _g_json values (1, '{"app":"ruilog","n":4}')
   on conflict (id) do update set payload = excluded.payload;
 
 \echo '=== 自检结束：1/2/5 必须成功；3/4/6/8 失败会自动降级；9 失败属预期 ==='
+\echo '=== 10. 离线初始化 SQL 的 JSON 列选择（记录用）==='
+-- 若第 2 段 jsonb 失败、第 3 段 json 成功：初始化脚本要先做替换再执行
+--   sed -E 's/\bjsonb\b/json/g' init/sql/ruilog-schema-pgcompat.sql > init/sql/ruilog-schema-json.sql
+-- 两段都失败：不要用离线脚本建表，交给平台 GAUSSDB_JSON_MODE=text 自行初始化。
+select 'jsonb' as prefer, exists(select 1 from pg_type where typname = 'jsonb') as available
+union all
+select 'json' as prefer, exists(select 1 from pg_type where typname = 'json') as available;

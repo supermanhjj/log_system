@@ -1,5 +1,6 @@
 package com.nari.ruilog.agent.web;
 
+import com.nari.ruilog.common.db.JsonCodec;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.ApplicationArguments;
@@ -27,7 +28,7 @@ public class AgentBootstrap implements ApplicationRunner {
     @Override
     public void run(ApplicationArguments args) {
         try {
-            jdbc.execute("""
+            jdbc.execute(JsonCodec.ddl("""
                     CREATE TABLE IF NOT EXISTS agents (
                         id SERIAL PRIMARY KEY,
                         tenant_id TEXT NOT NULL DEFAULT 'i6000',
@@ -39,12 +40,12 @@ public class AgentBootstrap implements ApplicationRunner {
                         os TEXT,
                         status_override TEXT,
                         heartbeat_timeout_sec INTEGER,
-                        host_values JSONB NOT NULL DEFAULT '[]'::jsonb,
-                        source_keys JSONB NOT NULL DEFAULT '[]'::jsonb,
-                        field_map JSONB NOT NULL DEFAULT '{}'::jsonb,
-                        config JSONB NOT NULL DEFAULT '{}'::jsonb,
-                        tags JSONB NOT NULL DEFAULT '[]'::jsonb,
-                        extra JSONB NOT NULL DEFAULT '{}'::jsonb,
+                        host_values {{jsonArr}},
+                        source_keys {{jsonArr}},
+                        field_map {{jsonObj}},
+                        config {{jsonObj}},
+                        tags {{jsonArr}},
+                        extra {{jsonObj}},
                         note TEXT,
                         heartbeat_count BIGINT NOT NULL DEFAULT 0,
                         first_seen TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -52,7 +53,7 @@ public class AgentBootstrap implements ApplicationRunner {
                         created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
                         updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
                     )
-                    """);
+                    """));
             jdbc.execute("""
                     CREATE TABLE IF NOT EXISTS agent_upgrade_tasks (
                         id SERIAL PRIMARY KEY,
@@ -66,13 +67,13 @@ public class AgentBootstrap implements ApplicationRunner {
                         finished_at TIMESTAMPTZ
                     )
                     """);
-            jdbc.execute("""
+            jdbc.execute(JsonCodec.ddl("""
                     CREATE TABLE IF NOT EXISTS agent_commands (
                         id SERIAL PRIMARY KEY,
                         tenant_id TEXT NOT NULL DEFAULT 'i6000',
                         hostname TEXT NOT NULL,
                         type TEXT NOT NULL,
-                        payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+                        payload {{jsonObj}},
                         status TEXT NOT NULL DEFAULT 'pending',
                         task_id INTEGER,
                         detail TEXT,
@@ -80,23 +81,23 @@ public class AgentBootstrap implements ApplicationRunner {
                         delivered_at TIMESTAMPTZ,
                         acked_at TIMESTAMPTZ
                     )
-                    """);
+                    """));
             // 老库平滑升级：CREATE TABLE IF NOT EXISTS 不会给已存在的表补列
             jdbc.execute("ALTER TABLE agents ADD COLUMN IF NOT EXISTS observed_ip TEXT");
             jdbc.execute("ALTER TABLE agents ADD COLUMN IF NOT EXISTS tenant_id TEXT NOT NULL DEFAULT 'i6000'");
             jdbc.execute("ALTER TABLE agent_commands ADD COLUMN IF NOT EXISTS tenant_id TEXT NOT NULL DEFAULT 'i6000'");
             jdbc.execute("ALTER TABLE agent_upgrade_tasks ADD COLUMN IF NOT EXISTS tenant_id TEXT NOT NULL DEFAULT 'i6000'");
-            jdbc.execute("""
+            jdbc.execute(JsonCodec.ddl("""
                     CREATE TABLE IF NOT EXISTS log_collectors (
                         id           SERIAL PRIMARY KEY,
                         code         TEXT NOT NULL UNIQUE,
                         name         TEXT NOT NULL DEFAULT '',
-                        tenant_allow JSONB NOT NULL DEFAULT '[]'::jsonb,
+                        tenant_allow {{jsonArr}},
                         key_hash     TEXT NOT NULL DEFAULT '',
                         last_seen    TIMESTAMPTZ,
                         created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
                     )
-                    """);
+                    """));
             // hostname 原来是全局唯一，多租户下必须放开；按约束定义匹配删除，避免硬编码约束名
             jdbc.execute("""
                     DO $$

@@ -112,16 +112,40 @@ public class RuiLogDataSourceConfig {
                     + " 与 JDBC URL 协议不一致（" + redact(url) + "），请核对 Nacos 与容器环境变量");
         }
         String driver = urlMysql ? "com.mysql.cj.jdbc.Driver" : "org.postgresql.Driver";
+        Class<?> driverClass;
         try {
-            Class.forName(driver);
+            driverClass = Class.forName(driver);
         } catch (ClassNotFoundException ex) {
             throw new IllegalStateException("缺少 JDBC 驱动 " + driver + "，URL=" + redact(url)
                     + "，请检查镜像内是否打入对应驱动 jar", ex);
         }
-        log.info("数据源就绪 service={} flavor={} dialect={} url={} schema={}",
+        // Nacos/环境里如果显式指定了驱动类，必须和 URL 协议推出来的一致，否则连库时才报错
+        String declared = firstNonBlank(Config.get("SPRING_DATASOURCE_DRIVER_CLASS_NAME"),
+                Config.get("DB_DRIVER_CLASS"));
+        if (declared != null && !declared.trim().equals(driver)) {
+            throw new IllegalStateException("驱动配置冲突：URL 协议要求 " + driver
+                    + "，但配置里写的是 " + declared + "（" + redact(url) + "）");
+        }
+        String jar = jarOf(driverClass);
+        log.info("数据源就绪 service={} flavor={} dialect={} driver={} jar={} url={} schema={}",
                 service, flavor.isEmpty() ? "-" : flavor,
                 dialect.isEmpty() ? DbDialect.dialectType().name().toLowerCase(java.util.Locale.ROOT) : dialect,
-                redact(url), urlMysql ? "-" : schemaName());
+                driver, jar, redact(url), urlMysql ? "-" : schemaName());
+    }
+
+    /** 记录驱动真实来源：容器里到底加载的是哪个 jar，排障时不用再猜。 */
+    private static String jarOf(Class<?> clazz) {
+        try {
+            java.security.CodeSource cs = clazz.getProtectionDomain().getCodeSource();
+            if (cs == null || cs.getLocation() == null) {
+                return "unknown";
+            }
+            String path = cs.getLocation().getPath();
+            int slash = path.lastIndexOf('/');
+            return slash >= 0 ? path.substring(slash + 1) : path;
+        } catch (RuntimeException ex) {
+            return "unknown";
+        }
     }
 
     /** 日志里不留口令：去掉 URL 中的 password=/pwd=。 */

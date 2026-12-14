@@ -115,17 +115,24 @@ public class RuiLogJdbcTemplate extends JdbcTemplate {
         UpsertStatement up = UpsertStatement.parse(sql);
         Integer affected = withTransaction(con -> {
             if (!up.doNothing()) {
-                UpsertStatement.SqlArgs upd = adapt(up.updateStatement(args));
-                int n = exec(con, upd.sql(), upd.args());
+                int n = exec(con, adapt(up.updateStatement(args, false)));
                 if (n > 0) {
                     return n;
                 }
             }
             java.sql.Savepoint sp = con.setSavepoint();
             try {
-                return exec(con, adapt(up.insertStatement(args)));
+                return exec(con, adapt(up.insertStatement(args, false)));
             } catch (SQLException dup) {
-                return recoverFromConflict(con, sp, up, args, dup, () -> 0);
+                return recoverFromConflict(con, sp, up, args, dup, () -> {
+                    // 并发下别人先插进去了：必须真的重试 UPDATE 并核对行数，
+                    // 否则「UPDATE 未命中 → INSERT 撞键」会把本次更新静默丢掉
+                    int retried = exec(con, adapt(up.updateStatement(args, false)));
+                    if (retried != 1) {
+                        throw conflictRetryFailure(dup, retried);
+                    }
+                    return 1;
+                });
             }
         });
         // DO NOTHING 撞冲突时语义是"成功但没写"，计数按 0；null 不能直接拆箱
@@ -160,9 +167,10 @@ public class RuiLogJdbcTemplate extends JdbcTemplate {
                 return reader.read(con, ins.sql(), ins.args());
             } catch (SQLException dup) {
                 return recoverFromConflict(con, sp, up, args, dup, () -> {
-                    List<?> retried = reader.read(con, upd.sql(), upd.args());
+                    UpsertStatement.SqlArgs retry = adapt(up.updateStatement(args));
+                    List<?> retried = reader.read(con, retry.sql(), retry.args());
                     if (retried.isEmpty()) {
-                        throw dup;
+                        throw conflictRetryFailure(dup, 0);
                     }
                     return retried;
                 });
@@ -197,20 +205,30 @@ public class RuiLogJdbcTemplate extends JdbcTemplate {
         return retry.get();
     }
 
-    /** RETURNING 不可用时：先写，再用冲突键同事务回查。 */
+    private static SQLException conflictRetryFailure(SQLException dup, int rows) {
+        return new SQLException("唯一冲突恢复后重试 UPDATE 影响 " + rows + " 行（期望 1 行），"
+                + "拒绝静默丢失更新：table 冲突键在并发下被改动", dup.getSQLState(), dup.getErrorCode(), dup);
+    }
+
+    /**
+     * RETURNING 不可用时：更新 → 保存点插入 → 冲突恢复（重试更新并核对行数）→ 同事务回查。
+     * 没有回查就返回会让调用方拿到竞争方的数据当成本次结果。
+     */
     private List<?> writeThenLookup(java.sql.Connection con, UpsertStatement up, Object[] args,
                                     ConnRowsReader reader) throws SQLException {
-        UpsertStatement.SqlArgs upd = adapt(up.updateStatement(args, false));
-        int n = exec(con, upd.sql(), upd.args());
+        int n = exec(con, adapt(up.updateStatement(args, false)));
         if (n == 0) {
+            java.sql.Savepoint sp = con.setSavepoint();
             try {
                 exec(con, adapt(up.insertStatement(args, false)));
             } catch (SQLException dup) {
-                if (!UniqueConstraintIndex.isUniqueViolation(dup)
-                        || Boolean.FALSE.equals(UniqueConstraintIndex.matches(con, up.table(),
-                        up.conflictColumns(), dup))) {
-                    throw dup;
-                }
+                recoverFromConflict(con, sp, up, args, dup, () -> {
+                    int retried = exec(con, adapt(up.updateStatement(args, false)));
+                    if (retried != 1) {
+                        throw conflictRetryFailure(dup, retried);
+                    }
+                    return retried;
+                });
             }
         }
         UpsertStatement.SqlArgs where = up.whereStatement(args);
@@ -232,10 +250,14 @@ public class RuiLogJdbcTemplate extends JdbcTemplate {
         boolean ambient = TransactionSynchronizationManager.isActualTransactionActive();
         boolean own = !ambient;
         java.sql.Connection con = null;
+        java.sql.Savepoint entry = null;
         try {
             con = own ? ds.getConnection() : DataSourceUtils.getConnection(ds);
             if (own) {
                 con.setAutoCommit(false);
+            } else {
+                // 外层事务：入口设保存点，失败只回滚本段，不把外层事务打成 aborted
+                entry = con.setSavepoint();
             }
             T result = work.run(con);
             if (own) {
@@ -243,10 +265,10 @@ public class RuiLogJdbcTemplate extends JdbcTemplate {
             }
             return result;
         } catch (SQLException ex) {
-            rollback(con, own);
+            rollback(con, own, entry);
             throw translateException("upsert", null, ex);
         } catch (RuntimeException ex) {
-            rollback(con, own);
+            rollback(con, own, entry);
             throw ex;
         } finally {
             if (con != null) {
@@ -268,12 +290,16 @@ public class RuiLogJdbcTemplate extends JdbcTemplate {
         }
     }
 
-    private static void rollback(java.sql.Connection con, boolean own) {
-        if (con == null || !own) {
+    private static void rollback(java.sql.Connection con, boolean own, java.sql.Savepoint entry) {
+        if (con == null) {
             return;
         }
         try {
-            con.rollback();
+            if (own) {
+                con.rollback();
+            } else if (entry != null) {
+                con.rollback(entry);
+            }
         } catch (SQLException ignored) {
             // 连接已坏时回滚失败无需再抛
         }
@@ -434,12 +460,23 @@ public class RuiLogJdbcTemplate extends JdbcTemplate {
                 log.debug("索引定义已存在且一致，跳过：{}", firstLine(sql));
                 return;
             }
+            String existing = indexDefinitionOfSql(con, sql);
+            if (existing != null) {
+                // 同名但定义不同：数据库里已经有这个索引名，再建只会撞重复对象。
+                // 既不报错也不重建的话，查询就会在缺索引的情况下跑，必须让问题显性化。
+                throw new IllegalStateException("索引同名但定义不一致，拒绝当成已建好："
+                        + firstLine(sql) + "，库里现有定义：" + existing);
+            }
             try (Statement st = con.createStatement()) {
                 st.execute(relaxed);
             } catch (SQLException ex) {
                 if (isDuplicateObject(ex)) {
-                    log.debug("同名索引已存在：{}", firstLine(sql));
-                    return;
+                    // 并发下别人刚建好：只有定义一致才算完成
+                    if (indexMatchesDefinition(con, sql)) {
+                        return;
+                    }
+                    throw new IllegalStateException("并发建索引后定义不一致：" + firstLine(sql)
+                            + "，库里现有定义：" + indexDefinitionOfSql(con, sql), ex);
                 }
                 throw ex;
             }
@@ -453,7 +490,7 @@ public class RuiLogJdbcTemplate extends JdbcTemplate {
         }
     }
 
-    /** 同名索引是否已有相同定义（列、唯一性都要对得上）。 */
+    /** 同名索引是否已有相同定义（目标表、列、唯一性都要对得上）。 */
     private static boolean indexMatchesDefinition(java.sql.Connection con, String sql) {
         Matcher m = INDEX_DEF.matcher(sql);
         if (!m.find()) {
@@ -461,7 +498,35 @@ public class RuiLogJdbcTemplate extends JdbcTemplate {
         }
         boolean wantUnique = m.group(1) != null;
         String name = m.group(2).replace("\"", "");
+        String wantTable = m.group(3).replace("\"", "").replace("`", "");
         String wantCols = normalizeColumns(m.group(4));
+        String def = indexDefinition(con, name);
+        if (def == null) {
+            return false;
+        }
+        String lower = def.toLowerCase(java.util.Locale.ROOT);
+        boolean unique = lower.contains("unique index") || lower.contains("unique constraint");
+        // 表名要一起比：不同表上起同名索引时，只看列名会误判成"已建好"
+        String plainTable = wantTable.contains(".")
+                ? wantTable.substring(wantTable.lastIndexOf('.') + 1) : wantTable;
+        String token = plainTable.toLowerCase(java.util.Locale.ROOT);
+        // pg_get_indexdef 输出带 schema（ON public.t USING btree ...），也可能只有表名
+        boolean tableOk = lower.contains(" on " + token + " ")
+                || lower.contains(" on " + token + " using ")
+                || lower.matches(".*\\bon\\s+[\\w\"]*\\." + java.util.regex.Pattern.quote(token) + "\\s.*");
+        return unique == wantUnique && tableOk && lower.contains("(" + wantCols + ")");
+    }
+
+    private static String indexDefinitionOfSql(java.sql.Connection con, String sql) {
+        Matcher m = INDEX_DEF.matcher(sql);
+        if (!m.find()) {
+            return null;
+        }
+        return indexDefinition(con, m.group(2).replace("\"", "").replace("`", ""));
+    }
+
+    /** 读取当前 schema 下同名索引的定义；不存在或元数据不可读都返回 null。 */
+    private static String indexDefinition(java.sql.Connection con, String name) {
         try (PreparedStatement ps = con.prepareStatement(
                 "SELECT pg_get_indexdef(i.indexrelid) FROM pg_index i"
                         + " JOIN pg_class c ON c.oid = i.indexrelid"
@@ -469,17 +534,11 @@ public class RuiLogJdbcTemplate extends JdbcTemplate {
                         + " WHERE c.relname = ? AND n.nspname = current_schema()")) {
             ps.setString(1, name);
             try (java.sql.ResultSet rs = ps.executeQuery()) {
-                if (!rs.next()) {
-                    return false;
-                }
-                String def = rs.getString(1) == null ? "" : rs.getString(1).toLowerCase(java.util.Locale.ROOT);
-                boolean unique = def.contains("unique index") || def.contains("unique constraint");
-                return unique == wantUnique && def.contains("(" + wantCols + ")");
+                return rs.next() ? rs.getString(1) : null;
             }
         } catch (SQLException ex) {
-            // 元数据读不到不代表索引不存在，按"不确定"处理，让调用方去建（重复会被兜住）
             log.debug("读取索引定义失败 {}：{}", name, ex.getMessage());
-            return false;
+            return null;
         }
     }
 
@@ -653,6 +712,11 @@ public class RuiLogJdbcTemplate extends JdbcTemplate {
             before(sql);
             return upsertUpdate(sql, args == null ? new Object[0] : args);
         }
+        if (INDEX_DEF.matcher(sql).find()) {
+            // 建索引不能走 executeDdl：同名异义要报错，不能当成"已存在"放过
+            executeIndexDdl(sql);
+            return 0;
+        }
         if (DDL.matcher(sql).find()) {
             // 有些启动代码用 update/exec 执行建表，统一收口到 executeDdl
             executeDdl(sql);
@@ -806,6 +870,12 @@ public class RuiLogJdbcTemplate extends JdbcTemplate {
     // ------------------------------------------------------------------
     private DbDialect.Returning returning(String sql) {
         if (!DbDialect.isMysql()) {
+            // GaussDB 上 RETURNING 不支持或能力未知时，普通 INSERT/UPDATE/DELETE RETURNING
+            // 同样不能直接下发，统一改成"先写后查"
+            if (!DbCapabilities.returningUsable() && DbDialect.dialectType() == DbDialectType.GAUSSDB) {
+                before(sql);
+                return DbDialect.splitReturning(sql);
+            }
             return null;
         }
         before(sql);
@@ -854,7 +924,7 @@ public class RuiLogJdbcTemplate extends JdbcTemplate {
                     if (cond.length() > 0) {
                         cond.append(" AND ");
                     }
-                    cond.append("`").append(k).append("` = ?");
+                    cond.append(quote(k)).append(" = ?");
                     keyArgs.add(args[insertCols.indexOf(k)]);
                 }
                 return select.run(selectSql(selectCols, table, cond.toString()),
@@ -890,6 +960,11 @@ public class RuiLogJdbcTemplate extends JdbcTemplate {
         }
 
         throw new IllegalStateException("不支持的 RETURNING 语句类型：" + head);
+    }
+
+    /** 标识符引用按方言走：MySQL 用反引号，PG/GaussDB 用双引号。 */
+    private static String quote(String ident) {
+        return DbDialect.isMysql() ? "`" + ident + "`" : "\"" + ident + "\"";
     }
 
     /** 回查语句同样要过方言改写：RETURNING 列表里可能出现 match 这类保留字列名。 */
@@ -942,6 +1017,18 @@ public class RuiLogJdbcTemplate extends JdbcTemplate {
         int idx = sql.indexOf('\n');
         String one = idx < 0 ? sql : sql.substring(0, idx);
         return one.length() > 120 ? one.substring(0, 120) + "..." : one;
+    }
+
+    /**
+     * 供业务侧把「读—改—删」拢成同一事务：内部用 DataSourceTransactionManager 绑定线程连接，
+     * 期间所有模板调用都会复用这条连接。
+     */
+    public <T> T inTransaction(java.util.function.Supplier<T> work) {
+        org.springframework.transaction.support.TransactionTemplate tx =
+                new org.springframework.transaction.support.TransactionTemplate(
+                        new org.springframework.jdbc.datasource.DataSourceTransactionManager(getDataSource()));
+        T result = tx.execute(status -> work.get());
+        return result;
     }
 
     /** 供健康检查判断当前方言。 */

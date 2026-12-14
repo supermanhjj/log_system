@@ -44,7 +44,13 @@
       <artifactId>spring-boot-starter-test</artifactId>
       <scope>test</scope>
     </dependency>
-  </dependencies>
+      <!-- 真库回归：仅 test 作用域，不进镜像 -->
+    <dependency>
+      <groupId>org.postgresql</groupId>
+      <artifactId>postgresql</artifactId>
+      <scope>test</scope>
+    </dependency>
+</dependencies>
 
   <build>
     <finalName>ruilog-ingest-service</finalName>

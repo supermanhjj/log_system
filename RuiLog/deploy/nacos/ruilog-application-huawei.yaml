@@ -36,12 +36,14 @@ common:
   # 启动时会核对连接里的 current_schema()，配了不生效直接启动失败。
   GAUSSDB_SCHEMA: "public"
   # 能力覆盖开关（auto 按启动自检结果走）：
-  #   UPSERT_MODE  auto|native|duplicate|merge|fallback，GaussDB 2.x 建议保持 auto（走两步法）
+  #   UPSERT_MODE  auto|native|duplicate|fallback，GaussDB 2.x 建议保持 auto（走两步法）
+  #   RETURNING_MODE auto|native|lookup，auto 按自检；不确定的内核按 lookup（写后回查）
   #   JSON_MODE    auto|jsonb|json|text，库里没有 jsonb 时设 json
   #   INDEX_MODE   auto|native|fallback，建索引 IF NOT EXISTS 不被支持时用 fallback
   GAUSSDB_UPSERT_MODE: "auto"
   GAUSSDB_JSON_MODE: "auto"
   GAUSSDB_INDEX_MODE: "auto"
+  GAUSSDB_RETURNING_MODE: "auto"
   DB_POOL_MAX: "10"
   DB_POOL_MIN: "1"
 

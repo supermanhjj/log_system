@@ -11,6 +11,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.ApplicationRunner;
 import org.springframework.jdbc.core.JdbcTemplate;
+
+import com.nari.ruilog.common.db.RuiLogJdbcTemplate;
 import org.springframework.stereotype.Component;
 
 
@@ -25,9 +27,9 @@ public class AlarmBootstrap implements ApplicationRunner {
 
     private static final Logger log = LoggerFactory.getLogger(AlarmBootstrap.class);
 
-    private final JdbcTemplate jdbc;
+    private final RuiLogJdbcTemplate jdbc;
 
-    public AlarmBootstrap(JdbcTemplate jdbc) {
+    public AlarmBootstrap(RuiLogJdbcTemplate jdbc) {
         this.jdbc = jdbc;
     }
 
@@ -413,24 +415,31 @@ public class AlarmBootstrap implements ApplicationRunner {
         }
         String oldEvent = "rule:" + oldRuleId;
         String newEvent = "rule:" + newRuleId;
-        // 先取源行再写目标行：GaussDB 2.x 不接受 INSERT…SELECT…ON CONFLICT
-        List<Map<String, Object>> moved = jdbc.queryForList("""
-                SELECT status, handler, reason, updated_at
-                  FROM alarm_event_states
-                 WHERE tenant = ? AND event_id = ?
-                """, tenant, oldEvent);
-        if (!moved.isEmpty()) {
-            Map<String, Object> row = moved.get(0);
-            jdbc.update("""
-                    INSERT INTO alarm_event_states (tenant, event_id, status, handler, reason, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                    ON CONFLICT (tenant, event_id) DO UPDATE
-                        SET status = EXCLUDED.status, handler = EXCLUDED.handler,
-                            reason = EXCLUDED.reason, updated_at = EXCLUDED.updated_at
-                    """, tenant, newEvent, row.get("status"), row.get("handler"),
-                    row.get("reason"), row.get("updated_at"));
-        }
-        jdbc.update("DELETE FROM alarm_event_states WHERE tenant = ? AND event_id = ?", tenant, oldEvent);
+        // 读源 → 写目标 → 删源必须同一事务：目标没写成功就不能删源，否则告警关闭状态直接丢
+        jdbc.inTransaction(() -> {
+            List<Map<String, Object>> moved = jdbc.queryForList("""
+                    SELECT status, handler, reason, updated_at
+                      FROM alarm_event_states
+                     WHERE tenant = ? AND event_id = ?
+                    """, tenant, oldEvent);
+            if (!moved.isEmpty()) {
+                Map<String, Object> row = moved.get(0);
+                int written = jdbc.update("""
+                        INSERT INTO alarm_event_states (tenant, event_id, status, handler, reason, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        ON CONFLICT (tenant, event_id) DO UPDATE
+                            SET status = EXCLUDED.status, handler = EXCLUDED.handler,
+                                reason = EXCLUDED.reason, updated_at = EXCLUDED.updated_at
+                        """, tenant, newEvent, row.get("status"), row.get("handler"),
+                        row.get("reason"), row.get("updated_at"));
+                if (written != 1) {
+                    throw new IllegalStateException("事件状态迁移目标写入未确认，回滚保留原记录：rule "
+                            + oldRuleId + " -> " + newRuleId + "，影响行数 " + written);
+                }
+            }
+            jdbc.update("DELETE FROM alarm_event_states WHERE tenant = ? AND event_id = ?", tenant, oldEvent);
+            return null;
+        });
     }
 
     /** 清理早期演示种子：tenant='default' 不属于任何真实租户，且已进模板库。 */

@@ -40,6 +40,7 @@ public final class DbCapabilities {
         ON_CONFLICT("ON CONFLICT"),
         ON_DUPLICATE_KEY("ON DUPLICATE KEY"),
         JSONB("JSONB"),
+        JSON("JSON"),
         INDEX_IF_NOT_EXISTS("CREATE INDEX IF NOT EXISTS"),
         RETURNING("RETURNING");
 
@@ -147,19 +148,57 @@ public final class DbCapabilities {
         return UpsertPath.TWO_STEP;
     }
 
-    /** RETURNING 是否可用；UNKNOWN 按可用处理（原生 PG 一定有）。 */
+    /**
+     * RETURNING 是否可用。
+     *
+     * <p>GaussDB 上 UNKNOWN 不能按"可用"处理——现场 2.x 内核不确定，一旦下发带 RETURNING 的语句
+     * 会直接报错；按回查处理只是多一次查询，不会失败。原生 PG 的 UNKNOWN 仍按可用（PG 8.2 起就有）。
+     */
     public static boolean returningUsable() {
-        return statusOf(Feature.RETURNING) != CapabilityStatus.UNSUPPORTED;
+        String mode = Config.get("GAUSSDB_RETURNING_MODE", "auto").toLowerCase(Locale.ROOT);
+        if ("native".equals(mode)) {
+            return true;
+        }
+        if ("lookup".equals(mode) || "fallback".equals(mode)) {
+            return false;
+        }
+        CapabilityStatus st = statusOf(Feature.RETURNING);
+        if (st == CapabilityStatus.SUPPORTED) {
+            return true;
+        }
+        if (st == CapabilityStatus.UNSUPPORTED) {
+            return false;
+        }
+        return DbDialect.dialectType() != DbDialectType.GAUSSDB;
     }
 
-    /** JSONB 探测结果对应的存储形态：jsonb / json / text。 */
+    /**
+     * JSON 存储形态三档：jsonb / json / text。
+     *
+     * <p>jsonb 需要内核真支持（含 ->> 运算符），否则退 json；json 也用不了就退 text（不做类型转换）。
+     * 显式配置写错时忽略并回落到自检，避免把不认识的取值当参数传给 SQL。
+     */
     public static String jsonMode() {
         String mode = Config.get("GAUSSDB_JSON_MODE", "auto").toLowerCase(Locale.ROOT);
-        if (!"auto".equals(mode) && !mode.isEmpty()) {
+        if ("jsonb".equals(mode) || "json".equals(mode) || "text".equals(mode)) {
             return mode;
         }
-        CapabilityStatus st = statusOf(Feature.JSONB);
-        return st == CapabilityStatus.UNSUPPORTED ? "json" : "jsonb";
+        if (!mode.isEmpty() && !"auto".equals(mode)) {
+            log.warn("GAUSSDB_JSON_MODE={} 不是 jsonb/json/text，按 auto 自检处理", mode);
+        }
+        CapabilityStatus jsonb = statusOf(Feature.JSONB);
+        if (jsonb == CapabilityStatus.SUPPORTED) {
+            return "jsonb";
+        }
+        CapabilityStatus json = statusOf(Feature.JSON);
+        if (json == CapabilityStatus.SUPPORTED) {
+            return "json";
+        }
+        if (json == CapabilityStatus.UNSUPPORTED) {
+            return "text";
+        }
+        // 未知：GaussDB 2.x 未必有 jsonb，退一档用 json；原生 PG 直接 jsonb
+        return DbDialect.dialectType() == DbDialectType.GAUSSDB ? "json" : "jsonb";
     }
 
     public static boolean indexIfNotExistsUsable() {
@@ -201,6 +240,7 @@ public final class DbCapabilities {
                 out.put(Feature.ON_DUPLICATE_KEY, probe(con,
                         "INSERT INTO " + table + " (a, b) VALUES (1, 'y') ON DUPLICATE KEY UPDATE b=VALUES(b)"));
                 out.put(Feature.JSONB, probeQuery(con, "SELECT '{\"a\":1}'::jsonb ->> 'a'"));
+                out.put(Feature.JSON, probeQuery(con, "SELECT '{\"a\":1}'::json ->> 'a'"));
                 out.put(Feature.INDEX_IF_NOT_EXISTS, probe(con,
                         "CREATE INDEX IF NOT EXISTS idx_" + table + " ON " + table + " (b)"));
                 out.put(Feature.RETURNING, probeReturning(con,
@@ -319,6 +359,7 @@ public final class DbCapabilities {
         sb.append("UPSERT 路径=").append(upsertPath().name());
         sb.append("  RETURNING=").append(returningUsable() ? "on" : "lookup");
         sb.append("  索引IF=").append(indexIfNotExistsUsable() ? "native" : "fallback");
+        sb.append("  JSON=").append(jsonMode());
         log.info(sb.toString());
     }
 

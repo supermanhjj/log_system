@@ -77,29 +77,45 @@ public class DbInitializer {
     private synchronized boolean init() {
         lastAttemptAt = System.currentTimeMillis();
         try {
+            // 必需：建表 + 账号租户/角色/管理员/参数。任何一步失败，服务接流量只会 500，必须不就绪
             for (String ddl : SystemSchema.ddl()) {
                 jdbc.execute(ddl);
             }
             seedTenants();
-            retireDemoTenantsOnce();
-            seedNamespaceMappings();
             seedRoles();
-            removeLegacyDemoUsersOnce();
             seedAdminUser();
             seedParams();
             seedStorageRows();
-            // 已有表不自动改类型，只核对并提示（JSONB / JSON / TEXT 三种模式都可能出现）
-            com.nari.ruilog.common.db.JsonColumns.verify(jdbc, "audit_log", "detail");
-            com.nari.ruilog.common.db.JsonColumns.verify(jdbc, "system_params", "options");
-            ready = true;
-            error = null;
-            log.info("数据库初始化完成（建表 + 种子数据）");
-            return true;
+            com.nari.ruilog.common.db.BootstrapState.markServiceOk("system-service");
         } catch (Exception ex) {
             ready = false;
             error = ex.getClass().getSimpleName() + ": " + ex.getMessage();
-            log.error("数据库初始化失败：{}", error, ex);
+            com.nari.ruilog.common.db.BootstrapState.markServiceFailed("system-service", "required", ex);
+            log.error("数据库初始化失败（必需步骤未完成，服务不就绪）：{}", error, ex);
             return false;
+        }
+        // 可选：历史数据清理与列类型核对。失败只降级，不阻断接流
+        optional("retireDemoTenants", this::retireDemoTenantsOnce);
+        optional("seedNamespaceMappings", this::seedNamespaceMappings);
+        optional("removeLegacyDemoUsers", this::removeLegacyDemoUsersOnce);
+        optional("verifyJsonColumns", () -> {
+            // 已有表不自动改类型，只核对并提示（JSONB / JSON / TEXT 三种模式都可能出现）
+            com.nari.ruilog.common.db.JsonColumns.verify(jdbc, "audit_log", "detail");
+            com.nari.ruilog.common.db.JsonColumns.verify(jdbc, "system_params", "options");
+        });
+        ready = true;
+        error = null;
+        log.info("数据库初始化完成（建表 + 种子数据）");
+        return true;
+    }
+
+    /** 可选初始化步骤：失败记 WARN 并进就绪输出的 degraded 列表，不影响 ready。 */
+    private void optional(String name, Runnable action) {
+        try {
+            action.run();
+        } catch (RuntimeException ex) {
+            log.warn("可选初始化步骤 {} 失败（降级继续）：{}", name, ex.getMessage());
+            com.nari.ruilog.common.db.BootstrapState.degrade("system-service", name, ex);
         }
     }
 
