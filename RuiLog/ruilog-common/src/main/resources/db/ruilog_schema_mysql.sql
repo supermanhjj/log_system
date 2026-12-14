@@ -121,6 +121,13 @@ CREATE TABLE IF NOT EXISTS `alarm_event_states` (
   PRIMARY KEY (`tenant`, `event_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+CREATE TABLE IF NOT EXISTS `alarm_notify_state` (
+  `tenant` VARCHAR(191) NOT NULL,
+  `event_id` VARCHAR(191) NOT NULL,
+  `last_notified_at` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  PRIMARY KEY (`tenant`, `event_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 CREATE TABLE IF NOT EXISTS `alarm_rule_templates` (
   `id` INT NOT NULL AUTO_INCREMENT,
   `name` VARCHAR(191) NOT NULL,

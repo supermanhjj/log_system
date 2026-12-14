@@ -24,9 +24,9 @@ from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_LINE_SPACING
 from docx.oxml.ns import qn
 from docx.shared import Cm, Pt, RGBColor
 
-VERSION = "0.2.1"
+VERSION = "0.2.2"
 DOC_VERSION = "V1.0"
-DATE = "2026-12-11"
+DATE = "2026-12-14"
 
 BODY_FONT = "仿宋"
 HEAD_FONT = "黑体"
@@ -303,8 +303,8 @@ def deploy_doc(p: dict, out: Path) -> None:
 
     h2(doc, "1.2 部署完成后的形态")
     bullet(doc, "命名空间 ruilog-managed 下有 9 个工作负载：8 个后端服务（各自独立 Deployment）+ 1 个前端 web。")
-    bullet(doc, "后端只有一个镜像 ruilog-java/backend，靠环境变量 SERVICE_NAME 决定启动哪个服务的 jar。")
-    bullet(doc, "前端是独立镜像 ruilog-java/frontend，nginx 承载静态资源并反向代理 /api/<域>/ 到对应服务。")
+    bullet(doc, "后端只有一个镜像 ruilog-backend，靠环境变量 SERVICE_NAME 决定启动哪个服务的 jar。")
+    bullet(doc, "前端是独立镜像 ruilog-web，nginx 承载静态资源并反向代理 /api/<域>/ 到对应服务。")
     bullet(doc, "数据库、Elasticsearch、Redis、消息队列全部是云上组件，集群内不起这些中间件容器。")
 
     h2(doc, "1.3 本版（0.2.1-V1.0）相对 Python 版的变化")
@@ -342,9 +342,9 @@ def deploy_doc(p: dict, out: Path) -> None:
 
     h2(doc, "2.2 版本与镜像")
     table(doc, ["镜像", "用途", "本版标签", "架构"],
-          [["ruilog-java/backend", "8 个后端服务（同一镜像，SERVICE_NAME 选择）",
+          [["ruilog-backend", "8 个后端服务（同一镜像，SERVICE_NAME 选择）",
             f"{VERSION}-amd64 / {VERSION}-arm64", "x86_64 / aarch64"],
-           ["ruilog-java/frontend", "前端页面 + nginx 网关",
+           ["ruilog-web", "前端页面 + nginx 网关",
             f"{VERSION}-amd64 / {VERSION}-arm64", "x86_64 / aarch64"],
            ["ruilog-fluent-bit", "集群内采集器 DaemonSet",
             f"{VERSION}-amd64 / {VERSION}-arm64", "x86_64 / aarch64"]],
@@ -462,10 +462,10 @@ def deploy_doc(p: dict, out: Path) -> None:
     h2(doc, "4.2 推送到云仓库")
     para(doc, "在能执行 docker 的跳板机上：")
     code(doc, "docker load -i ruilog-java-images-x86_64.tar.gz\n"
-              "docker tag ruilog-java/backend:" + VERSION + "-amd64 <仓库>/ruilog-java/backend:" + VERSION + "\n"
-              "docker tag ruilog-java/frontend:" + VERSION + "-amd64 <仓库>/ruilog-java/frontend:" + VERSION + "\n"
-              "docker push <仓库>/ruilog-java/backend:" + VERSION + "\n"
-              "docker push <仓库>/ruilog-java/frontend:" + VERSION)
+              "docker tag ruilog-backend:" + VERSION + "-amd64 <仓库>/ruilog-backend:" + VERSION + "\n"
+              "docker tag ruilog-web:" + VERSION + "-amd64 <仓库>/ruilog-web:" + VERSION + "\n"
+              "docker push <仓库>/ruilog-backend:" + VERSION + "\n"
+              "docker push <仓库>/ruilog-web:" + VERSION)
     para(doc, "清单里 IMAGE_PREFIX 填 <仓库>/ruilog-java，TAG 填 " + VERSION + "。")
 
     h2(doc, "4.3 离线导入（只有私网仓库时）")
@@ -655,7 +655,7 @@ def deploy_doc(p: dict, out: Path) -> None:
     h2(doc, "8.4 ES 集群 yellow")
     bullet(doc, "单节点集群副本数必须为 0（SEARCH_REPLICAS=0），否则永远 yellow；3 节点以上设 1。")
     h2(doc, "8.5 升级与回滚")
-    code(doc, "kubectl -n ruilog-managed set image deploy/auth-service auth-service=<仓库>/ruilog-java/backend:<新TAG>\n"
+    code(doc, "kubectl -n ruilog-managed set image deploy/auth-service auth-service=<仓库>/ruilog-backend:<新TAG>\n"
               "kubectl -n ruilog-managed rollout status deploy/auth-service\n"
               "kubectl -n ruilog-managed rollout undo deploy/auth-service   # 回滚")
 
@@ -683,6 +683,12 @@ def deploy_doc(p: dict, out: Path) -> None:
            ["数据库", "GAUSSDB_HOST / PORT / USER / DB / PASSWORD / SSLMODE", "GaussDB 连接（端口一般 8000）"],
            ["数据库", "POLARDB_HOST / PORT / USER / DB / PASSWORD / SSLMODE", "PolarDB PG 连接（5432）"],
            ["数据库", "POLARDB_MYSQL_HOST / PORT / USER / DB / PASSWORD / SSLMODE", "PolarDB MySQL 连接（3306）"],
+           ["数据库", "GAUSSDB_SCHEMA / DB_SCHEMA / POLARDB_SCHEMA", "目标 schema；不填用库默认。public 无建表权限时必须填，启动会核对 current_schema()"],
+           ["数据库", "GAUSSDB_UPSERT_MODE", "auto / native / duplicate / fallback。GaussDB 2.x 无 ON CONFLICT 时 auto 自动走两步法"],
+           ["数据库", "GAUSSDB_RETURNING_MODE", "auto / native / lookup。内核不确定时 auto 按 lookup（先写后查）"],
+           ["数据库", "GAUSSDB_JSON_MODE", "auto / jsonb / json / text。jsonb 不可用时逐档回落，不改已有表结构"],
+           ["数据库", "GAUSSDB_INDEX_MODE", "auto / native / fallback。不支持 CREATE INDEX IF NOT EXISTS 时按定义比对"],
+           ["数据库", "DB_CAPABILITY_PROBE", "auto / off。off 时全部能力按未知处理，走最保守路径"],
            ["数据库", "DB_POOL_MAX / DB_POOL_MIN", "连接池大小"],
            ["Redis", "REDIS_HOST / PORT / DB / PASSWORD", "计数与心跳"],
            ["检索", "SEARCH_URL / USER / PASSWORD / INSECURE", "Elasticsearch 连接"],
@@ -711,7 +717,9 @@ def deploy_doc(p: dict, out: Path) -> None:
     table(doc, ["版本", "日期", "内容"],
           [["0.2.0 / V1.0", "2026-12-11", "Java 版首版交付：8 服务 + 前端、149 端点对齐、三套清单"],
            ["0.2.1 / V1.0", DATE, "配置改为 Nacos 模式、补 nacos 配置模板与启动清单、ActiveMQ/云 Redis 口径对齐、去掉 GaussDB 代理"],
-           ["0.2.1 / V1.0", DATE, "新增 MySQL 方言支持：PolarDB MySQL 5.7/8.0 与 GaussDB 共用一套代码与镜像，按 DB_DIALECT 切换"]],
+           ["0.2.1 / V1.0", "2026-12-13", "新增 MySQL 方言支持：PolarDB MySQL 5.7/8.0 与 GaussDB 共用一套代码与镜像，按 DB_DIALECT 切换"],
+           [f"{VERSION} / V1.0", DATE, "GaussDB 兼容加固：UPSERT 两步法（事务+保存点）、RETURNING 先写后查、JSONB/JSON/TEXT 三档、索引按定义比对、"
+                                       "schema 强校验、初始化分级与 /health/ready 闸门；镜像命名对齐 ruilog-backend / ruilog-web"]],
           [3.6, 3.4, 11.8])
 
     out.parent.mkdir(parents=True, exist_ok=True)
