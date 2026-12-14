@@ -31,6 +31,7 @@ public final class DbDialect {
             "::(?:jsonb|json|int|integer|bigint|smallint|text|date|timestamp(?:\\s+with\\s+time\\s+zone)?"
                     + "|float|double\\s+precision|numeric|boolean|bool)(?:\\[\\])?",
             Pattern.CASE_INSENSITIVE);
+    private static final Pattern JSON_CAST = Pattern.compile("::jsonb", Pattern.CASE_INSENSITIVE);
     private static final Pattern INTERVAL_LITERAL = Pattern.compile("interval\\s+'(\\d+)\\s+(\\w+)'",
             Pattern.CASE_INSENSITIVE);
     private static final Pattern PLUS_INTERVAL = Pattern.compile("\\?\\s*\\+\\s*INTERVAL\\s+(\\d+)\\s+(\\w+)",
@@ -88,6 +89,30 @@ public final class DbDialect {
         return "mysql".equals(dialect());
     }
 
+    /** 三态方言：GaussDB 独立一门，不再并入 PostgreSQL。 */
+    public static DbDialectType dialectType() {
+        return DbDialectType.ofConfig();
+    }
+
+    /**
+     * ON CONFLICT → ON DUPLICATE KEY UPDATE，供 GaussDB「第二档」使用。
+     *
+     * <p>只在现场确认过表约束与更新语义、并通过 {@code GAUSSDB_UPSERT_MODE=duplicate}
+     * 显式开启时才走这条；默认不启用——冲突判定比 ON CONFLICT 宽，多唯一约束的表会出偏差。
+     */
+    public static String toDuplicateKey(String sql) {
+        UpsertStatement up = UpsertStatement.parse(sql);
+        String noop = up.conflictColumns().isEmpty()
+                ? up.argumentIndexes().keySet().iterator().next()
+                : up.conflictColumns().get(0);
+        String s = sql.replaceAll("(?i)\\s+ON\\s+CONFLICT\\s*(?:\\([^)]*\\))?\\s+DO\\s+NOTHING",
+                " ON DUPLICATE KEY UPDATE " + noop + " = " + noop);
+        s = s.replaceAll("(?i)\\s+ON\\s+CONFLICT\\s*\\([^)]*\\)\\s+DO\\s+UPDATE\\s+SET",
+                " ON DUPLICATE KEY UPDATE");
+        s = EXCLUDED.matcher(s).replaceAll("VALUES($1)");
+        return s;
+    }
+
     /** MySQL 下把 PG 方言改写成等价的 MySQL 语句；PG 原样返回。 */
     public static String adapt(String sql) {
         return adapt(sql, isMysql());
@@ -95,7 +120,19 @@ public final class DbDialect {
 
     /** 显式方言版本，供单测在不改环境变量的前提下覆盖两种分支。 */
     public static String adapt(String sql, boolean mysql) {
-        if (sql == null || !mysql) {
+        if (sql == null) {
+            return sql;
+        }
+        if (!mysql) {
+            // JSON 列降级：JSONB 不存在时先把转型换成 ::json（pgjdbc 传 String 不加转型会被
+            // 当成 varchar 拒掉）；TEXT 列则连转型一起去掉
+            String mode = DbCapabilities.jsonMode();
+            if ("json".equalsIgnoreCase(mode)) {
+                return JSON_CAST.matcher(sql).replaceAll("::json");
+            }
+            if ("text".equalsIgnoreCase(mode)) {
+                return JSON_CAST.matcher(sql).replaceAll("");
+            }
             return sql;
         }
         String s = sql;

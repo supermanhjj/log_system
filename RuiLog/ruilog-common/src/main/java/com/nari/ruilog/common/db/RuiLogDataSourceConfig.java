@@ -33,10 +33,17 @@ import com.zaxxer.hikari.HikariDataSource;
 @Configuration
 public class RuiLogDataSourceConfig {
 
+    private static final org.slf4j.Logger log =
+            org.slf4j.LoggerFactory.getLogger(RuiLogDataSourceConfig.class);
+    private static final java.util.regex.Pattern SCHEMA =
+            java.util.regex.Pattern.compile("[A-Za-z_][A-Za-z0-9_$]{0,62}");
+
     @Bean
     public DataSource dataSource(@Value("${ruilog.service-name:ruilog}") String serviceName) {
         HikariDataSource ds = new HikariDataSource();
-        ds.setJdbcUrl(buildJdbcUrl(serviceName));
+        String url = buildJdbcUrl(serviceName);
+        checkDriverConsistency(serviceName, url);
+        ds.setJdbcUrl(url);
         ds.setUsername(username(serviceName));
         ds.setPassword(password(serviceName));
         ds.setMaximumPoolSize(intEnv("DB_POOL_MAX", 10));
@@ -44,7 +51,82 @@ public class RuiLogDataSourceConfig {
         ds.setConnectionTimeout(intEnv("RUILOG_DB_CONNECT_TIMEOUT_MS", 5_000));
         ds.setValidationTimeout(3_000);
         ds.setPoolName("ruilog-" + serviceName);
+        verifySchema(ds);
+        DbCapabilities.ensure(ds);
         return ds;
+    }
+
+    /**
+     * 连上以后核对 current_schema()：配了不等于生效，等于白配。
+     *
+     * <p>只有显式配置了 schema 才强校验——原生 PG 不配就老老实实用库默认 schema，
+     * 不能被这里强行要求成 public；校验查不出结果（权限/只读代理）直接失败，不放过。
+     */
+    private static void verifySchema(DataSource ds) {
+        if (DbDialect.isMysql()) {
+            return;
+        }
+        boolean configured = firstNonBlank(
+                Config.get(pgFlavor().toUpperCase(java.util.Locale.ROOT) + "_SCHEMA"),
+                Config.get("DB_SCHEMA"),
+                Config.get("GAUSSDB_SCHEMA")) != null;
+        if (!configured) {
+            return;
+        }
+        String want = schemaName();
+        String sql = "SELECT current_schema()";
+        String actual;
+        try (java.sql.Connection con = ds.getConnection();
+             java.sql.Statement st = con.createStatement();
+             java.sql.ResultSet rs = st.executeQuery(sql)) {
+            actual = rs.next() ? rs.getString(1) : null;
+        } catch (java.sql.SQLException ex) {
+            throw new IllegalStateException("schema 校验失败（无法读取 current_schema）: " + ex.getMessage(), ex);
+        }
+        if (actual == null) {
+            throw new IllegalStateException("schema 校验失败：current_schema() 返回空，配置值为 " + want);
+        }
+        if (!want.equalsIgnoreCase(actual)) {
+            throw new IllegalStateException("current_schema=" + actual + " 与配置 " + want
+                    + " 不一致：检查 DB_SCHEMA/" + pgFlavor().toUpperCase(java.util.Locale.ROOT)
+                    + "_SCHEMA 是否进了容器 env，或 JDBC URL 覆盖串里是否漏了 currentSchema");
+        }
+    }
+
+    /**
+     * 驱动与 URL 一致性：现场最常见的坑就是 URL 是 GaussDB（postgres 协议）却装了 MySQL 驱动，
+     * 或 DB_FLAVOR=gaussdb 但 Nacos 里的 URL 指向 mysql。这里在启动即失败，不等连库才报错。
+     */
+    private static void checkDriverConsistency(String service, String url) {
+        String lower = url.toLowerCase(java.util.Locale.ROOT);
+        String flavor = Config.get("DB_FLAVOR", "");
+        String dialect = Config.get("DB_DIALECT", "");
+        boolean urlMysql = lower.startsWith("jdbc:mysql:");
+        boolean urlPg = lower.startsWith("jdbc:postgresql:");
+        if (!urlMysql && !urlPg) {
+            throw new IllegalStateException("无法识别的 JDBC URL 协议：" + redact(url));
+        }
+        boolean flavorGauss = "gaussdb".equalsIgnoreCase(flavor);
+        if ((urlMysql && flavorGauss) || (urlPg && "mysql".equalsIgnoreCase(dialect))) {
+            throw new IllegalStateException("驱动配置冲突：DB_FLAVOR=" + flavor + " / DB_DIALECT=" + dialect
+                    + " 与 JDBC URL 协议不一致（" + redact(url) + "），请核对 Nacos 与容器环境变量");
+        }
+        String driver = urlMysql ? "com.mysql.cj.jdbc.Driver" : "org.postgresql.Driver";
+        try {
+            Class.forName(driver);
+        } catch (ClassNotFoundException ex) {
+            throw new IllegalStateException("缺少 JDBC 驱动 " + driver + "，URL=" + redact(url)
+                    + "，请检查镜像内是否打入对应驱动 jar", ex);
+        }
+        log.info("数据源就绪 service={} flavor={} dialect={} url={} schema={}",
+                service, flavor.isEmpty() ? "-" : flavor,
+                dialect.isEmpty() ? DbDialect.dialectType().name().toLowerCase(java.util.Locale.ROOT) : dialect,
+                redact(url), urlMysql ? "-" : schemaName());
+    }
+
+    /** 日志里不留口令：去掉 URL 中的 password=/pwd=。 */
+    private static String redact(String url) {
+        return url.replaceAll("(?i)(password|pwd)=[^&]*", "$1=***");
     }
 
     /** 覆盖 Spring Boot 默认 JdbcTemplate，让所有服务自动走双方言改写。 */
@@ -83,9 +165,27 @@ public class RuiLogDataSourceConfig {
             }
         }
         if ("gaussdb".equals(flavor)) {
-            params.add("currentSchema=public");
+            params.add("currentSchema=" + schemaName());
         }
         return "jdbc:postgresql://" + host + ":" + port + "/" + db + "?" + String.join("&", params);
+    }
+
+    /**
+     * 目标 schema：现场库里 public 常常不给建表权限，必须能换成业务自己的 schema。
+     *
+     * <p>取值优先级 {@code <FLAVOR>_SCHEMA} → {@code DB_SCHEMA} → public；
+     * 只接受合法标识符，避免拼进 URL 后变成注入面。
+     */
+    static String schemaName() {
+        String raw = firstNonBlank(
+                Config.get(pgFlavor().toUpperCase(java.util.Locale.ROOT) + "_SCHEMA"),
+                Config.get("DB_SCHEMA"),
+                Config.get("GAUSSDB_SCHEMA"));
+        String schema = raw == null ? "public" : raw.trim();
+        if (!SCHEMA.matcher(schema).matches()) {
+            throw new IllegalArgumentException("schema 名称非法（只允许字母数字下划线，且不以数字开头）：" + schema);
+        }
+        return schema;
     }
 
     private static String mysqlUrl(String service) {

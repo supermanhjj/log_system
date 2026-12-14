@@ -3,6 +3,11 @@
 -- 执行顺序：先建库与账号，再用该账号连库执行本脚本；脚本只建结构，不含数据。
 -- 重复执行安全：所有表为 CREATE TABLE IF NOT EXISTS 语义由业务侧兜底，如平台已启动过，
 -- 本脚本会因对象已存在而报错，属正常现象，可只执行缺失部分。
+--
+-- 目标 schema：本脚本所有对象都不带 schema 前缀，建在下面的 search_path 首选 schema 里。
+-- GaussDB 现场通常没有 public 建表权限，执行前把下面这行改成业务 schema（与 DB_SCHEMA 保持一致）：
+--   SET search_path TO ruilog;
+SET search_path TO public;
 
 --
 -- PostgreSQL database dump
@@ -19,7 +24,7 @@
 -- Name: agent_commands; Type: TABLE; Schema: public; Owner: -
 --
 
-CREATE TABLE public.agent_commands (
+CREATE TABLE agent_commands (
     id integer NOT NULL,
     tenant_id text DEFAULT 'i6000'::text NOT NULL,
     hostname text NOT NULL,
@@ -38,7 +43,7 @@ CREATE TABLE public.agent_commands (
 -- Name: agent_commands_id_seq; Type: SEQUENCE; Schema: public; Owner: -
 --
 
-CREATE SEQUENCE public.agent_commands_id_seq
+CREATE SEQUENCE agent_commands_id_seq
     AS integer
     START WITH 1
     INCREMENT BY 1
@@ -51,14 +56,14 @@ CREATE SEQUENCE public.agent_commands_id_seq
 -- Name: agent_commands_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
 --
 
-ALTER SEQUENCE public.agent_commands_id_seq OWNED BY public.agent_commands.id;
+ALTER SEQUENCE agent_commands_id_seq OWNED BY agent_commands.id;
 
 
 --
 -- Name: agent_upgrade_tasks; Type: TABLE; Schema: public; Owner: -
 --
 
-CREATE TABLE public.agent_upgrade_tasks (
+CREATE TABLE agent_upgrade_tasks (
     id integer NOT NULL,
     tenant_id text DEFAULT 'i6000'::text NOT NULL,
     target_version text NOT NULL,
@@ -75,7 +80,7 @@ CREATE TABLE public.agent_upgrade_tasks (
 -- Name: agent_upgrade_tasks_id_seq; Type: SEQUENCE; Schema: public; Owner: -
 --
 
-CREATE SEQUENCE public.agent_upgrade_tasks_id_seq
+CREATE SEQUENCE agent_upgrade_tasks_id_seq
     AS integer
     START WITH 1
     INCREMENT BY 1
@@ -88,14 +93,14 @@ CREATE SEQUENCE public.agent_upgrade_tasks_id_seq
 -- Name: agent_upgrade_tasks_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
 --
 
-ALTER SEQUENCE public.agent_upgrade_tasks_id_seq OWNED BY public.agent_upgrade_tasks.id;
+ALTER SEQUENCE agent_upgrade_tasks_id_seq OWNED BY agent_upgrade_tasks.id;
 
 
 --
 -- Name: agents; Type: TABLE; Schema: public; Owner: -
 --
 
-CREATE TABLE public.agents (
+CREATE TABLE agents (
     id integer NOT NULL,
     tenant_id text DEFAULT 'i6000'::text NOT NULL,
     hostname text NOT NULL,
@@ -125,7 +130,7 @@ CREATE TABLE public.agents (
 -- Name: agents_id_seq; Type: SEQUENCE; Schema: public; Owner: -
 --
 
-CREATE SEQUENCE public.agents_id_seq
+CREATE SEQUENCE agents_id_seq
     AS integer
     START WITH 1
     INCREMENT BY 1
@@ -138,14 +143,14 @@ CREATE SEQUENCE public.agents_id_seq
 -- Name: agents_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
 --
 
-ALTER SEQUENCE public.agents_id_seq OWNED BY public.agents.id;
+ALTER SEQUENCE agents_id_seq OWNED BY agents.id;
 
 
 --
 -- Name: ai_capabilities; Type: TABLE; Schema: public; Owner: -
 --
 
-CREATE TABLE public.ai_capabilities (
+CREATE TABLE ai_capabilities (
     tenant_id text DEFAULT 'i6000'::text NOT NULL,
     cap_key text NOT NULL,
     name text NOT NULL,
@@ -163,7 +168,7 @@ CREATE TABLE public.ai_capabilities (
 -- Name: ai_grammar_rules; Type: TABLE; Schema: public; Owner: -
 --
 
-CREATE TABLE public.ai_grammar_rules (
+CREATE TABLE ai_grammar_rules (
     id integer NOT NULL,
     tenant_id text DEFAULT 'i6000'::text NOT NULL,
     category text NOT NULL,
@@ -180,7 +185,7 @@ CREATE TABLE public.ai_grammar_rules (
 -- Name: ai_grammar_rules_id_seq; Type: SEQUENCE; Schema: public; Owner: -
 --
 
-CREATE SEQUENCE public.ai_grammar_rules_id_seq
+CREATE SEQUENCE ai_grammar_rules_id_seq
     AS integer
     START WITH 1
     INCREMENT BY 1
@@ -193,14 +198,14 @@ CREATE SEQUENCE public.ai_grammar_rules_id_seq
 -- Name: ai_grammar_rules_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
 --
 
-ALTER SEQUENCE public.ai_grammar_rules_id_seq OWNED BY public.ai_grammar_rules.id;
+ALTER SEQUENCE ai_grammar_rules_id_seq OWNED BY ai_grammar_rules.id;
 
 
 --
 -- Name: ai_model_providers; Type: TABLE; Schema: public; Owner: -
 --
 
-CREATE TABLE public.ai_model_providers (
+CREATE TABLE ai_model_providers (
     id integer NOT NULL,
     tenant_id text DEFAULT 'i6000'::text NOT NULL,
     name text NOT NULL,
@@ -226,7 +231,7 @@ CREATE TABLE public.ai_model_providers (
 -- Name: ai_model_providers_id_seq; Type: SEQUENCE; Schema: public; Owner: -
 --
 
-CREATE SEQUENCE public.ai_model_providers_id_seq
+CREATE SEQUENCE ai_model_providers_id_seq
     AS integer
     START WITH 1
     INCREMENT BY 1
@@ -239,14 +244,14 @@ CREATE SEQUENCE public.ai_model_providers_id_seq
 -- Name: ai_model_providers_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
 --
 
-ALTER SEQUENCE public.ai_model_providers_id_seq OWNED BY public.ai_model_providers.id;
+ALTER SEQUENCE ai_model_providers_id_seq OWNED BY ai_model_providers.id;
 
 
 --
 -- Name: alarm_event_states; Type: TABLE; Schema: public; Owner: -
 --
 
-CREATE TABLE public.alarm_event_states (
+CREATE TABLE alarm_event_states (
     tenant text DEFAULT 'default'::text NOT NULL,
     event_id text NOT NULL,
     status text DEFAULT '告警中'::text NOT NULL,
@@ -260,7 +265,7 @@ CREATE TABLE public.alarm_event_states (
 -- Name: alarm_rule_templates; Type: TABLE; Schema: public; Owner: -
 --
 
-CREATE TABLE public.alarm_rule_templates (
+CREATE TABLE alarm_rule_templates (
     id integer NOT NULL,
     name text NOT NULL,
     category text DEFAULT '通用'::text NOT NULL,
@@ -287,7 +292,7 @@ CREATE TABLE public.alarm_rule_templates (
 -- Name: alarm_rule_templates_id_seq; Type: SEQUENCE; Schema: public; Owner: -
 --
 
-CREATE SEQUENCE public.alarm_rule_templates_id_seq
+CREATE SEQUENCE alarm_rule_templates_id_seq
     AS integer
     START WITH 1
     INCREMENT BY 1
@@ -300,14 +305,14 @@ CREATE SEQUENCE public.alarm_rule_templates_id_seq
 -- Name: alarm_rule_templates_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
 --
 
-ALTER SEQUENCE public.alarm_rule_templates_id_seq OWNED BY public.alarm_rule_templates.id;
+ALTER SEQUENCE alarm_rule_templates_id_seq OWNED BY alarm_rule_templates.id;
 
 
 --
 -- Name: alarm_rules; Type: TABLE; Schema: public; Owner: -
 --
 
-CREATE TABLE public.alarm_rules (
+CREATE TABLE alarm_rules (
     id integer NOT NULL,
     tenant text DEFAULT 'default'::text NOT NULL,
     name text NOT NULL,
@@ -332,7 +337,7 @@ CREATE TABLE public.alarm_rules (
 -- Name: alarm_rules_id_seq; Type: SEQUENCE; Schema: public; Owner: -
 --
 
-CREATE SEQUENCE public.alarm_rules_id_seq
+CREATE SEQUENCE alarm_rules_id_seq
     AS integer
     START WITH 1
     INCREMENT BY 1
@@ -345,14 +350,14 @@ CREATE SEQUENCE public.alarm_rules_id_seq
 -- Name: alarm_rules_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
 --
 
-ALTER SEQUENCE public.alarm_rules_id_seq OWNED BY public.alarm_rules.id;
+ALTER SEQUENCE alarm_rules_id_seq OWNED BY alarm_rules.id;
 
 
 --
 -- Name: audit_log; Type: TABLE; Schema: public; Owner: -
 --
 
-CREATE TABLE public.audit_log (
+CREATE TABLE audit_log (
     id bigint NOT NULL,
     tenant_id integer,
     user_id integer,
@@ -371,7 +376,7 @@ CREATE TABLE public.audit_log (
 -- Name: audit_log_id_seq; Type: SEQUENCE; Schema: public; Owner: -
 --
 
-CREATE SEQUENCE public.audit_log_id_seq
+CREATE SEQUENCE audit_log_id_seq
     START WITH 1
     INCREMENT BY 1
     NO MINVALUE
@@ -383,14 +388,14 @@ CREATE SEQUENCE public.audit_log_id_seq
 -- Name: audit_log_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
 --
 
-ALTER SEQUENCE public.audit_log_id_seq OWNED BY public.audit_log.id;
+ALTER SEQUENCE audit_log_id_seq OWNED BY audit_log.id;
 
 
 --
 -- Name: dashboards; Type: TABLE; Schema: public; Owner: -
 --
 
-CREATE TABLE public.dashboards (
+CREATE TABLE dashboards (
     id integer NOT NULL,
     tenant text DEFAULT 'default'::text NOT NULL,
     name text NOT NULL,
@@ -408,7 +413,7 @@ CREATE TABLE public.dashboards (
 -- Name: dashboards_id_seq; Type: SEQUENCE; Schema: public; Owner: -
 --
 
-CREATE SEQUENCE public.dashboards_id_seq
+CREATE SEQUENCE dashboards_id_seq
     AS integer
     START WITH 1
     INCREMENT BY 1
@@ -421,14 +426,14 @@ CREATE SEQUENCE public.dashboards_id_seq
 -- Name: dashboards_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
 --
 
-ALTER SEQUENCE public.dashboards_id_seq OWNED BY public.dashboards.id;
+ALTER SEQUENCE dashboards_id_seq OWNED BY dashboards.id;
 
 
 --
 -- Name: data_sources; Type: TABLE; Schema: public; Owner: -
 --
 
-CREATE TABLE public.data_sources (
+CREATE TABLE data_sources (
     id integer NOT NULL,
     tenant text DEFAULT 'default'::text NOT NULL,
     source_key text NOT NULL,
@@ -457,7 +462,7 @@ CREATE TABLE public.data_sources (
 -- Name: data_sources_id_seq; Type: SEQUENCE; Schema: public; Owner: -
 --
 
-CREATE SEQUENCE public.data_sources_id_seq
+CREATE SEQUENCE data_sources_id_seq
     AS integer
     START WITH 1
     INCREMENT BY 1
@@ -470,14 +475,14 @@ CREATE SEQUENCE public.data_sources_id_seq
 -- Name: data_sources_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
 --
 
-ALTER SEQUENCE public.data_sources_id_seq OWNED BY public.data_sources.id;
+ALTER SEQUENCE data_sources_id_seq OWNED BY data_sources.id;
 
 
 --
 -- Name: hosts; Type: TABLE; Schema: public; Owner: -
 --
 
-CREATE TABLE public.hosts (
+CREATE TABLE hosts (
     host text NOT NULL,
     tenant text NOT NULL,
     env text DEFAULT 'prod'::text NOT NULL,
@@ -491,7 +496,7 @@ CREATE TABLE public.hosts (
 -- Name: ingest_security_audit; Type: TABLE; Schema: public; Owner: -
 --
 
-CREATE TABLE public.ingest_security_audit (
+CREATE TABLE ingest_security_audit (
     id integer NOT NULL,
     ts timestamp with time zone DEFAULT now() NOT NULL,
     collector_code text DEFAULT ''::text NOT NULL,
@@ -509,7 +514,7 @@ CREATE TABLE public.ingest_security_audit (
 -- Name: ingest_security_audit_id_seq; Type: SEQUENCE; Schema: public; Owner: -
 --
 
-CREATE SEQUENCE public.ingest_security_audit_id_seq
+CREATE SEQUENCE ingest_security_audit_id_seq
     AS integer
     START WITH 1
     INCREMENT BY 1
@@ -522,14 +527,14 @@ CREATE SEQUENCE public.ingest_security_audit_id_seq
 -- Name: ingest_security_audit_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
 --
 
-ALTER SEQUENCE public.ingest_security_audit_id_seq OWNED BY public.ingest_security_audit.id;
+ALTER SEQUENCE ingest_security_audit_id_seq OWNED BY ingest_security_audit.id;
 
 
 --
 -- Name: ingest_settings; Type: TABLE; Schema: public; Owner: -
 --
 
-CREATE TABLE public.ingest_settings (
+CREATE TABLE ingest_settings (
     key text NOT NULL,
     value jsonb NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL
@@ -540,7 +545,7 @@ CREATE TABLE public.ingest_settings (
 -- Name: log_collectors; Type: TABLE; Schema: public; Owner: -
 --
 
-CREATE TABLE public.log_collectors (
+CREATE TABLE log_collectors (
     id integer NOT NULL,
     code text NOT NULL,
     name text DEFAULT ''::text NOT NULL,
@@ -555,7 +560,7 @@ CREATE TABLE public.log_collectors (
 -- Name: log_collectors_id_seq; Type: SEQUENCE; Schema: public; Owner: -
 --
 
-CREATE SEQUENCE public.log_collectors_id_seq
+CREATE SEQUENCE log_collectors_id_seq
     AS integer
     START WITH 1
     INCREMENT BY 1
@@ -568,14 +573,14 @@ CREATE SEQUENCE public.log_collectors_id_seq
 -- Name: log_collectors_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
 --
 
-ALTER SEQUENCE public.log_collectors_id_seq OWNED BY public.log_collectors.id;
+ALTER SEQUENCE log_collectors_id_seq OWNED BY log_collectors.id;
 
 
 --
 -- Name: log_parsers; Type: TABLE; Schema: public; Owner: -
 --
 
-CREATE TABLE public.log_parsers (
+CREATE TABLE log_parsers (
     id integer NOT NULL,
     code text NOT NULL,
     name text NOT NULL,
@@ -592,7 +597,7 @@ CREATE TABLE public.log_parsers (
 -- Name: log_parsers_id_seq; Type: SEQUENCE; Schema: public; Owner: -
 --
 
-CREATE SEQUENCE public.log_parsers_id_seq
+CREATE SEQUENCE log_parsers_id_seq
     AS integer
     START WITH 1
     INCREMENT BY 1
@@ -605,14 +610,14 @@ CREATE SEQUENCE public.log_parsers_id_seq
 -- Name: log_parsers_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
 --
 
-ALTER SEQUENCE public.log_parsers_id_seq OWNED BY public.log_parsers.id;
+ALTER SEQUENCE log_parsers_id_seq OWNED BY log_parsers.id;
 
 
 --
 -- Name: log_pipelines; Type: TABLE; Schema: public; Owner: -
 --
 
-CREATE TABLE public.log_pipelines (
+CREATE TABLE log_pipelines (
     id integer NOT NULL,
     code text NOT NULL,
     name text NOT NULL,
@@ -631,7 +636,7 @@ CREATE TABLE public.log_pipelines (
 -- Name: log_pipelines_id_seq; Type: SEQUENCE; Schema: public; Owner: -
 --
 
-CREATE SEQUENCE public.log_pipelines_id_seq
+CREATE SEQUENCE log_pipelines_id_seq
     AS integer
     START WITH 1
     INCREMENT BY 1
@@ -644,14 +649,14 @@ CREATE SEQUENCE public.log_pipelines_id_seq
 -- Name: log_pipelines_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
 --
 
-ALTER SEQUENCE public.log_pipelines_id_seq OWNED BY public.log_pipelines.id;
+ALTER SEQUENCE log_pipelines_id_seq OWNED BY log_pipelines.id;
 
 
 --
 -- Name: namespace_tenant; Type: TABLE; Schema: public; Owner: -
 --
 
-CREATE TABLE public.namespace_tenant (
+CREATE TABLE namespace_tenant (
     namespace text NOT NULL,
     tenant text NOT NULL,
     note text DEFAULT ''::text NOT NULL,
@@ -663,7 +668,7 @@ CREATE TABLE public.namespace_tenant (
 -- Name: permissions; Type: TABLE; Schema: public; Owner: -
 --
 
-CREATE TABLE public.permissions (
+CREATE TABLE permissions (
     id integer NOT NULL,
     role_key text NOT NULL,
     resource text NOT NULL,
@@ -675,7 +680,7 @@ CREATE TABLE public.permissions (
 -- Name: permissions_id_seq; Type: SEQUENCE; Schema: public; Owner: -
 --
 
-CREATE SEQUENCE public.permissions_id_seq
+CREATE SEQUENCE permissions_id_seq
     AS integer
     START WITH 1
     INCREMENT BY 1
@@ -688,14 +693,14 @@ CREATE SEQUENCE public.permissions_id_seq
 -- Name: permissions_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
 --
 
-ALTER SEQUENCE public.permissions_id_seq OWNED BY public.permissions.id;
+ALTER SEQUENCE permissions_id_seq OWNED BY permissions.id;
 
 
 --
 -- Name: roles; Type: TABLE; Schema: public; Owner: -
 --
 
-CREATE TABLE public.roles (
+CREATE TABLE roles (
     key text NOT NULL,
     name text NOT NULL,
     scope_desc text DEFAULT ''::text NOT NULL,
@@ -709,7 +714,7 @@ CREATE TABLE public.roles (
 -- Name: saved_views; Type: TABLE; Schema: public; Owner: -
 --
 
-CREATE TABLE public.saved_views (
+CREATE TABLE saved_views (
     id integer NOT NULL,
     tenant_id text NOT NULL,
     owner text NOT NULL,
@@ -724,7 +729,7 @@ CREATE TABLE public.saved_views (
 -- Name: saved_views_id_seq; Type: SEQUENCE; Schema: public; Owner: -
 --
 
-CREATE SEQUENCE public.saved_views_id_seq
+CREATE SEQUENCE saved_views_id_seq
     AS integer
     START WITH 1
     INCREMENT BY 1
@@ -737,14 +742,14 @@ CREATE SEQUENCE public.saved_views_id_seq
 -- Name: saved_views_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
 --
 
-ALTER SEQUENCE public.saved_views_id_seq OWNED BY public.saved_views.id;
+ALTER SEQUENCE saved_views_id_seq OWNED BY saved_views.id;
 
 
 --
 -- Name: storage_config; Type: TABLE; Schema: public; Owner: -
 --
 
-CREATE TABLE public.storage_config (
+CREATE TABLE storage_config (
     id smallint DEFAULT 1 NOT NULL,
     retain_days integer DEFAULT 30 NOT NULL,
     roll_threshold integer DEFAULT 80 NOT NULL,
@@ -760,7 +765,7 @@ CREATE TABLE public.storage_config (
 -- Name: storage_snapshots; Type: TABLE; Schema: public; Owner: -
 --
 
-CREATE TABLE public.storage_snapshots (
+CREATE TABLE storage_snapshots (
     snap_date date NOT NULL,
     scope text DEFAULT 'all'::text NOT NULL,
     used_bytes bigint DEFAULT 0 NOT NULL,
@@ -774,7 +779,7 @@ CREATE TABLE public.storage_snapshots (
 -- Name: system_params; Type: TABLE; Schema: public; Owner: -
 --
 
-CREATE TABLE public.system_params (
+CREATE TABLE system_params (
     pkey text NOT NULL,
     pvalue text DEFAULT ''::text NOT NULL,
     ptype text DEFAULT 'string'::text NOT NULL,
@@ -789,7 +794,7 @@ CREATE TABLE public.system_params (
 -- Name: tenant_quotas; Type: TABLE; Schema: public; Owner: -
 --
 
-CREATE TABLE public.tenant_quotas (
+CREATE TABLE tenant_quotas (
     tenant_code text NOT NULL,
     quota_gb integer DEFAULT 0 NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL
@@ -800,7 +805,7 @@ CREATE TABLE public.tenant_quotas (
 -- Name: tenants; Type: TABLE; Schema: public; Owner: -
 --
 
-CREATE TABLE public.tenants (
+CREATE TABLE tenants (
     id integer NOT NULL,
     code text NOT NULL,
     name text NOT NULL,
@@ -813,7 +818,7 @@ CREATE TABLE public.tenants (
 -- Name: tenants_id_seq; Type: SEQUENCE; Schema: public; Owner: -
 --
 
-CREATE SEQUENCE public.tenants_id_seq
+CREATE SEQUENCE tenants_id_seq
     AS integer
     START WITH 1
     INCREMENT BY 1
@@ -826,14 +831,14 @@ CREATE SEQUENCE public.tenants_id_seq
 -- Name: tenants_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
 --
 
-ALTER SEQUENCE public.tenants_id_seq OWNED BY public.tenants.id;
+ALTER SEQUENCE tenants_id_seq OWNED BY tenants.id;
 
 
 --
 -- Name: users; Type: TABLE; Schema: public; Owner: -
 --
 
-CREATE TABLE public.users (
+CREATE TABLE users (
     id integer NOT NULL,
     tenant_id integer NOT NULL,
     account text NOT NULL,
@@ -855,7 +860,7 @@ CREATE TABLE public.users (
 -- Name: users_id_seq; Type: SEQUENCE; Schema: public; Owner: -
 --
 
-CREATE SEQUENCE public.users_id_seq
+CREATE SEQUENCE users_id_seq
     AS integer
     START WITH 1
     INCREMENT BY 1
@@ -868,140 +873,140 @@ CREATE SEQUENCE public.users_id_seq
 -- Name: users_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
 --
 
-ALTER SEQUENCE public.users_id_seq OWNED BY public.users.id;
+ALTER SEQUENCE users_id_seq OWNED BY users.id;
 
 
 --
 -- Name: agent_commands id; Type: DEFAULT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.agent_commands ALTER COLUMN id SET DEFAULT nextval('public.agent_commands_id_seq'::regclass);
+ALTER TABLE ONLY agent_commands ALTER COLUMN id SET DEFAULT nextval('agent_commands_id_seq'::regclass);
 
 
 --
 -- Name: agent_upgrade_tasks id; Type: DEFAULT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.agent_upgrade_tasks ALTER COLUMN id SET DEFAULT nextval('public.agent_upgrade_tasks_id_seq'::regclass);
+ALTER TABLE ONLY agent_upgrade_tasks ALTER COLUMN id SET DEFAULT nextval('agent_upgrade_tasks_id_seq'::regclass);
 
 
 --
 -- Name: agents id; Type: DEFAULT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.agents ALTER COLUMN id SET DEFAULT nextval('public.agents_id_seq'::regclass);
+ALTER TABLE ONLY agents ALTER COLUMN id SET DEFAULT nextval('agents_id_seq'::regclass);
 
 
 --
 -- Name: ai_grammar_rules id; Type: DEFAULT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.ai_grammar_rules ALTER COLUMN id SET DEFAULT nextval('public.ai_grammar_rules_id_seq'::regclass);
+ALTER TABLE ONLY ai_grammar_rules ALTER COLUMN id SET DEFAULT nextval('ai_grammar_rules_id_seq'::regclass);
 
 
 --
 -- Name: ai_model_providers id; Type: DEFAULT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.ai_model_providers ALTER COLUMN id SET DEFAULT nextval('public.ai_model_providers_id_seq'::regclass);
+ALTER TABLE ONLY ai_model_providers ALTER COLUMN id SET DEFAULT nextval('ai_model_providers_id_seq'::regclass);
 
 
 --
 -- Name: alarm_rule_templates id; Type: DEFAULT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.alarm_rule_templates ALTER COLUMN id SET DEFAULT nextval('public.alarm_rule_templates_id_seq'::regclass);
+ALTER TABLE ONLY alarm_rule_templates ALTER COLUMN id SET DEFAULT nextval('alarm_rule_templates_id_seq'::regclass);
 
 
 --
 -- Name: alarm_rules id; Type: DEFAULT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.alarm_rules ALTER COLUMN id SET DEFAULT nextval('public.alarm_rules_id_seq'::regclass);
+ALTER TABLE ONLY alarm_rules ALTER COLUMN id SET DEFAULT nextval('alarm_rules_id_seq'::regclass);
 
 
 --
 -- Name: audit_log id; Type: DEFAULT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.audit_log ALTER COLUMN id SET DEFAULT nextval('public.audit_log_id_seq'::regclass);
+ALTER TABLE ONLY audit_log ALTER COLUMN id SET DEFAULT nextval('audit_log_id_seq'::regclass);
 
 
 --
 -- Name: dashboards id; Type: DEFAULT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.dashboards ALTER COLUMN id SET DEFAULT nextval('public.dashboards_id_seq'::regclass);
+ALTER TABLE ONLY dashboards ALTER COLUMN id SET DEFAULT nextval('dashboards_id_seq'::regclass);
 
 
 --
 -- Name: data_sources id; Type: DEFAULT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.data_sources ALTER COLUMN id SET DEFAULT nextval('public.data_sources_id_seq'::regclass);
+ALTER TABLE ONLY data_sources ALTER COLUMN id SET DEFAULT nextval('data_sources_id_seq'::regclass);
 
 
 --
 -- Name: ingest_security_audit id; Type: DEFAULT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.ingest_security_audit ALTER COLUMN id SET DEFAULT nextval('public.ingest_security_audit_id_seq'::regclass);
+ALTER TABLE ONLY ingest_security_audit ALTER COLUMN id SET DEFAULT nextval('ingest_security_audit_id_seq'::regclass);
 
 
 --
 -- Name: log_collectors id; Type: DEFAULT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.log_collectors ALTER COLUMN id SET DEFAULT nextval('public.log_collectors_id_seq'::regclass);
+ALTER TABLE ONLY log_collectors ALTER COLUMN id SET DEFAULT nextval('log_collectors_id_seq'::regclass);
 
 
 --
 -- Name: log_parsers id; Type: DEFAULT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.log_parsers ALTER COLUMN id SET DEFAULT nextval('public.log_parsers_id_seq'::regclass);
+ALTER TABLE ONLY log_parsers ALTER COLUMN id SET DEFAULT nextval('log_parsers_id_seq'::regclass);
 
 
 --
 -- Name: log_pipelines id; Type: DEFAULT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.log_pipelines ALTER COLUMN id SET DEFAULT nextval('public.log_pipelines_id_seq'::regclass);
+ALTER TABLE ONLY log_pipelines ALTER COLUMN id SET DEFAULT nextval('log_pipelines_id_seq'::regclass);
 
 
 --
 -- Name: permissions id; Type: DEFAULT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.permissions ALTER COLUMN id SET DEFAULT nextval('public.permissions_id_seq'::regclass);
+ALTER TABLE ONLY permissions ALTER COLUMN id SET DEFAULT nextval('permissions_id_seq'::regclass);
 
 
 --
 -- Name: saved_views id; Type: DEFAULT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.saved_views ALTER COLUMN id SET DEFAULT nextval('public.saved_views_id_seq'::regclass);
+ALTER TABLE ONLY saved_views ALTER COLUMN id SET DEFAULT nextval('saved_views_id_seq'::regclass);
 
 
 --
 -- Name: tenants id; Type: DEFAULT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.tenants ALTER COLUMN id SET DEFAULT nextval('public.tenants_id_seq'::regclass);
+ALTER TABLE ONLY tenants ALTER COLUMN id SET DEFAULT nextval('tenants_id_seq'::regclass);
 
 
 --
 -- Name: users id; Type: DEFAULT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.users ALTER COLUMN id SET DEFAULT nextval('public.users_id_seq'::regclass);
+ALTER TABLE ONLY users ALTER COLUMN id SET DEFAULT nextval('users_id_seq'::regclass);
 
 
 --
 -- Name: agent_commands agent_commands_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.agent_commands
+ALTER TABLE ONLY agent_commands
     ADD CONSTRAINT agent_commands_pkey PRIMARY KEY (id);
 
 
@@ -1009,7 +1014,7 @@ ALTER TABLE ONLY public.agent_commands
 -- Name: agent_upgrade_tasks agent_upgrade_tasks_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.agent_upgrade_tasks
+ALTER TABLE ONLY agent_upgrade_tasks
     ADD CONSTRAINT agent_upgrade_tasks_pkey PRIMARY KEY (id);
 
 
@@ -1017,7 +1022,7 @@ ALTER TABLE ONLY public.agent_upgrade_tasks
 -- Name: agents agents_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.agents
+ALTER TABLE ONLY agents
     ADD CONSTRAINT agents_pkey PRIMARY KEY (id);
 
 
@@ -1025,7 +1030,7 @@ ALTER TABLE ONLY public.agents
 -- Name: ai_grammar_rules ai_grammar_rules_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.ai_grammar_rules
+ALTER TABLE ONLY ai_grammar_rules
     ADD CONSTRAINT ai_grammar_rules_pkey PRIMARY KEY (id);
 
 
@@ -1033,7 +1038,7 @@ ALTER TABLE ONLY public.ai_grammar_rules
 -- Name: ai_model_providers ai_model_providers_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.ai_model_providers
+ALTER TABLE ONLY ai_model_providers
     ADD CONSTRAINT ai_model_providers_pkey PRIMARY KEY (id);
 
 
@@ -1041,7 +1046,7 @@ ALTER TABLE ONLY public.ai_model_providers
 -- Name: alarm_event_states alarm_event_states_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.alarm_event_states
+ALTER TABLE ONLY alarm_event_states
     ADD CONSTRAINT alarm_event_states_pkey PRIMARY KEY (tenant, event_id);
 
 
@@ -1049,7 +1054,7 @@ ALTER TABLE ONLY public.alarm_event_states
 -- Name: alarm_rule_templates alarm_rule_templates_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.alarm_rule_templates
+ALTER TABLE ONLY alarm_rule_templates
     ADD CONSTRAINT alarm_rule_templates_pkey PRIMARY KEY (id);
 
 
@@ -1057,7 +1062,7 @@ ALTER TABLE ONLY public.alarm_rule_templates
 -- Name: alarm_rules alarm_rules_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.alarm_rules
+ALTER TABLE ONLY alarm_rules
     ADD CONSTRAINT alarm_rules_pkey PRIMARY KEY (id);
 
 
@@ -1065,7 +1070,7 @@ ALTER TABLE ONLY public.alarm_rules
 -- Name: audit_log audit_log_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.audit_log
+ALTER TABLE ONLY audit_log
     ADD CONSTRAINT audit_log_pkey PRIMARY KEY (id);
 
 
@@ -1073,7 +1078,7 @@ ALTER TABLE ONLY public.audit_log
 -- Name: dashboards dashboards_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.dashboards
+ALTER TABLE ONLY dashboards
     ADD CONSTRAINT dashboards_pkey PRIMARY KEY (id);
 
 
@@ -1081,7 +1086,7 @@ ALTER TABLE ONLY public.dashboards
 -- Name: data_sources data_sources_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.data_sources
+ALTER TABLE ONLY data_sources
     ADD CONSTRAINT data_sources_pkey PRIMARY KEY (id);
 
 
@@ -1089,7 +1094,7 @@ ALTER TABLE ONLY public.data_sources
 -- Name: data_sources data_sources_tenant_source_key_key; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.data_sources
+ALTER TABLE ONLY data_sources
     ADD CONSTRAINT data_sources_tenant_source_key_key UNIQUE (tenant, source_key);
 
 
@@ -1097,7 +1102,7 @@ ALTER TABLE ONLY public.data_sources
 -- Name: hosts hosts_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.hosts
+ALTER TABLE ONLY hosts
     ADD CONSTRAINT hosts_pkey PRIMARY KEY (host);
 
 
@@ -1105,7 +1110,7 @@ ALTER TABLE ONLY public.hosts
 -- Name: ingest_security_audit ingest_security_audit_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.ingest_security_audit
+ALTER TABLE ONLY ingest_security_audit
     ADD CONSTRAINT ingest_security_audit_pkey PRIMARY KEY (id);
 
 
@@ -1113,7 +1118,7 @@ ALTER TABLE ONLY public.ingest_security_audit
 -- Name: ingest_settings ingest_settings_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.ingest_settings
+ALTER TABLE ONLY ingest_settings
     ADD CONSTRAINT ingest_settings_pkey PRIMARY KEY (key);
 
 
@@ -1121,7 +1126,7 @@ ALTER TABLE ONLY public.ingest_settings
 -- Name: log_collectors log_collectors_code_key; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.log_collectors
+ALTER TABLE ONLY log_collectors
     ADD CONSTRAINT log_collectors_code_key UNIQUE (code);
 
 
@@ -1129,7 +1134,7 @@ ALTER TABLE ONLY public.log_collectors
 -- Name: log_collectors log_collectors_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.log_collectors
+ALTER TABLE ONLY log_collectors
     ADD CONSTRAINT log_collectors_pkey PRIMARY KEY (id);
 
 
@@ -1137,7 +1142,7 @@ ALTER TABLE ONLY public.log_collectors
 -- Name: log_parsers log_parsers_code_key; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.log_parsers
+ALTER TABLE ONLY log_parsers
     ADD CONSTRAINT log_parsers_code_key UNIQUE (code);
 
 
@@ -1145,7 +1150,7 @@ ALTER TABLE ONLY public.log_parsers
 -- Name: log_parsers log_parsers_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.log_parsers
+ALTER TABLE ONLY log_parsers
     ADD CONSTRAINT log_parsers_pkey PRIMARY KEY (id);
 
 
@@ -1153,7 +1158,7 @@ ALTER TABLE ONLY public.log_parsers
 -- Name: log_pipelines log_pipelines_code_key; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.log_pipelines
+ALTER TABLE ONLY log_pipelines
     ADD CONSTRAINT log_pipelines_code_key UNIQUE (code);
 
 
@@ -1161,7 +1166,7 @@ ALTER TABLE ONLY public.log_pipelines
 -- Name: log_pipelines log_pipelines_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.log_pipelines
+ALTER TABLE ONLY log_pipelines
     ADD CONSTRAINT log_pipelines_pkey PRIMARY KEY (id);
 
 
@@ -1169,7 +1174,7 @@ ALTER TABLE ONLY public.log_pipelines
 -- Name: namespace_tenant namespace_tenant_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.namespace_tenant
+ALTER TABLE ONLY namespace_tenant
     ADD CONSTRAINT namespace_tenant_pkey PRIMARY KEY (namespace);
 
 
@@ -1177,7 +1182,7 @@ ALTER TABLE ONLY public.namespace_tenant
 -- Name: permissions permissions_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.permissions
+ALTER TABLE ONLY permissions
     ADD CONSTRAINT permissions_pkey PRIMARY KEY (id);
 
 
@@ -1185,7 +1190,7 @@ ALTER TABLE ONLY public.permissions
 -- Name: permissions permissions_role_key_resource_action_key; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.permissions
+ALTER TABLE ONLY permissions
     ADD CONSTRAINT permissions_role_key_resource_action_key UNIQUE (role_key, resource, action);
 
 
@@ -1193,7 +1198,7 @@ ALTER TABLE ONLY public.permissions
 -- Name: roles roles_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.roles
+ALTER TABLE ONLY roles
     ADD CONSTRAINT roles_pkey PRIMARY KEY (key);
 
 
@@ -1201,7 +1206,7 @@ ALTER TABLE ONLY public.roles
 -- Name: saved_views saved_views_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.saved_views
+ALTER TABLE ONLY saved_views
     ADD CONSTRAINT saved_views_pkey PRIMARY KEY (id);
 
 
@@ -1209,7 +1214,7 @@ ALTER TABLE ONLY public.saved_views
 -- Name: saved_views saved_views_tenant_id_owner_name_key; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.saved_views
+ALTER TABLE ONLY saved_views
     ADD CONSTRAINT saved_views_tenant_id_owner_name_key UNIQUE (tenant_id, owner, name);
 
 
@@ -1217,7 +1222,7 @@ ALTER TABLE ONLY public.saved_views
 -- Name: storage_config storage_config_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.storage_config
+ALTER TABLE ONLY storage_config
     ADD CONSTRAINT storage_config_pkey PRIMARY KEY (id);
 
 
@@ -1225,7 +1230,7 @@ ALTER TABLE ONLY public.storage_config
 -- Name: storage_snapshots storage_snapshots_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.storage_snapshots
+ALTER TABLE ONLY storage_snapshots
     ADD CONSTRAINT storage_snapshots_pkey PRIMARY KEY (snap_date, scope);
 
 
@@ -1233,7 +1238,7 @@ ALTER TABLE ONLY public.storage_snapshots
 -- Name: system_params system_params_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.system_params
+ALTER TABLE ONLY system_params
     ADD CONSTRAINT system_params_pkey PRIMARY KEY (pkey);
 
 
@@ -1241,7 +1246,7 @@ ALTER TABLE ONLY public.system_params
 -- Name: tenant_quotas tenant_quotas_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.tenant_quotas
+ALTER TABLE ONLY tenant_quotas
     ADD CONSTRAINT tenant_quotas_pkey PRIMARY KEY (tenant_code);
 
 
@@ -1249,7 +1254,7 @@ ALTER TABLE ONLY public.tenant_quotas
 -- Name: tenants tenants_code_key; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.tenants
+ALTER TABLE ONLY tenants
     ADD CONSTRAINT tenants_code_key UNIQUE (code);
 
 
@@ -1257,7 +1262,7 @@ ALTER TABLE ONLY public.tenants
 -- Name: tenants tenants_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.tenants
+ALTER TABLE ONLY tenants
     ADD CONSTRAINT tenants_pkey PRIMARY KEY (id);
 
 
@@ -1265,7 +1270,7 @@ ALTER TABLE ONLY public.tenants
 -- Name: users users_account_key; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.users
+ALTER TABLE ONLY users
     ADD CONSTRAINT users_account_key UNIQUE (account);
 
 
@@ -1273,7 +1278,7 @@ ALTER TABLE ONLY public.users
 -- Name: users users_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.users
+ALTER TABLE ONLY users
     ADD CONSTRAINT users_pkey PRIMARY KEY (id);
 
 
@@ -1281,124 +1286,124 @@ ALTER TABLE ONLY public.users
 -- Name: idx_agent_commands_tenant_status; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX idx_agent_commands_tenant_status ON public.agent_commands USING btree (tenant_id, hostname, status);
+CREATE INDEX idx_agent_commands_tenant_status ON agent_commands USING btree (tenant_id, hostname, status);
 
 
 --
 -- Name: idx_agent_upgrade_tasks_tenant; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX idx_agent_upgrade_tasks_tenant ON public.agent_upgrade_tasks USING btree (tenant_id, id DESC);
+CREATE INDEX idx_agent_upgrade_tasks_tenant ON agent_upgrade_tasks USING btree (tenant_id, id DESC);
 
 
 --
 -- Name: idx_alarm_rules_tenant; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX idx_alarm_rules_tenant ON public.alarm_rules USING btree (tenant);
+CREATE INDEX idx_alarm_rules_tenant ON alarm_rules USING btree (tenant);
 
 
 --
 -- Name: idx_audit_created; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX idx_audit_created ON public.audit_log USING btree (created_at DESC);
+CREATE INDEX idx_audit_created ON audit_log USING btree (created_at DESC);
 
 
 --
 -- Name: idx_dashboards_tenant; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX idx_dashboards_tenant ON public.dashboards USING btree (tenant);
+CREATE INDEX idx_dashboards_tenant ON dashboards USING btree (tenant);
 
 
 --
 -- Name: idx_users_tenant; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX idx_users_tenant ON public.users USING btree (tenant_id);
+CREATE INDEX idx_users_tenant ON users USING btree (tenant_id);
 
 
 --
 -- Name: uq_agents_tenant_hostname; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE UNIQUE INDEX uq_agents_tenant_hostname ON public.agents USING btree (tenant_id, hostname);
+CREATE UNIQUE INDEX uq_agents_tenant_hostname ON agents USING btree (tenant_id, hostname);
 
 
 --
 -- Name: uq_ai_capabilities_tenant_key; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE UNIQUE INDEX uq_ai_capabilities_tenant_key ON public.ai_capabilities USING btree (tenant_id, cap_key);
+CREATE UNIQUE INDEX uq_ai_capabilities_tenant_key ON ai_capabilities USING btree (tenant_id, cap_key);
 
 
 --
 -- Name: uq_ai_grammar_tenant_cat_key; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE UNIQUE INDEX uq_ai_grammar_tenant_cat_key ON public.ai_grammar_rules USING btree (tenant_id, category, rule_key);
+CREATE UNIQUE INDEX uq_ai_grammar_tenant_cat_key ON ai_grammar_rules USING btree (tenant_id, category, rule_key);
 
 
 --
 -- Name: uq_ai_providers_tenant_name; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE UNIQUE INDEX uq_ai_providers_tenant_name ON public.ai_model_providers USING btree (tenant_id, name);
+CREATE UNIQUE INDEX uq_ai_providers_tenant_name ON ai_model_providers USING btree (tenant_id, name);
 
 
 --
 -- Name: uq_alarm_rule_templates_name; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE UNIQUE INDEX uq_alarm_rule_templates_name ON public.alarm_rule_templates USING btree (name);
+CREATE UNIQUE INDEX uq_alarm_rule_templates_name ON alarm_rule_templates USING btree (name);
 
 
 --
 -- Name: log_pipelines log_pipelines_parser_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.log_pipelines
-    ADD CONSTRAINT log_pipelines_parser_id_fkey FOREIGN KEY (parser_id) REFERENCES public.log_parsers(id) ON DELETE SET NULL;
+ALTER TABLE ONLY log_pipelines
+    ADD CONSTRAINT log_pipelines_parser_id_fkey FOREIGN KEY (parser_id) REFERENCES log_parsers(id) ON DELETE SET NULL;
 
 
 --
 -- Name: permissions permissions_role_key_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.permissions
-    ADD CONSTRAINT permissions_role_key_fkey FOREIGN KEY (role_key) REFERENCES public.roles(key) ON DELETE CASCADE;
+ALTER TABLE ONLY permissions
+    ADD CONSTRAINT permissions_role_key_fkey FOREIGN KEY (role_key) REFERENCES roles(key) ON DELETE CASCADE;
 
 
 --
 -- Name: tenant_quotas tenant_quotas_tenant_code_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.tenant_quotas
-    ADD CONSTRAINT tenant_quotas_tenant_code_fkey FOREIGN KEY (tenant_code) REFERENCES public.tenants(code) ON DELETE CASCADE;
+ALTER TABLE ONLY tenant_quotas
+    ADD CONSTRAINT tenant_quotas_tenant_code_fkey FOREIGN KEY (tenant_code) REFERENCES tenants(code) ON DELETE CASCADE;
 
 
 --
 -- Name: users users_role_key_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.users
-    ADD CONSTRAINT users_role_key_fkey FOREIGN KEY (role_key) REFERENCES public.roles(key);
+ALTER TABLE ONLY users
+    ADD CONSTRAINT users_role_key_fkey FOREIGN KEY (role_key) REFERENCES roles(key);
 
 
 --
 -- Name: users users_tenant_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.users
-    ADD CONSTRAINT users_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES public.tenants(id);
+ALTER TABLE ONLY users
+    ADD CONSTRAINT users_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES tenants(id);
 
 
 
 --
 -- Name: platform_health_events; 平台组件自监测事件（告警中心与自监测总览共用）
 --
-CREATE TABLE IF NOT EXISTS public.platform_health_events (
+CREATE TABLE IF NOT EXISTS platform_health_events (
     event_id character varying(128) NOT NULL,
     name text NOT NULL,
     level character varying(16) NOT NULL,

@@ -29,6 +29,11 @@ common:
   POLARDB_MYSQL_DB: "ruilog"
   POLARDB_MYSQL_SSLMODE: "require"
   POLARDB_MYSQL_PASSWORD: "<polardb-mysql-password>"
+  # 仅 PG 分支生效：目标 schema 与能力覆盖开关，MySQL 分支忽略
+  DB_SCHEMA: "public"
+  GAUSSDB_UPSERT_MODE: "auto"
+  GAUSSDB_JSON_MODE: "auto"
+  GAUSSDB_INDEX_MODE: "auto"
   DB_POOL_MAX: "10"
   DB_POOL_MIN: "1"
 

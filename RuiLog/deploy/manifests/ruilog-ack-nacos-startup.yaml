@@ -1,13 +1,14 @@
 # 瑞行·日志 Java 版 阿里云 ACK + Nacos 启动清单
 # 适用：ACK + Nacos 2.x + PolarDB + 阿里云 ES 8.x + RocketMQ / ActiveMQ
-# 对象：1 ConfigMap + 9 Service + 9 Deployment（8 服务 + 前端），无 PVC
+# 对象：1 ConfigMap + 10 Service + 10 Deployment（9 后端 + 前端；接入与消费拆成两个 Deployment），无 PVC
 # 配置全在 Nacos：dataId=ruilog-application，group=<NACOS_GROUP>，namespace=<NACOS_NAMESPACE>
 # 清单里只有「怎么连 Nacos」和镜像地址，业务键（库/ES/Redis/MQ/口令）改 Nacos 即可
 #
 # 上线前两步：
 #   1) 全局替换 <IMAGE_PREFIX> 与 <TAG>（缺省 ruilog-java）
-#   2) 替换 <DB_FLAVOR>/<DB_DIALECT>：PolarDB MySQL 填 polardb/mysql，
-#      PolarDB PG 填 polardb/postgres，GaussDB 填 gaussdb/gaussdb
+#   2) 数据库驱动已在 ConfigMap 里给默认值 polardb/mysql（本清单面向 PolarDB MySQL）；
+#      现场是 PolarDB PostgreSQL 版时改成 polardb/postgres。这两个键必须在容器 env 里，
+#      写 Nacos 无效——entrypoint 在 JVM 之前就要选驱动目录
 #   3) 填 <NACOS_*>，把 nacos/ruilog-application-aliyun.yaml 发布到对应 Data ID
 #
 # 与 Python 版清单的差异：没有 ruilog-gaussdb-proxy，GaussDB 由 gsjdbc4 驱动直连。
@@ -21,6 +22,10 @@ metadata:
 data:
   # env=只用清单里的键值；nacos=启动时从配置中心加载
   CONFIG_SOURCE: "nacos"
+  # 数据库驱动选择：必须在 JVM 启动前由容器 env 注入，写 Nacos 无效
+  # （entrypoint 在 JVM 之前就要决定 -Dloader.path，Nacos 那时还没加载）
+  DB_FLAVOR: "polardb"
+  DB_DIALECT: "mysql"
   # 多个地址逗号分隔，按顺序回落；可写 host:8848，自动补 http:// 与 /nacos
   NACOS_SERVER_ADDR: "<NACOS_SERVER_ADDR>"
   # 命名空间 ID
@@ -87,6 +92,24 @@ spec:
   type: ClusterIP
   selector:
     app: ingest-service
+  ports:
+    - name: http
+      port: 8000
+      targetPort: 8000
+      protocol: TCP
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ingest-consumer
+  namespace: ruilog-managed
+  labels:
+    app.kubernetes.io/part-of: ruilog
+spec:
+  type: ClusterIP
+  selector:
+    app: ingest-consumer
   ports:
     - name: http
       port: 8000
@@ -246,11 +269,6 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
-            # 驱动选择发生在 shell 启动阶段，必须由容器 env 注入；Nacos 里的同名键到达太晚
-            - name: DB_FLAVOR
-              value: "<DB_FLAVOR>"
-            - name: DB_DIALECT
-              value: "<DB_DIALECT>"
           readinessProbe:
             httpGet:
               path: /health/ready
@@ -326,11 +344,6 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
-            # 驱动选择发生在 shell 启动阶段，必须由容器 env 注入；Nacos 里的同名键到达太晚
-            - name: DB_FLAVOR
-              value: "<DB_FLAVOR>"
-            - name: DB_DIALECT
-              value: "<DB_DIALECT>"
           readinessProbe:
             httpGet:
               path: /health/ready
@@ -402,15 +415,13 @@ spec:
             # 同一个镜像靠这个变量选择启动哪个服务
             - name: SERVICE_NAME
               value: ingest-service
+            # 与交付包保持一致：接入实例显式声明角色，避免和 ingest-consumer 混跑
+            - name: INGEST_ROLE
+              value: ingest
             - name: POD_NAME
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
-            # 驱动选择发生在 shell 启动阶段，必须由容器 env 注入；Nacos 里的同名键到达太晚
-            - name: DB_FLAVOR
-              value: "<DB_FLAVOR>"
-            - name: DB_DIALECT
-              value: "<DB_DIALECT>"
           readinessProbe:
             httpGet:
               path: /health/ready
@@ -438,6 +449,93 @@ spec:
             preStop:
               exec:
                 # 先摘流量再退出：graceful shutdown 会在 30s 内收尾在途请求
+                command: ["/bin/sh", "-c", "sleep 5"]
+      terminationGracePeriodSeconds: 40
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ingest-consumer
+  namespace: ruilog-managed
+  labels:
+    app: ingest-consumer
+    app.kubernetes.io/part-of: ruilog
+  annotations:
+    ruilog.io/role: "MQ 消费：按批 bulk 写 Elasticsearch / ClickHouse，不接流量"
+spec:
+  # 队列语义天然竞争消费，横向扩容直接加副本；每个副本都是独立的消费连接
+  replicas: 1
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app: ingest-consumer
+  template:
+    metadata:
+      labels:
+        app: ingest-consumer
+    spec:
+      containers:
+        - name: ingest-consumer
+          image: '<IMAGE_PREFIX>/backend:<TAG>'
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8000
+              name: http
+          envFrom:
+            - configMapRef:
+                name: ruilog-nacos
+          env:
+            # SERVICE_NAME 决定启动哪个 jar，必须留 ingest-service；日志来源另用
+            # LOG_SERVICE_NAME 区分（采集侧 source = service），否则会和接入实例并成一个数据源
+            - name: SERVICE_NAME
+              value: ingest-service
+            - name: LOG_SERVICE_NAME
+              value: ingest-consumer
+            # consumer=只消费：接入接口直接 503，不参与负载均衡
+            - name: INGEST_ROLE
+              value: consumer
+            # 攒批大小与窗口：容量按「批大小 / 窗口」估，5000 条/s 需 500 条 / 100ms 以上
+            - name: MQ_CONSUMER_BATCH
+              value: "500"
+            - name: MQ_CONSUMER_FLUSH_MS
+              value: "200"
+            - name: JAVA_OPTS
+              value: "-XX:MaxRAMPercentage=70 -XX:+ExitOnOutOfMemoryError -Duser.timezone=Asia/Shanghai"
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: 8000
+            initialDelaySeconds: 25
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 6
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 90
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: 200m
+              memory: 512Mi
+            limits:
+              cpu: "2"
+              memory: 1536Mi
+          lifecycle:
+            preStop:
+              exec:
                 command: ["/bin/sh", "-c", "sleep 5"]
       terminationGracePeriodSeconds: 40
 
@@ -486,11 +584,6 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
-            # 驱动选择发生在 shell 启动阶段，必须由容器 env 注入；Nacos 里的同名键到达太晚
-            - name: DB_FLAVOR
-              value: "<DB_FLAVOR>"
-            - name: DB_DIALECT
-              value: "<DB_DIALECT>"
           readinessProbe:
             httpGet:
               path: /health/ready
@@ -566,11 +659,6 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
-            # 驱动选择发生在 shell 启动阶段，必须由容器 env 注入；Nacos 里的同名键到达太晚
-            - name: DB_FLAVOR
-              value: "<DB_FLAVOR>"
-            - name: DB_DIALECT
-              value: "<DB_DIALECT>"
           readinessProbe:
             httpGet:
               path: /health/ready
@@ -646,11 +734,6 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
-            # 驱动选择发生在 shell 启动阶段，必须由容器 env 注入；Nacos 里的同名键到达太晚
-            - name: DB_FLAVOR
-              value: "<DB_FLAVOR>"
-            - name: DB_DIALECT
-              value: "<DB_DIALECT>"
           readinessProbe:
             httpGet:
               path: /health/ready
@@ -726,11 +809,6 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
-            # 驱动选择发生在 shell 启动阶段，必须由容器 env 注入；Nacos 里的同名键到达太晚
-            - name: DB_FLAVOR
-              value: "<DB_FLAVOR>"
-            - name: DB_DIALECT
-              value: "<DB_DIALECT>"
           readinessProbe:
             httpGet:
               path: /health/ready
@@ -806,11 +884,6 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
-            # 驱动选择发生在 shell 启动阶段，必须由容器 env 注入；Nacos 里的同名键到达太晚
-            - name: DB_FLAVOR
-              value: "<DB_FLAVOR>"
-            - name: DB_DIALECT
-              value: "<DB_DIALECT>"
           readinessProbe:
             httpGet:
               path: /health/ready

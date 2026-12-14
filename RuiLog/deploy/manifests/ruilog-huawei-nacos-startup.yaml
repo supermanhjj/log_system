@@ -1,6 +1,6 @@
 # 瑞行·日志 Java 版 华为云 CCE + Nacos 启动清单
 # 适用：CCE + Nacos 2.x + GaussDB（PG 兼容）+ 华为云 CSS ES8 + ActiveMQ
-# 对象：1 ConfigMap + 9 Service + 9 Deployment（8 服务 + 前端），无 PVC
+# 对象：1 ConfigMap + 10 Service + 10 Deployment（9 后端 + web；接入与消费拆成两个 Deployment），无 PVC、无 GaussDB 认证代理
 # 配置全在 Nacos：dataId=ruilog-application，group=<NACOS_GROUP>，namespace=<NACOS_NAMESPACE>
 # 清单里只有「怎么连 Nacos」和镜像地址，业务键（库/ES/Redis/MQ/口令）改 Nacos 即可
 #
@@ -21,6 +21,10 @@ metadata:
 data:
   # env=只用清单里的键值；nacos=启动时从配置中心加载
   CONFIG_SOURCE: "nacos"
+  # 数据库驱动选择：必须在 JVM 启动前由容器 env 注入，写 Nacos 无效
+  # （entrypoint 在 JVM 之前就要决定 -Dloader.path，Nacos 那时还没加载）
+  DB_FLAVOR: "gaussdb"
+  DB_DIALECT: "gaussdb"
   # 多个地址逗号分隔，按顺序回落；可写 host:8848，自动补 http:// 与 /nacos
   NACOS_SERVER_ADDR: "<NACOS_SERVER_ADDR>"
   # 命名空间 ID
@@ -265,11 +269,6 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
-            # 驱动选择发生在 shell 启动阶段，必须由容器 env 注入；Nacos 里的同名键到达太晚
-            - name: DB_FLAVOR
-              value: "gaussdb"
-            - name: DB_DIALECT
-              value: "gaussdb"
           readinessProbe:
             httpGet:
               path: /health/ready
@@ -345,11 +344,6 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
-            # 驱动选择发生在 shell 启动阶段，必须由容器 env 注入；Nacos 里的同名键到达太晚
-            - name: DB_FLAVOR
-              value: "gaussdb"
-            - name: DB_DIALECT
-              value: "gaussdb"
           readinessProbe:
             httpGet:
               path: /health/ready
@@ -430,11 +424,6 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
-            # 驱动选择发生在 shell 启动阶段，必须由容器 env 注入；Nacos 里的同名键到达太晚
-            - name: DB_FLAVOR
-              value: "gaussdb"
-            - name: DB_DIALECT
-              value: "gaussdb"
           readinessProbe:
             httpGet:
               path: /health/ready
@@ -523,11 +512,6 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
-            # 驱动选择发生在 shell 启动阶段，必须由容器 env 注入；Nacos 里的同名键到达太晚
-            - name: DB_FLAVOR
-              value: "gaussdb"
-            - name: DB_DIALECT
-              value: "gaussdb"
           readinessProbe:
             httpGet:
               path: /health/ready
@@ -602,11 +586,6 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
-            # 驱动选择发生在 shell 启动阶段，必须由容器 env 注入；Nacos 里的同名键到达太晚
-            - name: DB_FLAVOR
-              value: "gaussdb"
-            - name: DB_DIALECT
-              value: "gaussdb"
           readinessProbe:
             httpGet:
               path: /health/ready
@@ -682,11 +661,6 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
-            # 驱动选择发生在 shell 启动阶段，必须由容器 env 注入；Nacos 里的同名键到达太晚
-            - name: DB_FLAVOR
-              value: "gaussdb"
-            - name: DB_DIALECT
-              value: "gaussdb"
           readinessProbe:
             httpGet:
               path: /health/ready
@@ -762,11 +736,6 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
-            # 驱动选择发生在 shell 启动阶段，必须由容器 env 注入；Nacos 里的同名键到达太晚
-            - name: DB_FLAVOR
-              value: "gaussdb"
-            - name: DB_DIALECT
-              value: "gaussdb"
           readinessProbe:
             httpGet:
               path: /health/ready
@@ -842,11 +811,6 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
-            # 驱动选择发生在 shell 启动阶段，必须由容器 env 注入；Nacos 里的同名键到达太晚
-            - name: DB_FLAVOR
-              value: "gaussdb"
-            - name: DB_DIALECT
-              value: "gaussdb"
           readinessProbe:
             httpGet:
               path: /health/ready
@@ -922,11 +886,6 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
-            # 驱动选择发生在 shell 启动阶段，必须由容器 env 注入；Nacos 里的同名键到达太晚
-            - name: DB_FLAVOR
-              value: "gaussdb"
-            - name: DB_DIALECT
-              value: "gaussdb"
           readinessProbe:
             httpGet:
               path: /health/ready

@@ -37,6 +37,12 @@
       <artifactId>mysql-connector-j</artifactId>
       <scope>provided</scope>
     </dependency>
+    <!-- 真库回归用：只在 test 作用域，不影响镜像里由 entrypoint 注入驱动的做法 -->
+    <dependency>
+      <groupId>org.postgresql</groupId>
+      <artifactId>postgresql</artifactId>
+      <scope>test</scope>
+    </dependency>
     <dependency>
       <groupId>org.springframework.boot</groupId>
       <artifactId>spring-boot-starter-test</artifactId>

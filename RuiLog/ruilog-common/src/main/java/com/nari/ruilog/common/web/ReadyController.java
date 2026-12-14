@@ -26,8 +26,8 @@ import org.springframework.web.bind.annotation.RestController;
  * 就绪探针：给 K8s readinessProbe 用，依赖不可用时返回 503，让 Pod 自动摘流。
  *
  * <p>与 /health 分工：/health 是给人看的详细快照（永远 200），/health/ready 只回答
- * "现在能不能接业务流量"。检查项：数据库连通性、Elasticsearch 集群状态（red 才算不可用，
- * 单节点 yellow 是正常状态）。结果缓存 5 秒，避免探针 10 秒一次把压力打到依赖上。
+ * "现在能不能接业务流量"。检查项：数据库连通性、数据库初始化是否完成（建表失败必须摘流）、
+ * Elasticsearch 集群状态（red 才算不可用，单节点 yellow 是正常状态）。结果缓存 5 秒，避免探针 10 秒一次把压力打到依赖上。
  */
 @RestController
 public class ReadyController {
@@ -81,6 +81,13 @@ public class ReadyController {
             ready &= Boolean.TRUE.equals(es.get("ok"));
         }
 
+        Map<String, Object> bootstrap = com.nari.ruilog.common.db.BootstrapState.describe();
+        deps.put("bootstrap", bootstrap);
+        if (com.nari.ruilog.common.db.BootstrapState.failed()) {
+            // 建表没成功，接了流量也只会 500，必须摘流
+            ready = false;
+        }
+
         Map<String, Object> searchTemplate = checkSearchTemplate();
         if (searchTemplate != null) {
             deps.put("searchTemplate", searchTemplate);
@@ -99,12 +106,16 @@ public class ReadyController {
         Map<String, Object> out = new LinkedHashMap<>();
         long t0 = System.nanoTime();
         try {
+            DataSource ds = dataSourceProvider.getIfAvailable();
+            if (ds != null) {
+                com.nari.ruilog.common.db.DbCapabilities.ensure(ds);
+                out.putAll(com.nari.ruilog.common.db.DbCapabilities.describe());
+            }
             JdbcTemplate jdbc = jdbcProvider.getIfAvailable();
             if (jdbc != null) {
                 Integer one = jdbc.queryForObject("SELECT 1", Integer.class);
                 out.put("ok", one != null && one == 1);
             } else {
-                DataSource ds = dataSourceProvider.getIfAvailable();
                 if (ds == null) {
                     out.put("ok", true);
                     out.put("skipped", "no datasource");

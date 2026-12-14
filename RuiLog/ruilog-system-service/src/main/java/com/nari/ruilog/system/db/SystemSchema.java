@@ -2,6 +2,8 @@ package com.nari.ruilog.system.db;
 
 import java.util.List;
 
+import com.nari.ruilog.common.db.JsonCodec;
+
 /**
  * RBAC 六表 + 日志空间三表 + 自监测事件表的 DDL 与种子数据，
  * 与 Python 版 system-service/app/db.py 逐字对齐（幂等，可重复执行）。
@@ -11,7 +13,19 @@ public final class SystemSchema {
     private SystemSchema() {
     }
 
-    public static final List<String> DDL = List.of(
+    /**
+     * DDL 是方法而不是常量：JSON 列类型要在运行时按 {@code GAUSSDB_JSON_MODE} 与能力自检结果决定，
+     * 常量会在类加载时就把 JSONB 写死。
+     */
+    public static List<String> ddl() {
+        return DDL_RAW.stream().map(sql -> sql
+                .replace("{{jsonObj}}", JsonCodec.objectColumn())
+                .replace("{{jsonArr}}", JsonCodec.arrayColumn())
+                .replace("{{jsonEmptyObj}}", JsonCodec.emptyObject())
+                .replace("{{jsonEmptyArr}}", JsonCodec.emptyArray())).toList();
+    }
+
+    private static final List<String> DDL_RAW = List.of(
             """
             CREATE TABLE IF NOT EXISTS tenants (
                 id SERIAL PRIMARY KEY,
@@ -76,7 +90,7 @@ public final class SystemSchema {
                 account TEXT NOT NULL DEFAULT '',
                 action TEXT NOT NULL,
                 target TEXT NOT NULL DEFAULT '',
-                detail JSONB NOT NULL DEFAULT '{}'::jsonb,
+                detail {{jsonObj}},
                 ip TEXT NOT NULL DEFAULT '',
                 result TEXT NOT NULL DEFAULT 'success',
                 created_at TIMESTAMPTZ NOT NULL DEFAULT now()
@@ -90,7 +104,7 @@ public final class SystemSchema {
                 ptype TEXT NOT NULL DEFAULT 'string',
                 label TEXT NOT NULL DEFAULT '',
                 note TEXT NOT NULL DEFAULT '',
-                options JSONB NOT NULL DEFAULT '[]'::jsonb,
+                options {{jsonArr}},
                 updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
             )
             """,

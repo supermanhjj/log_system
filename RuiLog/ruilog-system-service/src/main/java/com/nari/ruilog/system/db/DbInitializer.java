@@ -77,7 +77,7 @@ public class DbInitializer {
     private synchronized boolean init() {
         lastAttemptAt = System.currentTimeMillis();
         try {
-            for (String ddl : SystemSchema.DDL) {
+            for (String ddl : SystemSchema.ddl()) {
                 jdbc.execute(ddl);
             }
             seedTenants();
@@ -88,6 +88,9 @@ public class DbInitializer {
             seedAdminUser();
             seedParams();
             seedStorageRows();
+            // 已有表不自动改类型，只核对并提示（JSONB / JSON / TEXT 三种模式都可能出现）
+            com.nari.ruilog.common.db.JsonColumns.verify(jdbc, "audit_log", "detail");
+            com.nari.ruilog.common.db.JsonColumns.verify(jdbc, "system_params", "options");
             ready = true;
             error = null;
             log.info("数据库初始化完成（建表 + 种子数据）");

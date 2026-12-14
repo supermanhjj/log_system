@@ -413,15 +413,23 @@ public class AlarmBootstrap implements ApplicationRunner {
         }
         String oldEvent = "rule:" + oldRuleId;
         String newEvent = "rule:" + newRuleId;
-        jdbc.update("""
-                INSERT INTO alarm_event_states (tenant, event_id, status, handler, reason, updated_at)
-                SELECT ?, ?, status, handler, reason, updated_at
+        // 先取源行再写目标行：GaussDB 2.x 不接受 INSERT…SELECT…ON CONFLICT
+        List<Map<String, Object>> moved = jdbc.queryForList("""
+                SELECT status, handler, reason, updated_at
                   FROM alarm_event_states
                  WHERE tenant = ? AND event_id = ?
-                ON CONFLICT (tenant, event_id) DO UPDATE
-                    SET status = EXCLUDED.status, handler = EXCLUDED.handler,
-                        reason = EXCLUDED.reason, updated_at = EXCLUDED.updated_at
-                """, tenant, newEvent, tenant, oldEvent);
+                """, tenant, oldEvent);
+        if (!moved.isEmpty()) {
+            Map<String, Object> row = moved.get(0);
+            jdbc.update("""
+                    INSERT INTO alarm_event_states (tenant, event_id, status, handler, reason, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT (tenant, event_id) DO UPDATE
+                        SET status = EXCLUDED.status, handler = EXCLUDED.handler,
+                            reason = EXCLUDED.reason, updated_at = EXCLUDED.updated_at
+                    """, tenant, newEvent, row.get("status"), row.get("handler"),
+                    row.get("reason"), row.get("updated_at"));
+        }
         jdbc.update("DELETE FROM alarm_event_states WHERE tenant = ? AND event_id = ?", tenant, oldEvent);
     }
 

@@ -151,19 +151,22 @@ public class NotificationService {
             String level = RuleEvaluator.str(ev.get("level"));
             long occurrence = episodeStart(tenant, eventId, System.currentTimeMillis());
             try {
-                added += jdbc.update("""
-                        INSERT%s INTO notifications
-                            (tenant, user_id, event_id, occurrence, rule_name, level, title, body)
-                        SELECT ?, u.id, ?, ?, ?, ?, ?, ?
-                          FROM users u
-                          JOIN tenants t ON t.id = u.tenant_id
+                // 不用 INSERT…SELECT：GaussDB 2.x 不认，且冲突处理无法走两步法兜底
+                List<Map<String, Object>> users = jdbc.queryForList(
+                        """
+                        SELECT u.id FROM users u JOIN tenants t ON t.id = u.tenant_id
                          WHERE t.code = ? AND u.enabled
-                        %s
-                        """.formatted(DbDialect.isMysql() ? " IGNORE" : "",
-                        DbDialect.isMysql() ? "" : "ON CONFLICT (user_id, event_id, occurrence) DO NOTHING"),
-                        tenant, eventId, occurrence, name, level,
-                        "【" + (level.isEmpty() ? "告警" : level) + "】" + name,
-                        body(tenant, ev), tenant);
+                        """, tenant);
+                String title = "【" + (level.isEmpty() ? "告警" : level) + "】" + name;
+                String text = body(tenant, ev);
+                for (Map<String, Object> user : users) {
+                    added += jdbc.update("""
+                            INSERT INTO notifications
+                                (tenant, user_id, event_id, occurrence, rule_name, level, title, body)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                            ON CONFLICT (user_id, event_id, occurrence) DO NOTHING
+                            """, tenant, user.get("id"), eventId, occurrence, name, level, title, text);
+                }
             } catch (RuntimeException ex) {
                 log.warn("站内通知落库失败 tenant={} event={}：{}: {}", tenant, eventId,
                         ex.getClass().getSimpleName(), ex.getMessage());
@@ -181,35 +184,52 @@ public class NotificationService {
      */
     private long episodeStart(String tenant, String eventId, long now) {
         try {
-            if (DbDialect.isMysql()) {
+            Map<String, Object> row = one("""
+                    SELECT episode_start, last_seen FROM alarm_event_episodes
+                     WHERE tenant = ? AND event_id = ?
+                    """, tenant, eventId);
+            if (row.isEmpty()) {
                 jdbc.update("""
                         INSERT INTO alarm_event_episodes (tenant, event_id, episode_start, last_seen)
                         VALUES (?, ?, ?, ?)
-                        ON DUPLICATE KEY UPDATE
-                            episode_start = IF(VALUES(last_seen) - last_seen > ?, VALUES(episode_start), episode_start),
-                            last_seen = VALUES(last_seen)
-                        """, tenant, eventId, now, now, EPISODE_GAP_MS);
-                List<Map<String, Object>> rows = jdbc.queryForList(
-                        "SELECT episode_start FROM alarm_event_episodes WHERE tenant = ? AND event_id = ?",
-                        tenant, eventId);
-                return rows.isEmpty() ? now : ((Number) rows.get(0).get("episode_start")).longValue();
+                        ON CONFLICT (tenant, event_id) DO NOTHING
+                        """, tenant, eventId, now, now);
+                // 并发下可能是别的副本先插进去，以库里最终值为准
+                row = one("""
+                        SELECT episode_start, last_seen FROM alarm_event_episodes
+                         WHERE tenant = ? AND event_id = ?
+                        """, tenant, eventId);
+                if (row.isEmpty()) {
+                    return now;
+                }
             }
-            List<Map<String, Object>> rows = jdbc.queryForList("""
-                    INSERT INTO alarm_event_episodes (tenant, event_id, episode_start, last_seen)
-                    VALUES (?, ?, ?, ?)
-                    ON CONFLICT (tenant, event_id) DO UPDATE
-                        SET episode_start = CASE
-                                WHEN EXCLUDED.last_seen - alarm_event_episodes.last_seen > ?
-                                    THEN EXCLUDED.episode_start
-                                ELSE alarm_event_episodes.episode_start END,
-                            last_seen = EXCLUDED.last_seen
-                    RETURNING episode_start
-                    """, tenant, eventId, now, now, EPISODE_GAP_MS);
-            return rows.isEmpty() ? now : ((Number) rows.get(0).get("episode_start")).longValue();
+            long prevStart = number(row.get("episode_start"), now);
+            Long lastSeen = row.get("last_seen") == null ? null : number(row.get("last_seen"), now);
+            if (sameEpisode(lastSeen, now, EPISODE_GAP_MS)) {
+                jdbc.update("""
+                        UPDATE alarm_event_episodes SET last_seen = ?
+                         WHERE tenant = ? AND event_id = ?
+                        """, now, tenant, eventId);
+                return prevStart;
+            }
+            jdbc.update("""
+                    UPDATE alarm_event_episodes SET episode_start = ?, last_seen = ?
+                     WHERE tenant = ? AND event_id = ?
+                    """, now, now, tenant, eventId);
+            return now;
         } catch (RuntimeException ex) {
             log.warn("告警批次读写失败 tenant={} event={}：{}", tenant, eventId, ex.getMessage());
             return now;
         }
+    }
+
+    private static long number(Object value, long fallback) {
+        return value instanceof Number n ? n.longValue() : fallback;
+    }
+
+    private Map<String, Object> one(String sql, Object... args) {
+        List<Map<String, Object>> rows = jdbc.queryForList(sql, args);
+        return rows.isEmpty() ? Map.of() : rows.get(0);
     }
 
     /** 事件被关闭后重新触发：清掉批次记录，下一次评估就是新批次、会重新推站内信。 */

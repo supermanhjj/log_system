@@ -21,7 +21,7 @@ common:
   # Java 版用 gsjdbc4 驱动直连，驱动自己完成 GaussDB 私有认证码握手，
   # 不再有 Python 版的 ruilog-gaussdb-proxy，也不需要 36543 中转端口。
   # 因此 GAUSSDB_HOST / GAUSSDB_PORT 填数据库真实地址（华为云端口常见 8000，现场按实际值），
-  # 口令里若有 @ : / 等字符要先做 URL 编码，否则连接串会把口令截断。
+  # 口令通过 JDBC 参数单独传入，不拼进 URL，含 @ : / 也无需转义。
   DB_FLAVOR: gaussdb
   DB_DIALECT: gaussdb
   GAUSSDB_HOST: "<gaussdb-host>"
@@ -32,6 +32,16 @@ common:
   GAUSSDB_PASSWORD: "<gaussdb-password>"
   # 自签证书时把 CA 挂进容器再填路径；正规证书留空
   GAUSSDB_SSLROOTCERT: ""
+  # 目标 schema：现场 public 无建表权限时改成 DBA 给的业务 schema（只允许字母数字下划线）。
+  # 启动时会核对连接里的 current_schema()，配了不生效直接启动失败。
+  GAUSSDB_SCHEMA: "public"
+  # 能力覆盖开关（auto 按启动自检结果走）：
+  #   UPSERT_MODE  auto|native|duplicate|merge|fallback，GaussDB 2.x 建议保持 auto（走两步法）
+  #   JSON_MODE    auto|jsonb|json|text，库里没有 jsonb 时设 json
+  #   INDEX_MODE   auto|native|fallback，建索引 IF NOT EXISTS 不被支持时用 fallback
+  GAUSSDB_UPSERT_MODE: "auto"
+  GAUSSDB_JSON_MODE: "auto"
+  GAUSSDB_INDEX_MODE: "auto"
   DB_POOL_MAX: "10"
   DB_POOL_MIN: "1"
 

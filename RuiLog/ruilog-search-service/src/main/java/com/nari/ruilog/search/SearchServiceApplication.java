@@ -8,6 +8,8 @@ import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.context.annotation.Bean;
 import org.springframework.jdbc.core.JdbcTemplate;
 
+import com.nari.ruilog.common.db.JsonCodec;
+
 /** 检索网关启动类：与 auth/system/ingest 共用同一套 JWT 与数据库配置。 */
 @SpringBootApplication(scanBasePackages = "com.nari.ruilog")
 public class SearchServiceApplication {
@@ -29,12 +31,12 @@ public class SearchServiceApplication {
                             tenant_id TEXT NOT NULL,
                             owner TEXT NOT NULL,
                             name TEXT NOT NULL,
-                            payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+                            payload {{jsonObj}},
                             created_at TIMESTAMPTZ DEFAULT now(),
                             updated_at TIMESTAMPTZ DEFAULT now(),
                             UNIQUE (tenant_id, owner, name)
                         )
-                        """);
+                        """.replace("{{jsonObj}}", JsonCodec.objectColumn()));
             } catch (RuntimeException ex) {
                 log.warn("数据库初始化跳过（表可能已存在或数据库暂不可用）：{}: {}",
                         ex.getClass().getSimpleName(), ex.getMessage());

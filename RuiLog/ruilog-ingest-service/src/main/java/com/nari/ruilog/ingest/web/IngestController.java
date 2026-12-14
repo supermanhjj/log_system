@@ -956,6 +956,10 @@ public class IngestController {
         } catch (RuntimeException ex) {
             throw new BizException(500, "保存数据源配置失败：" + ex.getMessage());
         }
+        if (id == null) {
+            // 只有真的拿到主键才算建成功，否则宁可 500 也不能骗前端
+            throw new BizException(500, "保存数据源配置失败：未取回记录主键");
+        }
         sources.clearCache();
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("ok", true);

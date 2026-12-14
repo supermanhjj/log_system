@@ -7,6 +7,8 @@ import java.util.Map;
 
 import org.springframework.stereotype.Component;
 
+import com.nari.ruilog.common.db.JsonCodec;
+import com.nari.ruilog.common.db.JsonColumns;
 import com.nari.ruilog.ingest.db.IngestDb;
 import com.nari.ruilog.ingest.util.Json;
 
@@ -18,6 +20,9 @@ import com.nari.ruilog.ingest.util.Json;
  */
 @Component
 public class PipelineStore {
+
+    private static final org.slf4j.Logger log =
+            org.slf4j.LoggerFactory.getLogger(PipelineStore.class);
 
     private final IngestDb db;
 
@@ -32,39 +37,43 @@ public class PipelineStore {
                     code        TEXT NOT NULL UNIQUE,
                     name        TEXT NOT NULL,
                     ptype       TEXT NOT NULL,
-                    definition  JSONB NOT NULL,
+                    definition  {{jsonObj}},
                     description TEXT NOT NULL DEFAULT '',
                     enabled     BOOLEAN NOT NULL DEFAULT true,
                     created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
                     updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
                 )
-                """);
+                """.replace("{{jsonObj}}", JsonCodec.objectColumn()));
         db.exec("""
                 CREATE TABLE IF NOT EXISTS log_pipelines (
                     id          SERIAL PRIMARY KEY,
                     code        TEXT NOT NULL UNIQUE,
                     name        TEXT NOT NULL,
                     priority    INTEGER NOT NULL DEFAULT 100,
-                    match       JSONB NOT NULL DEFAULT '{}'::jsonb,
+                    match       {{jsonObj}},
                     parser_id   INTEGER REFERENCES log_parsers(id) ON DELETE SET NULL,
-                    mapping     JSONB NOT NULL DEFAULT '{}'::jsonb,
+                    mapping     {{jsonObj}},
                     tenant_code TEXT NOT NULL DEFAULT '',
                     enabled     BOOLEAN NOT NULL DEFAULT true,
                     created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
                     updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
                 )
-                """);
+                """.replace("{{jsonObj}}", JsonCodec.objectColumn()));
         db.exec("""
                 CREATE TABLE IF NOT EXISTS log_collectors (
                     id           SERIAL PRIMARY KEY,
                     code         TEXT NOT NULL UNIQUE,
                     name         TEXT NOT NULL DEFAULT '',
-                    tenant_allow JSONB NOT NULL DEFAULT '[]'::jsonb,
+                    tenant_allow {{jsonArr}},
                     key_hash     TEXT NOT NULL DEFAULT '',
                     last_seen    TIMESTAMPTZ,
                     created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
                 )
-                """);
+                """.replace("{{jsonArr}}", JsonCodec.arrayColumn()));
+        // 已有表不自动改类型，只核对并提示
+        JsonColumns.verify(db.jdbc(), "log_parsers", "definition");
+        JsonColumns.verify(db.jdbc(), "log_pipelines", "match", "mapping");
+        JsonColumns.verify(db.jdbc(), "log_collectors", "tenant_allow");
     }
 
     // ---- 解析器 ----
@@ -104,22 +113,33 @@ public class PipelineStore {
                                               Map<String, Object> match, String parserCode,
                                               Map<String, Object> mapping, String tenantCode,
                                               boolean enabled) {
+        // 不用 INSERT…SELECT：GaussDB 2.x 解析器不认这种写法，冲突处理也没法落到两步法
+        Long parserId = parserId(parserCode);
+        if (parserId == null) {
+            throw new IllegalArgumentException("解析器不存在：" + parserCode);
+        }
         List<Map<String, Object>> rows = normalizeRows(db.query("""
                 INSERT INTO log_pipelines
                     (code, name, priority, match, parser_id, mapping, tenant_code, enabled, updated_at)
-                SELECT ?, ?, ?, ?::jsonb, p.id, ?::jsonb, ?, ?, now()
-                  FROM (SELECT id FROM log_parsers WHERE code=?) p
+                VALUES (?, ?, ?, ?::jsonb, ?, ?::jsonb, ?, ?, now())
                 ON CONFLICT (code) DO UPDATE SET
                     name=EXCLUDED.name, priority=EXCLUDED.priority, match=EXCLUDED.match,
                     parser_id=EXCLUDED.parser_id, mapping=EXCLUDED.mapping,
                     tenant_code=EXCLUDED.tenant_code, enabled=EXCLUDED.enabled, updated_at=now()
                 RETURNING id, code, name, priority, match, parser_id, mapping, tenant_code, enabled
-                """, code, name, priority, Json.write(match), Json.write(mapping),
-                tenantCode, enabled, parserCode));
+                """, code, name, priority, Json.write(match), parserId,
+                Json.write(mapping), tenantCode, enabled));
         if (rows.isEmpty()) {
-            throw new IllegalArgumentException("解析器不存在：" + parserCode);
+            throw new IllegalStateException("流水线写入未生效：" + code);
         }
         return rows.get(0);
+    }
+
+    /** 解析器主键；不存在返回 null（调用方自己决定报错还是跳过）。 */
+    private Long parserId(String parserCode) {
+        List<Long> ids = db.jdbc().queryForList(
+                "SELECT id FROM log_parsers WHERE code=?", Long.class, parserCode);
+        return ids.isEmpty() ? null : ids.get(0);
     }
 
     public void deletePipeline(String code) {
@@ -158,17 +178,10 @@ public class PipelineStore {
                                 + "%{GREEDYDATA:message}")),
                 "SG-I6000 等 SpringBoot 应用的默认 logback 输出；异常栈需采集端 java 多行分帧");
 
-        db.exec("""
-                INSERT INTO log_pipelines
-                    (code, name, priority, match, parser_id, mapping, tenant_code)
-                SELECT ?, ?, ?, ?::jsonb, p.id, ?::jsonb, ?
-                FROM log_parsers p WHERE p.code=?
-                ON CONFLICT (code) DO NOTHING
-                """, "java-logback-business", "业务应用 logback（示例）", 100,
-                Json.write(Map.of("log_class", "business", "source_type", "app")),
-                Json.write(orderedMap(
-                        "level", "level", "source", "logger", "attrs.thread", "thread",
-                        "attrs.body_ts", "ts", "message", "message")),
+        seedPipeline("java-logback-business", "业务应用 logback（示例）", 100,
+                Map.of("log_class", "business", "source_type", "app"),
+                orderedMap("level", "level", "source", "logger", "attrs.thread", "thread",
+                        "attrs.body_ts", "ts", "message", "message"),
                 "", "java-logback");
 
         db.exec("""
@@ -182,18 +195,11 @@ public class PipelineStore {
                                 + "%{GREEDYDATA:message}\\s+status=%{INT:status}")),
                 "SpringBoot logback 行尾带 status=<HTTP 状态码>，用于 I6000 业务日志的状态码统计");
 
-        db.exec("""
-                INSERT INTO log_pipelines
-                    (code, name, priority, match, parser_id, mapping, tenant_code)
-                SELECT ?, ?, ?, ?::jsonb, p.id, ?::jsonb, ?
-                FROM log_parsers p WHERE p.code=?
-                ON CONFLICT (code) DO NOTHING
-                """, "java-logback-i6000-status", "I6000 业务日志（含状态码）", 90,
-                Json.write(Map.of("log_class", "business", "source_type", "app",
-                        "path_glob", "*i6000-order*")),
-                Json.write(orderedMap(
-                        "level", "level", "source", "logger", "status", "status:int",
-                        "attrs.thread", "thread", "attrs.body_ts", "ts", "message", "message")),
+        seedPipeline("java-logback-i6000-status", "I6000 业务日志（含状态码）", 90,
+                Map.of("log_class", "business", "source_type", "app",
+                        "path_glob", "*i6000-order*"),
+                orderedMap("level", "level", "source", "logger", "status", "status:int",
+                        "attrs.thread", "thread", "attrs.body_ts", "ts", "message", "message"),
                 "i6000", "java-logback-http-status");
 
         db.exec("""
@@ -207,29 +213,58 @@ public class PipelineStore {
                                 + "(?P<source>[^\\s:]+):?\\s+%{GREEDYDATA:message}")),
                 "syslogd/rsyslog 标准输出；level 由 facility.severity 归一（authpriv.warn → WARN）");
 
-        db.exec("""
-                INSERT INTO log_pipelines
-                    (code, name, priority, match, parser_id, mapping, tenant_code)
-                SELECT ?, ?, ?, ?::jsonb, p.id, ?::jsonb, ?
-                FROM log_parsers p WHERE p.code=?
-                ON CONFLICT (code) DO NOTHING
-                """, "syslog-system", "系统日志 RFC3164", 100,
-                Json.write(Map.of("log_class", "system", "source_type", "syslog")),
-                Json.write(orderedMap(
-                        "level", "severity_name", "source", "source", "host", "host",
+        seedPipeline("syslog-system", "系统日志 RFC3164", 100,
+                Map.of("log_class", "system", "source_type", "syslog"),
+                orderedMap("level", "severity_name", "source", "source", "host", "host",
                         "attrs.facility", "facility", "attrs.severity_name", "severity_name",
-                        "attrs.body_ts", "body_ts", "message", "message")),
+                        "attrs.body_ts", "body_ts", "message", "message"),
                 "", "syslog-rfc3164");
 
         // 定点迁移：早期种子把 @timestamp 映射到正文时间（正文时间无时区，会把正确时间改错）
-        db.exec("""
-                UPDATE log_pipelines
-                   SET mapping = ?::jsonb
-                 WHERE code = ?
-                   AND mapping->>'@timestamp' = 'ts'
-                """, Json.write(orderedMap(
+        migrateTimestampMapping("java-logback-business", orderedMap(
                 "level", "level", "source", "logger", "attrs.thread", "thread",
-                "attrs.body_ts", "ts", "message", "message")), "java-logback-business");
+                "attrs.body_ts", "ts", "message", "message"));
+    }
+
+
+    /** 种子流水线：解析器先解析成 id，冲突就跳过（默认流水线初始化必须幂等且不报错）。 */
+    private void seedPipeline(String code, String name, int priority, Map<String, Object> match,
+                              Map<String, Object> mapping, String tenantCode, String parserCode) {
+        Long parserId = parserId(parserCode);
+        if (parserId == null) {
+            throw new IllegalStateException("种子流水线依赖的解析器缺失：" + parserCode);
+        }
+        db.exec("""
+                INSERT INTO log_pipelines
+                    (code, name, priority, match, parser_id, mapping, tenant_code)
+                VALUES (?, ?, ?, ?::jsonb, ?, ?::jsonb, ?)
+                ON CONFLICT (code) DO NOTHING
+                """, code, name, priority, Json.write(match), parserId, Json.write(mapping), tenantCode);
+    }
+
+    /**
+     * 定点迁移：早期种子把 @timestamp 映射到正文时间（正文时间无时区，会把正确时间改错）。
+     * 判断放在 Java 侧，JSONB / JSON / TEXT 三种列类型都能跑，不依赖 ->>。
+     */
+    private void migrateTimestampMapping(String code, Map<String, Object> conversion) {
+        Map<String, Object> row = db.one("SELECT mapping FROM log_pipelines WHERE code=?", code);
+        if (row.isEmpty() || row.get("mapping") == null) {
+            return;
+        }
+        Object raw = normalizeRow(row).get("mapping");
+        Map<String, Object> current = raw instanceof Map<?, ?> m ? castMap(m) : null;
+        if (current == null || !"ts".equals(String.valueOf(current.get("@timestamp")))) {
+            return;
+        }
+        db.exec("UPDATE log_pipelines SET mapping = ?::jsonb WHERE code = ?",
+                Json.write(conversion), code);
+        log.info("已修正流水线 {} 的 @timestamp 映射", code);
+    }
+
+    private static Map<String, Object> castMap(Map<?, ?> raw) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        raw.forEach((k, v) -> out.put(String.valueOf(k), v));
+        return out;
     }
 
     private static Map<String, Object> orderedMap(String... kv) {
