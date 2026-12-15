@@ -1,6 +1,7 @@
 package com.nari.ruilog.common.db;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
@@ -74,7 +75,8 @@ class DbCapabilitiesProbeTest {
     @Test
     @DisplayName("对象不可见（42P01）不是能力缺失")
     void tableInvisibleIsUnknown() {
-        RuntimeConfig.putAll(Map.of("DB_DIALECT", "gaussdb", "DB_FLAVOR", "gaussdb"));
+        // 0.2.3 起 GaussDB 不再实测 ON CONFLICT，这条语义改在仍走实测的 PG 分支上验证
+        RuntimeConfig.putAll(Map.of("DB_DIALECT", "postgres", "DB_FLAVOR", "postgres"));
         DbCapabilities.reset();
         DataSource ds = fakeDataSource(sql -> sql.contains("ON CONFLICT"), "42P01");
 
@@ -84,9 +86,34 @@ class DbCapabilitiesProbeTest {
                 .isEqualTo(CapabilityStatus.UNKNOWN);
     }
 
+    @Test
+    @DisplayName("驱动把错误包成 RuntimeException：探针不穿透，能力按未知处理")
+    void runtimeExceptionFromDriverDoesNotEscape() {
+        RuntimeConfig.putAll(Map.of("DB_DIALECT", "gaussdb", "DB_FLAVOR", "gaussdb"));
+        DbCapabilities.reset();
+        // 现场 GaussDatabaseException 就是这种形态：不是 SQLException，catch(SQLException) 接不住
+        DataSource ds = brokenDataSource();
+
+        assertThatCode(() -> DbCapabilities.ensure(ds)).doesNotThrowAnyException();
+        assertThat(DbCapabilities.statusOf(DbCapabilities.Feature.ON_CONFLICT))
+                .isEqualTo(CapabilityStatus.UNKNOWN);
+    }
+
     // ------------------------------------------------------------------
     // 用代理伪造一次"探针全部执行完但没有 TEMP 权限/语法不支持"的连接
     // ------------------------------------------------------------------
+    /** 建连接就抛 RuntimeException，模拟驱动把 SQL 错误包装成非受检异常。 */
+    private static DataSource brokenDataSource() {
+        InvocationHandler dataSource = (proxy, method, args) -> {
+            if ("getConnection".equals(method.getName())) {
+                throw new IllegalStateException("GaussDatabaseException: wrapped");
+            }
+            return defaultValue(method);
+        };
+        return (DataSource) Proxy.newProxyInstance(
+                DbCapabilitiesProbeTest.class.getClassLoader(), new Class<?>[] {DataSource.class}, dataSource);
+    }
+
     private static DataSource fakeDataSource(Predicate<String> failing, String sqlState) {
         InvocationHandler connection = (proxy, method, args) -> switch (method.getName()) {
             case "getAutoCommit" -> Boolean.TRUE;

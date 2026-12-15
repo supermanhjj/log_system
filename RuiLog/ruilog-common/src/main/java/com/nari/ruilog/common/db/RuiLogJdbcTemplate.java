@@ -194,9 +194,18 @@ public class RuiLogJdbcTemplate extends JdbcTemplate {
         if (Boolean.FALSE.equals(hit)) {
             throw dup;
         }
-        if (hit == null && !up.conflictColumns().isEmpty()) {
-            throw new SQLException("唯一冲突的约束归属无法确认，拒绝静默成功：table=" + up.table()
-                    + "，原因：" + dup.getMessage(), dup.getSQLState(), dup.getErrorCode(), dup);
+        if (hit == null) {
+            if (up.doNothing()) {
+                // DO NOTHING 的语义就是"撞冲突就跳过"：约束归属确认不了时跳过写入是安全的，
+                // 不丢更新，只是本次没插入。现场 data_sources 的种子插入正是这种情况。
+                log.warn("UPSERT 冲突的约束归属无法确认，按 DO NOTHING 跳过：table={}，约束={}，原因：{}",
+                        up.table(), UniqueConstraintIndex.constraintName(dup), dup.getMessage());
+                return null;
+            }
+            if (!up.conflictColumns().isEmpty()) {
+                throw new SQLException("唯一冲突的约束归属无法确认，拒绝静默成功：table=" + up.table()
+                        + "，原因：" + dup.getMessage(), dup.getSQLState(), dup.getErrorCode(), dup);
+            }
         }
         if (up.doNothing()) {
             log.debug("UPSERT 命中已存在记录，按 DO NOTHING 跳过：table={}", up.table());

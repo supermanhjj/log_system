@@ -235,17 +235,25 @@ public final class DbCapabilities {
                 try (Statement st = con.createStatement()) {
                     st.execute("INSERT INTO " + table + " (a, b) VALUES (1, 'x')");
                 }
-                out.put(Feature.ON_CONFLICT, probe(con,
-                        "INSERT INTO " + table + " (a, b) VALUES (1, 'y') ON CONFLICT (a) DO UPDATE SET b=EXCLUDED.b"));
-                out.put(Feature.ON_DUPLICATE_KEY, probe(con,
-                        "INSERT INTO " + table + " (a, b) VALUES (1, 'y') ON DUPLICATE KEY UPDATE b=VALUES(b)"));
+                if (DbDialect.dialectType() == DbDialectType.GAUSSDB) {
+                    // GaussDB 内核不认这两条语法，实测只有两种结果：报 42601（日志多一条 syntax error，
+                    // 旧内核还会把事务置为 aborted，后续探针全部失真），或者被兼容层吞掉、误判成 SUPPORTED。
+                    // 现场已确认不支持，这里直接给结论，不再下发。
+                    out.put(Feature.ON_CONFLICT, CapabilityStatus.UNSUPPORTED);
+                    out.put(Feature.ON_DUPLICATE_KEY, CapabilityStatus.UNSUPPORTED);
+                } else {
+                    out.put(Feature.ON_CONFLICT, probe(con,
+                            "INSERT INTO " + table + " (a, b) VALUES (1, 'y') ON CONFLICT (a) DO UPDATE SET b=EXCLUDED.b"));
+                    out.put(Feature.ON_DUPLICATE_KEY, probe(con,
+                            "INSERT INTO " + table + " (a, b) VALUES (1, 'y') ON DUPLICATE KEY UPDATE b=VALUES(b)"));
+                }
                 out.put(Feature.JSONB, probeQuery(con, "SELECT '{\"a\":1}'::jsonb ->> 'a'"));
                 out.put(Feature.JSON, probeQuery(con, "SELECT '{\"a\":1}'::json ->> 'a'"));
                 out.put(Feature.INDEX_IF_NOT_EXISTS, probe(con,
                         "CREATE INDEX IF NOT EXISTS idx_" + table + " ON " + table + " (b)"));
                 out.put(Feature.RETURNING, probeReturning(con,
                         "INSERT INTO " + table + " (a, b) VALUES (3, 'r') RETURNING a"));
-            } catch (SQLException ex) {
+            } catch (Exception ex) {
                 log.warn("数据库能力自检无法建临时表，能力按未知处理（走最保守路径）：{}", ex.getMessage());
                 safeRollback(con, null);
             } finally {
@@ -256,7 +264,7 @@ public final class DbCapabilities {
                     // 归还连接前尽力恢复
                 }
             }
-        } catch (SQLException ex) {
+        } catch (Exception ex) {
             log.warn("数据库能力自检拿不到连接，能力按未知处理：{}", ex.getMessage());
         }
         return new DbCapabilities(out, true);
@@ -267,9 +275,9 @@ public final class DbCapabilities {
         try (Statement st = con.createStatement()) {
             st.execute(sql);
             return CapabilityStatus.SUPPORTED;
-        } catch (SQLException ex) {
+        } catch (Exception ex) {
             rollbackTo(con, sp);
-            return classify(ex);
+            return classify(toSqlException(ex));
         }
     }
 
@@ -277,9 +285,9 @@ public final class DbCapabilities {
         Savepoint sp = savepoint(con);
         try (Statement st = con.createStatement(); ResultSet rs = st.executeQuery(sql)) {
             return rs.next() ? CapabilityStatus.SUPPORTED : CapabilityStatus.UNSUPPORTED;
-        } catch (SQLException ex) {
+        } catch (Exception ex) {
             rollbackTo(con, sp);
-            return classify(ex);
+            return classify(toSqlException(ex));
         }
     }
 
@@ -287,9 +295,9 @@ public final class DbCapabilities {
         Savepoint sp = savepoint(con);
         try (PreparedStatement ps = con.prepareStatement(sql); ResultSet rs = ps.executeQuery()) {
             return rs.next() ? CapabilityStatus.SUPPORTED : CapabilityStatus.UNSUPPORTED;
-        } catch (SQLException ex) {
+        } catch (Exception ex) {
             rollbackTo(con, sp);
-            return classify(ex);
+            return classify(toSqlException(ex));
         }
     }
 
@@ -323,6 +331,18 @@ public final class DbCapabilities {
         } catch (SQLException ignored) {
             // 事务可能已结束
         }
+    }
+
+    /**
+     * 驱动会把 SQL 错误再包一层 RuntimeException（现场 GaussDB 的 {@code GaussDatabaseException}
+     * 就是这样），只 catch SQLException 会让探针异常穿透到 Bean 创建、把启动打断。
+     * 这里统一折算回 SQLException，交给 classify 走"看不懂就判 UNKNOWN"的保守路径。
+     */
+    private static SQLException toSqlException(Exception ex) {
+        if (ex instanceof SQLException se) {
+            return se;
+        }
+        return new SQLException(ex.getClass().getSimpleName() + ": " + ex.getMessage(), ex);
     }
 
     private static CapabilityStatus classify(SQLException ex) {

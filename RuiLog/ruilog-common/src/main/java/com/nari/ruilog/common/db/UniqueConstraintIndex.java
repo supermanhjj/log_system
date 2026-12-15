@@ -90,12 +90,25 @@ public final class UniqueConstraintIndex {
         if (schema == null) {
             return null;
         }
+        String tbl = normalize(table);
         Map<String, List<String>> indexes = CACHE.computeIfAbsent(
-                (schema + "." + table).toLowerCase(Locale.ROOT), k -> load(con, schema, table));
-        List<String> cols = indexes.get(name.toLowerCase(Locale.ROOT));
+                (schema + "." + tbl).toLowerCase(Locale.ROOT), k -> load(con, schema, tbl));
+        String key = name.toLowerCase(Locale.ROOT);
+        List<String> cols = indexes.get(key);
         if (cols == null) {
-            // 元数据读到了但没这个名字 → 是别的表/别的约束；元数据为空 → 读不到，按未知
-            return indexes.isEmpty() ? null : Boolean.FALSE;
+            // 按表查不到这个索引名有两种可能：up.table() 带了引号/schema 前缀让元数据查询落空，
+            // 或者确实是别的表上的约束。按索引名反查一次归属表再定，查不到一律按"无法确认"。
+            IndexOwner owner = loadIndexOwner(con, schema, name);
+            if (owner == null) {
+                return null;
+            }
+            if (!owner.table().equalsIgnoreCase(tbl)) {
+                return Boolean.FALSE;
+            }
+            cols = owner.columns();
+        }
+        if (cols == null) {
+            return null;
         }
         List<String> want = new ArrayList<>();
         for (String c : conflictColumns) {
@@ -110,6 +123,47 @@ public final class UniqueConstraintIndex {
             return rs.next() ? rs.getString(1) : null;
         } catch (SQLException ex) {
             log.debug("读取 current_schema 失败：{}", ex.getMessage());
+            return null;
+        }
+    }
+
+    /** 表名可能带引号或 schema 前缀，pg_class 里只认裸表名。 */
+    private static String normalize(String table) {
+        String t = table == null ? "" : table.trim().replace("\"", "");
+        int dot = t.lastIndexOf('.');
+        return dot >= 0 ? t.substring(dot + 1) : t;
+    }
+
+    private record IndexOwner(String table, List<String> columns) {
+    }
+
+    /**
+     * 按索引名反查归属表与列。用于"按表名查不到这个索引"的兜底：
+     * 现场报文里的约束名是权威的，表名可能被调用方加了引号或 schema 前缀。
+     */
+    private static IndexOwner loadIndexOwner(Connection con, String schema, String indexName) {
+        String sql = "SELECT t.relname AS tbl, a.attname AS col"
+                + " FROM pg_class i"
+                + " JOIN pg_index ix ON ix.indexrelid = i.oid"
+                + " JOIN pg_class t ON t.oid = ix.indrelid"
+                + " JOIN pg_namespace n ON n.oid = t.relnamespace"
+                + " JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY(ix.indkey)"
+                + " WHERE n.nspname = ? AND i.relname = ?"
+                + " ORDER BY a.attnum";
+        try (PreparedStatement ps = con.prepareStatement(sql)) {
+            ps.setString(1, schema);
+            ps.setString(2, indexName);
+            try (ResultSet rs = ps.executeQuery()) {
+                String tbl = null;
+                List<String> cols = new ArrayList<>();
+                while (rs.next()) {
+                    tbl = rs.getString("tbl");
+                    cols.add(rs.getString("col").toLowerCase(Locale.ROOT));
+                }
+                return tbl == null ? null : new IndexOwner(tbl, cols);
+            }
+        } catch (SQLException ex) {
+            log.debug("按索引名读取归属表失败，按未知处理：{}.{} {}", schema, indexName, ex.getMessage());
             return null;
         }
     }
