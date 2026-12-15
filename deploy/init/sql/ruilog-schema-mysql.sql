@@ -1,5 +1,5 @@
 -- RuiLog 关系库 MySQL 5.7 / PolarDB MySQL 5.7 兼容 schema
--- 交付方式：由 DBA 在 MySQL 客户端执行，不需要 sh 包装脚本；
+-- 由 scripts/gen_mysql_schema.py 从 PostgreSQL information_schema 生成；
 -- JSONB 在 MySQL 5.7 下用 VARCHAR/LONGTEXT 保存 JSON 字符串，避免 TEXT/JSON 不能带默认值。
 SET NAMES utf8mb4;
 
@@ -118,6 +118,13 @@ CREATE TABLE IF NOT EXISTS `alarm_event_states` (
   `handler` TEXT,
   `reason` TEXT,
   `updated_at` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  PRIMARY KEY (`tenant`, `event_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `alarm_notify_state` (
+  `tenant` VARCHAR(191) NOT NULL,
+  `event_id` VARCHAR(191) NOT NULL,
+  `last_notified_at` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
   PRIMARY KEY (`tenant`, `event_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
@@ -245,7 +252,6 @@ CREATE TABLE IF NOT EXISTS `platform_health_events` (
   KEY `idx_platform_health_source` (`source`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
-
 CREATE TABLE IF NOT EXISTS `hosts` (
   `host` VARCHAR(191) NOT NULL,
   `tenant` VARCHAR(1024) NOT NULL,
@@ -309,6 +315,31 @@ CREATE TABLE IF NOT EXISTS `namespace_tenant` (
   `note` VARCHAR(1024) NOT NULL DEFAULT '',
   `updated_at` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
   PRIMARY KEY (`namespace`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `notifications` (
+  `id` INT NOT NULL AUTO_INCREMENT,
+  `tenant` VARCHAR(191) NOT NULL,
+  `user_id` BIGINT NOT NULL,
+  `event_id` VARCHAR(191) NOT NULL,
+  `rule_name` VARCHAR(255) NOT NULL DEFAULT '',
+  `level` VARCHAR(32) NOT NULL DEFAULT '警告',
+  `title` VARCHAR(255) NOT NULL DEFAULT '',
+  `body` VARCHAR(1024) NOT NULL DEFAULT '',
+  `created_at` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  `read_at` DATETIME(3),
+  `occurrence` BIGINT NOT NULL DEFAULT 0,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uq_notifications_user_event_occ` (`user_id`, `event_id`, `occurrence`),
+  KEY `idx_notifications_user_read` (`user_id`, `read_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `alarm_event_episodes` (
+  `tenant` VARCHAR(191) NOT NULL,
+  `event_id` VARCHAR(191) NOT NULL,
+  `episode_start` BIGINT NOT NULL,
+  `last_seen` BIGINT NOT NULL,
+  PRIMARY KEY (`tenant`, `event_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS `roles` (

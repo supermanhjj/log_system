@@ -1,29 +1,34 @@
 -- RuiLog 数据库初始化 SQL（PG 兼容：PostgreSQL 12+ / PolarDB-PG / GaussDB-PG 兼容模式）
--- 由 pg_dump --schema-only 导出并清理 psql 元命令，可直接在云数据库控制台执行。
--- 执行顺序：先建库与账号，再用该账号连库执行本脚本；脚本只建结构，不含数据。
--- 重复执行安全：所有表为 CREATE TABLE IF NOT EXISTS 语义由业务侧兜底，如平台已启动过，
--- 本脚本会因对象已存在而报错，属正常现象，可只执行缺失部分。
---
--- JSON 列：本文件按 pg_dump 原样导出为 jsonb。若目标 GaussDB 内核没有 jsonb（2.x 常见），
--- 执行前替换成 json 再跑，与平台 GAUSSDB_JSON_MODE 的选择保持一致：
---   sed -E 's/\bjsonb\b/json/g' ruilog-schema-pgcompat.sql > ruilog-schema-json.sql
--- TEXT 模式（json/jsonb 都没有）请让平台在空库上自行建表，不要用本脚本。
---
--- 目标 schema：本脚本所有对象都不带 schema 前缀，建在下面的 search_path 首选 schema 里。
--- GaussDB 现场通常没有 public 建表权限，执行前把下面这行改成业务 schema（与 DB_SCHEMA 保持一致）：
---   SET search_path TO ruilog;
-SET search_path TO public;
+-- 版本：0.2.2    导出时间：2026-12-14    来源：8 个服务在空库上完整初始化后的结构
+-- 用法：先建库与账号，再用该账号连库执行本脚本；脚本只建结构，不含业务数据。
+-- 目标 schema：脚本按 search_path 建对象。要用业务 schema（GaussDB 现场常因 public 无建表权限）时，
+--             先 CREATE SCHEMA <schema> AUTHORIZATION <user>; 再在本文件开头把
+--             SET search_path TO public; 改成 SET search_path TO <schema>;
+-- 重复执行：对象已存在会报错，属正常现象，可只执行缺失部分；平台启动也会自动补建缺失表。
 
 --
 -- PostgreSQL database dump
 --
 
 
--- Dumped from database version 16.15
--- Dumped by pg_dump version 16.15
+-- Dumped from database version 16.16
+-- Dumped by pg_dump version 16.16
+
+SET statement_timeout = 0;
+SET lock_timeout = 0;
+SET idle_in_transaction_session_timeout = 0;
+SET client_encoding = 'UTF8';
+SET standard_conforming_strings = on;
+SET search_path TO public;
+SET check_function_bodies = false;
+SET xmloption = content;
+SET client_min_messages = warning;
+SET row_security = off;
 
 
+SET default_tablespace = '';
 
+SET default_table_access_method = heap;
 
 --
 -- Name: agent_commands; Type: TABLE; Schema: public; Owner: -
@@ -253,6 +258,18 @@ ALTER SEQUENCE ai_model_providers_id_seq OWNED BY ai_model_providers.id;
 
 
 --
+-- Name: alarm_event_episodes; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE alarm_event_episodes (
+    tenant character varying(191) NOT NULL,
+    event_id character varying(191) NOT NULL,
+    episode_start bigint NOT NULL,
+    last_seen bigint NOT NULL
+);
+
+
+--
 -- Name: alarm_event_states; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -263,6 +280,17 @@ CREATE TABLE alarm_event_states (
     handler text,
     reason text,
     updated_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: alarm_notify_state; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE alarm_notify_state (
+    tenant text NOT NULL,
+    event_id text NOT NULL,
+    last_notified_at timestamp with time zone DEFAULT now() NOT NULL
 );
 
 
@@ -541,7 +569,7 @@ ALTER SEQUENCE ingest_security_audit_id_seq OWNED BY ingest_security_audit.id;
 
 CREATE TABLE ingest_settings (
     key text NOT NULL,
-    value jsonb NOT NULL,
+    value jsonb DEFAULT '{}'::jsonb NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL
 );
 
@@ -590,7 +618,7 @@ CREATE TABLE log_parsers (
     code text NOT NULL,
     name text NOT NULL,
     ptype text NOT NULL,
-    definition jsonb NOT NULL,
+    definition jsonb DEFAULT '{}'::jsonb NOT NULL,
     description text DEFAULT ''::text NOT NULL,
     enabled boolean DEFAULT true NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
@@ -670,6 +698,45 @@ CREATE TABLE namespace_tenant (
 
 
 --
+-- Name: notifications; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE notifications (
+    id integer NOT NULL,
+    tenant text NOT NULL,
+    user_id bigint NOT NULL,
+    event_id text NOT NULL,
+    rule_name text DEFAULT ''::text NOT NULL,
+    level text DEFAULT '警告'::text NOT NULL,
+    title text DEFAULT ''::text NOT NULL,
+    body text DEFAULT ''::text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    read_at timestamp with time zone,
+    occurrence bigint DEFAULT 0 NOT NULL
+);
+
+
+--
+-- Name: notifications_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE notifications_id_seq
+    AS integer
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: notifications_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE notifications_id_seq OWNED BY notifications.id;
+
+
+--
 -- Name: permissions; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -699,6 +766,27 @@ CREATE SEQUENCE permissions_id_seq
 --
 
 ALTER SEQUENCE permissions_id_seq OWNED BY permissions.id;
+
+
+--
+-- Name: platform_health_events; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE platform_health_events (
+    event_id character varying(128) NOT NULL,
+    name text NOT NULL,
+    level character varying(16) NOT NULL,
+    source character varying(128) NOT NULL,
+    component character varying(64) NOT NULL,
+    group_name character varying(32) DEFAULT ''::character varying NOT NULL,
+    health_status character varying(16) NOT NULL,
+    detail text,
+    status character varying(16) NOT NULL,
+    first_seen timestamp without time zone NOT NULL,
+    last_seen timestamp without time zone NOT NULL,
+    recovered_at timestamp without time zone,
+    updated_at timestamp without time zone NOT NULL
+);
 
 
 --
@@ -980,6 +1068,13 @@ ALTER TABLE ONLY log_pipelines ALTER COLUMN id SET DEFAULT nextval('log_pipeline
 
 
 --
+-- Name: notifications id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY notifications ALTER COLUMN id SET DEFAULT nextval('notifications_id_seq'::regclass);
+
+
+--
 -- Name: permissions id; Type: DEFAULT; Schema: public; Owner: -
 --
 
@@ -1048,11 +1143,27 @@ ALTER TABLE ONLY ai_model_providers
 
 
 --
+-- Name: alarm_event_episodes alarm_event_episodes_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY alarm_event_episodes
+    ADD CONSTRAINT alarm_event_episodes_pkey PRIMARY KEY (tenant, event_id);
+
+
+--
 -- Name: alarm_event_states alarm_event_states_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY alarm_event_states
     ADD CONSTRAINT alarm_event_states_pkey PRIMARY KEY (tenant, event_id);
+
+
+--
+-- Name: alarm_notify_state alarm_notify_state_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY alarm_notify_state
+    ADD CONSTRAINT alarm_notify_state_pkey PRIMARY KEY (tenant, event_id);
 
 
 --
@@ -1184,6 +1295,14 @@ ALTER TABLE ONLY namespace_tenant
 
 
 --
+-- Name: notifications notifications_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY notifications
+    ADD CONSTRAINT notifications_pkey PRIMARY KEY (id);
+
+
+--
 -- Name: permissions permissions_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -1197,6 +1316,14 @@ ALTER TABLE ONLY permissions
 
 ALTER TABLE ONLY permissions
     ADD CONSTRAINT permissions_role_key_resource_action_key UNIQUE (role_key, resource, action);
+
+
+--
+-- Name: platform_health_events platform_health_events_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY platform_health_events
+    ADD CONSTRAINT platform_health_events_pkey PRIMARY KEY (event_id);
 
 
 --
@@ -1323,6 +1450,13 @@ CREATE INDEX idx_dashboards_tenant ON dashboards USING btree (tenant);
 
 
 --
+-- Name: idx_notifications_user_read; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_notifications_user_read ON notifications USING btree (user_id, read_at);
+
+
+--
 -- Name: idx_users_tenant; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -1365,6 +1499,13 @@ CREATE UNIQUE INDEX uq_alarm_rule_templates_name ON alarm_rule_templates USING b
 
 
 --
+-- Name: uq_notifications_user_event_occ; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_notifications_user_event_occ ON notifications USING btree (user_id, event_id, occurrence);
+
+
+--
 -- Name: log_pipelines log_pipelines_parser_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -1404,29 +1545,7 @@ ALTER TABLE ONLY users
     ADD CONSTRAINT users_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES tenants(id);
 
 
-
---
--- Name: platform_health_events; 平台组件自监测事件（告警中心与自监测总览共用）
---
-CREATE TABLE IF NOT EXISTS platform_health_events (
-    event_id character varying(128) NOT NULL,
-    name text NOT NULL,
-    level character varying(16) NOT NULL,
-    source character varying(128) NOT NULL,
-    component character varying(64) NOT NULL,
-    group_name character varying(32) DEFAULT ''::character varying NOT NULL,
-    health_status character varying(16) NOT NULL,
-    detail text,
-    status character varying(16) NOT NULL,
-    first_seen timestamp without time zone NOT NULL,
-    last_seen timestamp without time zone NOT NULL,
-    recovered_at timestamp without time zone,
-    updated_at timestamp without time zone NOT NULL,
-    CONSTRAINT platform_health_events_pkey PRIMARY KEY (event_id)
-);
-
 --
 -- PostgreSQL database dump complete
 --
-
 
