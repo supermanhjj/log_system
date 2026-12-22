@@ -98,6 +98,41 @@ public class AgentBootstrap implements ApplicationRunner {
                         created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
                     )
                     """));
+            // 容器采集端在平台侧保存的配置：一个命名空间一个采集端，应用清单挂在其下。
+            // 这样后续新增 app 不需要重复填租户/命名空间，也能生成不含 Secret 的更新 YAML。
+            jdbc.execute("""
+                    CREATE TABLE IF NOT EXISTS collector_configs (
+                        id              SERIAL PRIMARY KEY,
+                        tenant_id       TEXT NOT NULL DEFAULT '',
+                        namespace       TEXT NOT NULL,
+                        name            TEXT NOT NULL,
+                        cluster_id      TEXT NOT NULL DEFAULT 'default',
+                        image_repo      TEXT NOT NULL DEFAULT 'ruilog-fluent-bit',
+                        image_version   TEXT NOT NULL DEFAULT '0.2.2',
+                        image_arch      TEXT NOT NULL DEFAULT 'amd64',
+                        credential_code TEXT NOT NULL DEFAULT '',
+                        created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+                        updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+                    )
+                    """);
+            jdbc.execute("""
+                    CREATE UNIQUE INDEX IF NOT EXISTS uq_collector_configs_tenant_ns
+                        ON collector_configs(tenant_id, namespace)
+                    """);
+            jdbc.execute("""
+                    CREATE TABLE IF NOT EXISTS collector_apps (
+                        id             SERIAL PRIMARY KEY,
+                        collector_id   INTEGER NOT NULL,
+                        container_name TEXT NOT NULL,
+                        app_name       TEXT NOT NULL,
+                        multiline      TEXT NOT NULL DEFAULT 'ruilog-managed',
+                        updated_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+                    )
+                    """);
+            jdbc.execute("""
+                    CREATE UNIQUE INDEX IF NOT EXISTS uq_collector_apps_container
+                        ON collector_apps(collector_id, container_name)
+                    """);
             // hostname 原来是全局唯一，多租户下必须放开；按约束定义匹配删除，避免硬编码约束名
             jdbc.execute("""
                     DO $$

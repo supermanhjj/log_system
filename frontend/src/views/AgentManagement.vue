@@ -1,15 +1,18 @@
 <script setup>
-import { ref, reactive, watch, onMounted, onUnmounted } from 'vue'
+import { ref, reactive, watch, computed, onMounted, onUnmounted } from 'vue'
+import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Refresh, Download, Upload, Setting } from '@element-plus/icons-vue'
+import { Refresh, Download, Upload, Setting, Delete } from '@element-plus/icons-vue'
 import { useAppStore } from '../stores/app'
 import {
   AGENT_STATUS_OPTIONS, listAgents, getAgent, updateAgent, sendCommand,
   setAgentStatus, listUpgradeTasks, createUpgradeTask, cancelUpgradeTask, installConfig,
-  installPackage, listCollectorCredentials, revokeCollectorCredential,
+  installPackage, getInstallOptions, installCollectorYaml,
+  listCollectorCredentials, revokeCollectorCredential,
 } from '../api/agents'
 
 const app = useAppStore()
+const router = useRouter()
 
 const loading = ref(false)
 const error = ref(false)
@@ -49,14 +52,18 @@ const upgradeVisible = ref(false)
 const upgradeSaving = ref(false)
 const upgradeForm = reactive({ target_version: '', concurrency: 1, skip_offline: true, note: '' })
 
-// 接入新主机：生成接入包（可同时签发凭证、登记台账）
+// 接入新主机：主机形态生成 tar.gz；集群内容器形态生成可直接 apply 的完整 YAML
 const installVisible = ref(false)
 const installSaving = ref(false)
 const installResult = ref(null)
+const installOptions = ref(null)
+const installOptionsLoading = ref(false)
+const installAdvancedOpen = ref('')
 const gatewayHost = window.location.hostname || 'localhost'
 const gatewayPort = Number(window.location.port || (window.location.protocol === 'https:' ? 443 : 80))
 const installForm = reactive({
   variant: 'host',
+  // 主机形态
   hostname: '',
   app_name: '',
   address: gatewayHost,
@@ -64,34 +71,182 @@ const installForm = reactive({
   credential: 'create',
   existingKey: '',
   register_host: true,
+  // 集群内容器形态
+  namespace: '',
+  collector_name: '',
+  apps: [],
+  addAppsText: '',
+  containerCredential: 'create',
+  containerExistingKey: '',
+  imageArch: 'amd64',
+  imageRepo: 'ruilog-fluent-bit',
+  imageVersion: '0.2.2',
   cluster_id: 'default',
-  multiline: 'ruilog-java',
+  includeNamespace: false,
+  multiline: 'ruilog-managed',
 })
 
-function openInstall(hostname = '') {
+const containerMultilineOptions = computed(() => installOptions.value?.multilineOptions || [
+  { value: 'ruilog-managed', label: '开启多行合并（异常堆栈续行）' },
+  { value: 'none', label: '关闭（一行一条）' },
+])
+const currentCollector = computed(() => {
+  const list = installOptions.value?.collectors || []
+  return list.find((c) => c.namespace === installForm.namespace) || null
+})
+const imagePreview = computed(() => {
+  const repo = (installForm.imageRepo || 'ruilog-fluent-bit').trim()
+  const version = (installForm.imageVersion || '0.2.2').trim()
+  const arch = installForm.imageArch || 'amd64'
+  return `${repo}:${version}-${arch}`
+})
+
+async function apiErrorText(e) {
+  let data = e?.response?.data
+  if (data instanceof Blob) {
+    try {
+      data = JSON.parse(await data.text())
+    } catch {
+      data = null
+    }
+  }
+  return data?.detail || data?.message || e?.message || '请求失败'
+}
+
+async function loadInstallOptions() {
+  if (app.tenant === 'all') {
+    installOptions.value = { namespaces: [], collectors: [], defaults: {}, multilineOptions: [] }
+    return
+  }
+  installOptionsLoading.value = true
+  try {
+    installOptions.value = await getInstallOptions(app.tenant)
+  } catch (e) {
+    installOptions.value = null
+    ElMessage.error('接入选项加载失败：' + (await apiErrorText(e)))
+  } finally {
+    installOptionsLoading.value = false
+  }
+}
+
+function applyInstallDefaults() {
+  const d = installOptions.value?.defaults || {}
+  installForm.imageRepo = d.imageRepo || 'ruilog-fluent-bit'
+  installForm.imageVersion = d.imageVersion || '0.2.2'
+  installForm.imageArch = d.imageArch || 'amd64'
+  installForm.cluster_id = d.clusterId || 'default'
+}
+
+function applyNamespaceSelection() {
+  const ns = installForm.namespace
+  const nsOpt = (installOptions.value?.namespaces || []).find((x) => x.namespace === ns)
+  const collector = currentCollector.value
+  if (!ns) {
+    installForm.collector_name = ''
+    installForm.apps = []
+    installForm.containerCredential = 'create'
+    return
+  }
+  installForm.collector_name = collector ? collector.name : (nsOpt?.defaultCollectorName || `${ns}-collector`)
+  if (collector) {
+    installForm.apps = (collector.apps || []).map((a) => ({
+      container_name: a.containerName || '',
+      app_name: a.appName || '',
+      multiline: a.multiline === 'none' ? 'none' : 'ruilog-managed',
+    }))
+    installForm.cluster_id = collector.clusterId || installForm.cluster_id
+    installForm.imageRepo = collector.imageRepo || installForm.imageRepo
+    installForm.imageVersion = collector.imageVersion || installForm.imageVersion
+    installForm.imageArch = collector.imageArch || installForm.imageArch
+    installForm.containerCredential = collector.credentialIssued ? 'reuse' : 'create'
+  } else {
+    applyInstallDefaults()
+    installForm.apps = []
+    installForm.containerCredential = 'create'
+  }
+}
+
+function maybeSelectSingleNamespace() {
+  const namespaces = installOptions.value?.namespaces || []
+  if (!installForm.namespace && namespaces.length === 1) {
+    installForm.namespace = namespaces[0].namespace
+  }
+}
+
+function addAppsFromText() {
+  const raw = installForm.addAppsText.trim()
+  if (!raw) return
+  const names = raw.split(/[\s,，;；]+/).map((x) => x.trim().toLowerCase()).filter(Boolean)
+  const existing = new Set(installForm.apps.map((a) => a.container_name.trim().toLowerCase()))
+  let added = 0
+  for (const name of names) {
+    if (existing.has(name)) continue
+    if (!/^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/.test(name) || name.length > 63) {
+      ElMessage.warning(`容器名 ${name} 格式不正确，只能使用小写字母、数字和短横线`)
+      continue
+    }
+    installForm.apps.push({ container_name: name, app_name: '', multiline: 'ruilog-managed' })
+    existing.add(name)
+    added++
+  }
+  installForm.addAppsText = ''
+  if (added) ElMessage.success(`已添加 ${added} 个应用`)
+}
+
+function removeApp(index) {
+  installForm.apps.splice(index, 1)
+}
+
+function goNamespaceMapping() {
+  installVisible.value = false
+  router.push('/settings/tenants')
+}
+
+async function openInstall(hostname = '') {
   installForm.hostname = hostname
+  installForm.app_name = ''
+  installForm.credential = 'create'
+  installForm.existingKey = ''
+  installForm.register_host = true
+  installForm.namespace = ''
+  installForm.collector_name = ''
+  installForm.apps = []
+  installForm.addAppsText = ''
+  installForm.containerCredential = 'create'
+  installForm.containerExistingKey = ''
+  installForm.includeNamespace = false
+  installAdvancedOpen.value = ''
   installResult.value = null
   installVisible.value = true
+  await loadInstallOptions()
+  applyInstallDefaults()
+  if (installForm.variant === 'container') {
+    maybeSelectSingleNamespace()
+    applyNamespaceSelection()
+  }
 }
 
 async function onInstall() {
+  if (installForm.variant === 'container') {
+    return onInstallContainer()
+  }
   const hostname = installForm.hostname.trim()
   if (!hostname) return ElMessage.warning('请先填目标主机名')
   installSaving.value = true
   try {
     installResult.value = await installPackage({
       hostname,
-      variant: installForm.variant,
+      variant: 'host',
       app_name: installForm.app_name.trim(),
       ingest_host: installForm.address.trim(),
       ingest_port: installForm.port,
       agent_host: installForm.address.trim(),
       agent_port: installForm.port,
       cluster_id: installForm.cluster_id.trim() || 'default',
-      multiline: installForm.multiline,
+      multiline: 'ruilog-managed',
       credential: installForm.credential,
       collector_key: installForm.credential === 'existing' ? installForm.existingKey.trim() : '',
-      register_host: installForm.variant === 'host' ? installForm.register_host : false,
+      register_host: installForm.register_host,
     })
   } catch (e) {
     ElMessage.error('生成失败：' + (e.response?.data?.detail || e.message))
@@ -99,6 +254,81 @@ async function onInstall() {
     installSaving.value = false
   }
 }
+
+function validateContainerForm() {
+  if (app.tenant === 'all') {
+    ElMessage.warning('请先在页面顶部选择具体租户，再生成采集端 YAML')
+    return false
+  }
+  if (!installForm.namespace) {
+    ElMessage.warning('请选择命名空间')
+    return false
+  }
+  if (!installForm.apps.length) {
+    ElMessage.warning('请至少添加一个采集应用')
+    return false
+  }
+  const names = installForm.apps.map((a) => (a.container_name || '').trim());
+  if (names.some((n) => !n)) {
+    ElMessage.warning('有空的应用容器名未填写')
+    return false
+  }
+  if (new Set(names).size !== names.length) {
+    ElMessage.warning('应用容器名不能重复')
+    return false
+  }
+  for (const item of installForm.apps) {
+    const appName = (item.app_name || '').trim()
+    if (appName && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(appName)) {
+      ElMessage.warning(`应用名 ${appName} 格式不正确，只能使用字母、数字、点、下划线和短横线`)
+      return false
+    }
+  }
+  if (installForm.containerCredential === 'existing' && !installForm.containerExistingKey.trim()) {
+    ElMessage.warning('使用已有凭证时请填写 rk_ 凭证')
+    return false
+  }
+  return true
+}
+
+async function onInstallContainer() {
+  if (!validateContainerForm()) return
+  installSaving.value = true
+  try {
+    installResult.value = await installCollectorYaml({
+      namespace: installForm.namespace,
+      collector_name: installForm.collector_name.trim(),
+      apps: installForm.apps.map((a) => ({
+        container_name: a.container_name.trim(),
+        app_name: (a.app_name || '').trim(),
+        multiline: a.multiline || 'ruilog-managed',
+      })),
+      image_arch: installForm.imageArch,
+      image_repo: installForm.imageRepo.trim(),
+      image_version: installForm.imageVersion.trim(),
+      cluster_id: installForm.cluster_id.trim() || 'default',
+      credential: installForm.containerCredential,
+      collector_key: installForm.containerCredential === 'existing' ? installForm.containerExistingKey.trim() : '',
+      include_namespace: installForm.includeNamespace,
+    }, app.tenant)
+  } catch (e) {
+    ElMessage.error('生成失败：' + (await apiErrorText(e)))
+  } finally {
+    installSaving.value = false
+  }
+}
+
+watch(() => installForm.variant, async (v) => {
+  if (v === 'container') {
+    if (!installOptions.value) await loadInstallOptions()
+    applyInstallDefaults()
+    maybeSelectSingleNamespace()
+    applyNamespaceSelection()
+  }
+})
+watch(() => installForm.namespace, () => {
+  if (installForm.variant === 'container') applyNamespaceSelection()
+})
 
 async function copyCollectorKey() {
   try {
@@ -621,10 +851,12 @@ onUnmounted(() => clearInterval(timer))
     </el-dialog>
 
     <!-- 接入新主机 -->
-    <el-dialog v-model="installVisible" title="接入新主机" width="640px" :close-on-click-modal="false">
+    <el-dialog v-model="installVisible" title="接入新主机" width="740px" :close-on-click-modal="false">
       <template v-if="!installResult">
         <el-alert type="info" :closable="false" show-icon style="margin-bottom:14px"
-          title="按参数生成可直接落地的接入包（tar.gz）：Fluent Bit 主配置 + parsers.conf + 安装脚本 + 采集器凭证，不是占位样例。" />
+          :title="installForm.variant === 'host'
+            ? '按参数生成可直接落地的接入包（tar.gz）：Fluent Bit 主配置 + parsers.conf + 安装脚本 + 采集器凭证。'
+            : '按平台配置生成可直接 kubectl apply 的完整 YAML：包含 Secret、ConfigMap、DaemonSet；多个应用自动展开为多组采集规则。'" />
 
         <el-form label-width="96px" label-position="left">
           <el-form-item label="接入形态">
@@ -633,59 +865,150 @@ onUnmounted(() => clearInterval(timer))
               <el-radio-button value="container">集群内容器</el-radio-button>
             </el-radio-group>
           </el-form-item>
-          <el-form-item label="主机名" required>
-            <el-input v-model="installForm.hostname" placeholder="如 host-10-24-8-21 / order-node-1" />
-            <div class="form-tip">主机形态填机器名；容器形态填 K8s 节点名（用于 NODE_NAME 与归属）</div>
-          </el-form-item>
-          <el-form-item label="应用名">
-            <el-input v-model="installForm.app_name" placeholder="留空则用主机名" />
-            <div class="form-tip">只写入 app 字段做检索分组，不影响租户归属</div>
-          </el-form-item>
-          <el-form-item label="平台地址">
-            <div class="inline-row">
-              <el-input v-model="installForm.address" placeholder="平台对外地址或 IP" style="flex:1" />
-              <el-input-number v-model="installForm.port" :min="1" :max="65535" controls-position="right" style="width:120px" />
-            </div>
-            <div class="form-tip">已按当前浏览器地址预填；集群外主机必须能访问该地址下的 /heartbeat 与 /ingest/</div>
-          </el-form-item>
-          <template v-if="installForm.variant === 'container'">
-            <el-form-item label="集群 ID">
-              <el-input v-model="installForm.cluster_id" placeholder="default" />
+
+          <template v-if="installForm.variant === 'host'">
+            <el-form-item label="主机名" required>
+              <el-input v-model="installForm.hostname" placeholder="如 host-10-24-8-21 / order-node-1" />
+              <div class="form-tip">填目标机器主机名，用于心跳识别和 hosts 台账归属</div>
             </el-form-item>
-            <el-form-item label="多行合并">
-              <el-select v-model="installForm.multiline" style="width:100%">
-                <el-option label="Java 堆栈（ruilog-java）" value="ruilog-java" />
-                <el-option label="Go 堆栈（ruilog-go）" value="ruilog-go" />
-                <el-option label="Python traceback（ruilog-python）" value="ruilog-python" />
-                <el-option label="不合并（一行一条）" value="none" />
-              </el-select>
+            <el-form-item label="应用名">
+              <el-input v-model="installForm.app_name" placeholder="留空则用主机名" />
+              <div class="form-tip">只写入 app 字段做检索分组，不影响租户归属</div>
+            </el-form-item>
+            <el-form-item label="平台地址">
+              <div class="inline-row">
+                <el-input v-model="installForm.address" placeholder="平台对外地址或 IP" style="flex:1" />
+                <el-input-number v-model="installForm.port" :min="1" :max="65535" controls-position="right" style="width:120px" />
+              </div>
+              <div class="form-tip">已按当前浏览器地址预填；集群外主机必须能访问该地址下的 /heartbeat 与 /ingest/</div>
+            </el-form-item>
+            <el-form-item label="采集器凭证">
+              <el-radio-group v-model="installForm.credential">
+                <el-radio value="create">生成新凭证（推荐）</el-radio>
+                <el-radio value="existing">用已有凭证</el-radio>
+                <el-radio value="none">先不填</el-radio>
+              </el-radio-group>
+              <el-input v-if="installForm.credential === 'existing'" v-model="installForm.existingKey"
+                placeholder="rk_xxx" show-password style="margin-top:8px" />
+              <div class="form-tip">服务端只存 hash，明文仅在生成时返回一次；不填则包内为占位符，采集器会 401</div>
+            </el-form-item>
+            <el-form-item label="主机台账">
+              <el-checkbox v-model="installForm.register_host">自动登记到 hosts 台账（需要平台管理员）</el-checkbox>
+              <div class="form-tip">不登记则日志文件名必须是 &lt;租户&gt;.log，否则入口无法判定归属而拒收</div>
             </el-form-item>
           </template>
-          <el-form-item label="采集器凭证">
-            <el-radio-group v-model="installForm.credential">
-              <el-radio value="create">生成新凭证（推荐）</el-radio>
-              <el-radio value="existing">用已有凭证</el-radio>
-              <el-radio value="none">先不填</el-radio>
-            </el-radio-group>
-            <el-input v-if="installForm.credential === 'existing'" v-model="installForm.existingKey"
-              placeholder="rk_xxx" show-password style="margin-top:8px" />
-            <div class="form-tip">服务端只存 hash，明文仅在生成时返回一次；不填则包内为占位符，采集器会 401</div>
-          </el-form-item>
-          <el-form-item v-if="installForm.variant === 'host'" label="主机台账">
-            <el-checkbox v-model="installForm.register_host">自动登记到 hosts 台账（需要平台管理员）</el-checkbox>
-            <div class="form-tip">不登记则日志文件名必须是 &lt;租户&gt;.log，否则入口无法判定归属而拒收</div>
-          </el-form-item>
+
+          <template v-else>
+            <el-form-item label="租户">
+              <span>{{ installOptions?.tenantName || '当前租户' }} <span class="mono muted">（{{ installOptions?.tenant || app.tenant }}）</span></span>
+              <div class="form-tip">取当前登录租户，不能在这里修改；如需切换请使用页面顶部租户选择</div>
+            </el-form-item>
+            <el-form-item label="命名空间" required>
+              <el-select v-model="installForm.namespace" filterable style="width:100%"
+                :loading="installOptionsLoading" placeholder="选择已登记的 Namespace 映射">
+                <el-option v-for="n in installOptions?.namespaces || []" :key="n.namespace"
+                  :label="n.note ? `${n.namespace}（${n.note}）` : n.namespace" :value="n.namespace" />
+              </el-select>
+              <div v-if="installOptions && !(installOptions.namespaces || []).length" class="form-tip">
+                当前租户尚未登记 Namespace 映射，请先到「租户管理 → Namespace 映射」登记。
+                <el-button link type="primary" size="small" @click="goNamespaceMapping">去登记</el-button>
+              </div>
+              <div v-else class="form-tip">命名空间来自平台已登记的 Namespace 映射，租户和命名空间不需要重复填写</div>
+            </el-form-item>
+            <el-form-item label="采集端">
+              <div class="collector-line">
+                <span class="mono">{{ installForm.collector_name || '选择命名空间后自动生成' }}</span>
+                <el-tag v-if="currentCollector" size="small" type="info" effect="plain">已有采集端，继续更新配置</el-tag>
+                <el-tag v-else-if="installForm.namespace" size="small" type="success" effect="plain">首次接入</el-tag>
+              </div>
+              <div class="form-tip">一个命名空间配置一个采集端；后续新增应用不需要重新填租户和命名空间</div>
+            </el-form-item>
+            <el-form-item label="采集应用" required>
+              <div class="apps-editor">
+                <div class="inline-row" style="margin-bottom:8px">
+                  <el-input v-model="installForm.addAppsText" placeholder="批量输入容器名，多个用逗号分隔，如 app1, app2"
+                    style="flex:1" @keyup.enter="addAppsFromText" />
+                  <el-button @click="addAppsFromText">添加</el-button>
+                </div>
+                <div v-if="!installForm.apps.length" class="form-tip">还没有应用，先输入容器名；应用名默认与容器名一致</div>
+                <div v-else class="app-rows">
+                  <div v-for="(item, idx) in installForm.apps" :key="idx" class="app-row">
+                    <el-input v-model="item.container_name" size="small" placeholder="容器名，如 app1" />
+                    <el-input v-model="item.app_name" size="small" placeholder="应用名（默认同容器名）" />
+                    <el-select v-model="item.multiline" size="small" style="width: 220px">
+                      <el-option v-for="opt in containerMultilineOptions" :key="opt.value"
+                        :label="opt.label" :value="opt.value" />
+                    </el-select>
+                    <el-button text type="danger" size="small" :icon="Delete" @click="removeApp(idx)" />
+                  </div>
+                </div>
+                <div class="form-tip">同一个应用的多个 Pod 副本不需要重复填写；只有容器名不同的应用才加多行</div>
+              </div>
+            </el-form-item>
+            <el-form-item label="镜像架构">
+              <div class="inline-row" style="align-items:center">
+                <el-select v-model="installForm.imageArch" style="width: 190px">
+                  <el-option label="x86_64（amd64）" value="amd64" />
+                  <el-option label="ARM64（arm64）" value="arm64" />
+                </el-select>
+                <span class="form-tip mono" style="margin-left:10px">{{ imagePreview }}</span>
+              </div>
+              <div class="form-tip">节点需提前导入或可拉取该镜像；x86 节点选 amd64，鲲鹏/ARM 节点选 arm64</div>
+            </el-form-item>
+            <el-form-item label="凭证">
+              <el-radio-group v-model="installForm.containerCredential">
+                <el-radio v-if="currentCollector && currentCollector.credentialIssued" value="reuse">沿用已有凭证</el-radio>
+                <el-radio value="create">{{ currentCollector && currentCollector.credentialIssued ? '重新签发凭证' : '自动生成' }}</el-radio>
+                <el-radio value="existing">已有凭证</el-radio>
+                <el-radio value="none">暂不填</el-radio>
+              </el-radio-group>
+              <el-input v-if="installForm.containerCredential === 'existing'" v-model="installForm.containerExistingKey"
+                placeholder="rk_xxx" show-password style="margin-top:8px" />
+              <div v-if="installForm.containerCredential === 'reuse'" class="form-tip">
+                沿用已有凭证时下载的是更新配置，不包含 Secret，直接 apply 即可更新应用清单
+              </div>
+              <div v-else class="form-tip">凭证明文只在生成时返回一次，请妥善保存</div>
+            </el-form-item>
+            <el-collapse v-model="installAdvancedOpen" style="margin-top:4px">
+              <el-collapse-item title="高级设置" name="advanced">
+                <el-form-item label="采集端名称">
+                  <el-input v-model="installForm.collector_name" :disabled="!!currentCollector" placeholder="默认 <命名空间>-collector" />
+                </el-form-item>
+                <el-form-item label="集群标识">
+                  <el-input v-model="installForm.cluster_id" placeholder="default" />
+                </el-form-item>
+                <el-form-item label="镜像仓库">
+                  <el-input v-model="installForm.imageRepo" />
+                </el-form-item>
+                <el-form-item label="镜像版本">
+                  <el-input v-model="installForm.imageVersion" />
+                </el-form-item>
+                <el-form-item label="Namespace 对象">
+                  <el-checkbox v-model="installForm.includeNamespace">在 YAML 中同时包含 Namespace 对象</el-checkbox>
+                  <div class="form-tip">默认不包含，避免删除 YAML 时误删业务命名空间</div>
+                </el-form-item>
+                <el-form-item label="平台服务">
+                  <span class="mono">{{ installOptions?.platformNamespace || 'ruilog-managed' }}</span>
+                  <span class="form-tip" style="margin-left:10px">YAML 中的上报地址按该命名空间自动拼接，无需修改</span>
+                </el-form-item>
+              </el-collapse-item>
+            </el-collapse>
+          </template>
         </el-form>
       </template>
 
       <template v-else>
-        <el-result icon="success" title="接入包已生成" :sub-title="installResult.name" style="padding:10px 0" />
+        <el-result icon="success" :title="installResult.variant === 'container' ? 'YAML 已生成' : '接入包已生成'"
+          :sub-title="installResult.name" style="padding:10px 0" />
         <el-descriptions :column="1" border size="small">
           <el-descriptions-item label="接入形态">
             {{ installResult.variant === 'host' ? '业务主机（集群外）' : '集群内容器' }}
           </el-descriptions-item>
+          <el-descriptions-item v-if="installResult.variant === 'container'" label="配置类型">
+            {{ installResult.mode === 'update' ? '更新配置（不含 Secret，沿用已有 Secret）' : '完整配置（含 Secret）' }}
+          </el-descriptions-item>
+          <el-descriptions-item v-if="installResult.variant === 'host'" label="主机台账">{{ ledgerText(installResult.ledger) }}</el-descriptions-item>
           <el-descriptions-item label="凭证编号">{{ installResult.code || '未签发' }}</el-descriptions-item>
-          <el-descriptions-item label="主机台账">{{ ledgerText(installResult.ledger) }}</el-descriptions-item>
         </el-descriptions>
         <div v-if="installResult.key" class="key-box">
           <div class="key-head">
@@ -694,7 +1017,9 @@ onUnmounted(() => clearInterval(timer))
           </div>
           <code class="key-value">{{ installResult.key }}</code>
         </div>
-        <el-alert v-if="installResult.ledger === 'failed' || installResult.ledger === 'not_admin'"
+        <el-alert v-if="installResult.variant === 'container'" type="info" :closable="false" show-icon style="margin-top:12px"
+          :title="`在目标集群执行：kubectl apply -f ${installResult.name}`" />
+        <el-alert v-if="installResult.variant === 'host' && (installResult.ledger === 'failed' || installResult.ledger === 'not_admin')"
           type="warning" :closable="false" show-icon style="margin-top:12px"
           :title="installResult.ledger === 'not_admin'
             ? '当前账号无台账权限，请在数据源页由管理员登记该主机，否则日志会被拒收'
@@ -702,9 +1027,11 @@ onUnmounted(() => clearInterval(timer))
       </template>
 
       <template #footer>
-        <el-button link size="small" style="float:left" @click="legacyVisible = true">排障：单文件 .conf</el-button>
+        <el-button v-if="installForm.variant === 'host'" link size="small" style="float:left" @click="legacyVisible = true">排障：单文件 .conf</el-button>
         <el-button v-if="!installResult" @click="installVisible = false">取消</el-button>
-        <el-button v-if="!installResult" type="primary" :loading="installSaving" :icon="Download" @click="onInstall">生成并下载</el-button>
+        <el-button v-if="!installResult" type="primary" :loading="installSaving" :icon="Download" @click="onInstall">
+          {{ installForm.variant === 'container' ? '生成并下载 YAML' : '生成并下载' }}
+        </el-button>
         <template v-else>
           <el-button @click="installVisible = false">完成</el-button>
           <el-button type="primary" @click="openInstall()">再接一台</el-button>
@@ -823,6 +1150,11 @@ onUnmounted(() => clearInterval(timer))
 .form-hint-block { display: block; font-size: 12px; color: var(--color-text-3); line-height: 1.6; margin-top: 2px; }
 .form-tip { font-size: 12px; color: var(--color-text-3); line-height: 1.6; margin-top: 2px; }
 .inline-row { display: flex; gap: 8px; width: 100%; align-items: center; }
+.collector-line { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.apps-editor { width: 100%; }
+.app-rows { display: flex; flex-direction: column; gap: 6px; }
+.app-row { display: flex; align-items: center; gap: 8px; }
+.app-row .el-input { flex: 1; }
 .key-box { margin-top: 14px; border: 1px solid #FAE3B5; background: #FFFBF2; border-radius: 4px; padding: 10px 12px; }
 .key-head { display: flex; justify-content: space-between; align-items: center; font-size: 12px; color: #8A6A1F; margin-bottom: 6px; }
 .key-value { display: block; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: #7A4E00; word-break: break-all; background: #fff; border: 1px solid #FAE3B5; border-radius: 3px; padding: 6px 8px; }

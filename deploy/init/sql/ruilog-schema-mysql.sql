@@ -190,6 +190,33 @@ CREATE TABLE IF NOT EXISTS `audit_log` (
   KEY `idx_audit_created` (`created_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+CREATE TABLE IF NOT EXISTS `collector_configs` (
+  `id` INT NOT NULL AUTO_INCREMENT,
+  `tenant_id` VARCHAR(191) NOT NULL DEFAULT '',
+  `namespace` VARCHAR(191) NOT NULL,
+  `name` VARCHAR(1024) NOT NULL,
+  `cluster_id` VARCHAR(1024) NOT NULL DEFAULT 'default',
+  `image_repo` VARCHAR(1024) NOT NULL DEFAULT 'ruilog-fluent-bit',
+  `image_version` VARCHAR(1024) NOT NULL DEFAULT '0.2.2',
+  `image_arch` VARCHAR(1024) NOT NULL DEFAULT 'amd64',
+  `credential_code` VARCHAR(1024) NOT NULL DEFAULT '',
+  `created_at` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  `updated_at` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uq_collector_configs_tenant_ns` (`tenant_id`, `namespace`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `collector_apps` (
+  `id` INT NOT NULL AUTO_INCREMENT,
+  `collector_id` INT NOT NULL,
+  `container_name` VARCHAR(191) NOT NULL,
+  `app_name` VARCHAR(1024) NOT NULL,
+  `multiline` VARCHAR(1024) NOT NULL DEFAULT 'ruilog-managed',
+  `updated_at` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uq_collector_apps_container` (`collector_id`, `container_name`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 CREATE TABLE IF NOT EXISTS `dashboards` (
   `id` INT NOT NULL AUTO_INCREMENT,
   `tenant` VARCHAR(191) NOT NULL DEFAULT 'default',

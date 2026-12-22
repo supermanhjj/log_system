@@ -127,6 +127,12 @@ data:
   INGEST_MAX_PAYLOAD: "1048576"
   # ingest 反查采集端健康与台账
   AGENT_SERVICE_URL: "http://agent-service:8000"
+  # 容器采集端 YAML 默认值：平台在界面生成 YAML 时使用；镜像架构可在页面按节点选择
+  COLLECTOR_IMAGE_REPO: "ruilog-fluent-bit"
+  COLLECTOR_IMAGE_VERSION: "0.2.2"
+  COLLECTOR_IMAGE_ARCH: "amd64"
+  # 容器日志的 cluster_id 字段默认值，可在页面高级设置按现场调整
+  CLUSTER_ID: "default"
   # 数据源静默巡检间隔
   SOURCE_HEALTH_INTERVAL_SEC: "300"
 
@@ -940,6 +946,11 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
+            # 容器采集端 YAML 需要拼 ingest-service / agent-service 的跨命名空间 Service 全名
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
             # 驱动选择发生在 shell 启动阶段，必须由容器 env 注入；Nacos 里的同名键到达太晚
             - name: DB_FLAVOR
               value: "__DB_FLAVOR__"

@@ -36,6 +36,7 @@ import org.springframework.web.bind.annotation.RestController;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.nari.ruilog.agent.pkg.AgentPackage;
+import com.nari.ruilog.agent.pkg.ContainerCollectorYaml;
 import com.nari.ruilog.agent.security.AgentSecurity;
 import com.nari.ruilog.common.db.Jsonb;
 import com.nari.ruilog.common.security.TenantSecurity;
@@ -64,6 +65,17 @@ public class AgentController {
 
     private static final String AGENT_INGEST_URL = env("AGENT_INGEST_URL", "http://ingest-service:8000");
     private static final String FLUENTBIT_VERSION = env("FLUENTBIT_IMAGE_VERSION", "5.2.0");
+    /** 容器采集端 YAML 的平台侧默认值：平台命名空间、镜像仓库/版本/架构、集群标识。 */
+    private static final String PLATFORM_NAMESPACE =
+            env("POD_NAMESPACE", env("PLATFORM_NAMESPACE", "ruilog-managed"));
+    private static final String COLLECTOR_IMAGE_REPO =
+            env("COLLECTOR_IMAGE_REPO", "ruilog-fluent-bit");
+    private static final String COLLECTOR_IMAGE_VERSION =
+            env("COLLECTOR_IMAGE_VERSION", "0.2.2");
+    private static final String COLLECTOR_IMAGE_ARCH =
+            env("COLLECTOR_IMAGE_ARCH", "amd64");
+    private static final String COLLECTOR_CLUSTER_ID =
+            env("CLUSTER_ID", "default");
 
     /**
      * 心跳日志间隔（秒）：采集端心跳可能几秒一次，逐条打 INFO 会把日志刷满，
@@ -710,6 +722,376 @@ public class AgentController {
     // ==================================================================
     // 接入包
     // ==================================================================
+    /**
+     * 容器采集端弹窗的选项：命名空间从当前租户已登记的映射里取，已有采集端及其应用清单一并带回。
+     * 平台无法读取 K8s 集群里的容器清单，首次应用名仍需现场录入，保存后由平台持久化。
+     */
+    @GetMapping("/install-options")
+    public Map<String, Object> installOptions(@RequestParam(required = false) String tenant,
+                                              @RequestHeader(value = "Authorization", required = false) String auth) {
+        TenantSecurity.Identity identity = security.currentIdentity(auth);
+        String effective = security.resolveTenant(identity, tenant);
+        if ("all".equals(effective)) {
+            throw BizException.badRequest("请先在页面顶部切换到具体租户，再接入采集端");
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("tenant", effective);
+        out.put("tenantName", tenantName(effective));
+
+        List<Map<String, Object>> namespaces = new ArrayList<>();
+        try {
+            for (Map<String, Object> r : jdbc.queryForList("""
+                    SELECT m.namespace, m.note
+                      FROM namespace_tenant m
+                      JOIN tenants t ON t.code = m.tenant
+                     WHERE m.tenant = ? AND t.enabled
+                     ORDER BY m.namespace
+                    """, effective)) {
+                Map<String, Object> item = new LinkedHashMap<>();
+                String ns = str(r.get("namespace"));
+                item.put("namespace", ns);
+                item.put("note", str(r.get("note")));
+                item.put("defaultCollectorName", ContainerCollectorYaml.defaultCollectorName(ns));
+                namespaces.add(item);
+            }
+        } catch (RuntimeException ex) {
+            log.warn("读取命名空间映射失败：{}", ex.getMessage());
+        }
+        out.put("namespaces", namespaces);
+
+        List<Map<String, Object>> collectors = new ArrayList<>();
+        try {
+            for (Map<String, Object> r : jdbc.queryForList("""
+                    SELECT id, namespace, name, cluster_id, image_repo, image_version, image_arch, credential_code
+                      FROM collector_configs
+                     WHERE tenant_id = ?
+                     ORDER BY namespace
+                    """, effective)) {
+                long cid = ((Number) r.get("id")).longValue();
+                List<Map<String, Object>> apps = new ArrayList<>();
+                for (Map<String, Object> a : jdbc.queryForList("""
+                        SELECT container_name, app_name, multiline
+                          FROM collector_apps
+                         WHERE collector_id = ?
+                         ORDER BY id
+                        """, cid)) {
+                    Map<String, Object> app = new LinkedHashMap<>();
+                    app.put("containerName", str(a.get("container_name")));
+                    app.put("appName", str(a.get("app_name")));
+                    app.put("multiline", str(a.get("multiline")));
+                    apps.add(app);
+                }
+                Map<String, Object> item = new LinkedHashMap<>();
+                item.put("namespace", str(r.get("namespace")));
+                item.put("name", str(r.get("name")));
+                item.put("clusterId", str(r.get("cluster_id")));
+                item.put("imageRepo", str(r.get("image_repo")));
+                item.put("imageVersion", str(r.get("image_version")));
+                item.put("imageArch", str(r.get("image_arch")));
+                String credCode = str(r.get("credential_code"));
+                item.put("credentialCode", credCode);
+                item.put("credentialIssued", !credCode.isEmpty());
+                item.put("apps", apps);
+                collectors.add(item);
+            }
+        } catch (RuntimeException ex) {
+            log.warn("读取采集端配置失败：{}", ex.getMessage());
+        }
+        out.put("collectors", collectors);
+
+        Map<String, Object> defaults = new LinkedHashMap<>();
+        defaults.put("imageRepo", COLLECTOR_IMAGE_REPO);
+        defaults.put("imageVersion", COLLECTOR_IMAGE_VERSION);
+        defaults.put("imageArch", ContainerCollectorYaml.normalizeArch(COLLECTOR_IMAGE_ARCH));
+        defaults.put("clusterId", COLLECTOR_CLUSTER_ID);
+        out.put("defaults", defaults);
+        out.put("platformNamespace", PLATFORM_NAMESPACE);
+        out.put("multilineOptions", List.of(
+                Map.of("value", ContainerCollectorYaml.PARSER_NAME, "label", "开启多行合并（异常堆栈续行）"),
+                Map.of("value", "none", "label", "关闭（一行一条）")));
+        return out;
+    }
+
+    /**
+     * 按平台配置生成可直接 kubectl apply 的容器采集端完整 YAML。
+     *
+     * <p>一个命名空间对应一个采集端；多个 app 在 ConfigMap 里展开为多组 INPUT/FILTER，
+     * 共用一份 Secret、DaemonSet、OUTPUT 和心跳。首次接入包含 Secret；已有采集端新增 app 时
+     * 默认复用已有凭证，只生成 ConfigMap/DaemonSet 更新清单（不重写 Secret）。
+     */
+    @PostMapping("/install-yaml")
+    public ResponseEntity<byte[]> installYaml(@RequestBody(required = false) Map<String, Object> payload,
+                                              @RequestParam(required = false) String tenant,
+                                              @RequestHeader(value = "Authorization", required = false) String auth) {
+        TenantSecurity.Identity identity = security.currentIdentity(auth);
+        String effective = security.resolveTenant(identity, tenant);
+        if ("all".equals(effective)) {
+            throw BizException.badRequest("请先在页面顶部切换到具体租户，再下载采集端 YAML");
+        }
+        Map<String, Object> body = payload == null ? Map.of() : payload;
+
+        String namespace = str(body.get("namespace")).trim();
+        if (!ContainerCollectorYaml.isValidDnsLabel(namespace)) {
+            throw BizException.badRequest("命名空间格式不正确：只能使用小写字母、数字和短横线");
+        }
+        List<String> mapped = jdbc.queryForList(
+                "SELECT tenant FROM namespace_tenant WHERE namespace = ?", String.class, namespace);
+        if (mapped.isEmpty()) {
+            throw BizException.badRequest("命名空间「" + namespace
+                    + "」未登记 Namespace 映射，请先到 租户管理 → Namespace 映射 登记归属租户");
+        }
+        if (!effective.equals(mapped.get(0))) {
+            throw BizException.forbidden("命名空间「" + namespace + "」属于其他租户，当前账号无权为其生成配置");
+        }
+
+        Map<String, Object> existing = null;
+        Long existingId = null;
+        List<Map<String, Object>> erows = jdbc.queryForList(
+                "SELECT * FROM collector_configs WHERE tenant_id = ? AND namespace = ?", effective, namespace);
+        if (!erows.isEmpty()) {
+            existing = erows.get(0);
+            existingId = ((Number) existing.get("id")).longValue();
+        }
+
+        String collectorName;
+        if (existing != null) {
+            collectorName = str(existing.get("name"));
+            String requestedName = str(body.get("collector_name")).trim();
+            if (!requestedName.isEmpty() && !requestedName.equals(collectorName)) {
+                throw BizException.badRequest("采集端创建后不支持修改名称，当前名称为「" + collectorName + "」");
+            }
+        } else {
+            String requestedName = str(body.get("collector_name")).trim();
+            collectorName = requestedName.isEmpty()
+                    ? ContainerCollectorYaml.defaultCollectorName(namespace) : requestedName;
+            if (!ContainerCollectorYaml.isValidCollectorName(collectorName)) {
+                throw BizException.badRequest("采集端名称只能使用小写字母、数字和短横线，最长 50 个字符");
+            }
+        }
+
+        List<Map<String, Object>> appMaps = mapsOf(body.get("apps"));
+        if (appMaps.isEmpty()) {
+            throw BizException.badRequest("请至少配置一个采集应用");
+        }
+        if (appMaps.size() > 50) {
+            throw BizException.badRequest("单个采集端最多配置 50 个应用");
+        }
+        List<ContainerCollectorYaml.App> apps = new ArrayList<>();
+        Set<String> seenContainers = new LinkedHashSet<>();
+        for (Map<String, Object> am : appMaps) {
+            String container = str(am.get("container_name")).trim();
+            if (container.isEmpty()) {
+                container = str(am.get("containerName")).trim();
+            }
+            if (!ContainerCollectorYaml.isValidContainerName(container)) {
+                throw BizException.badRequest("容器名格式不正确：「" + container
+                        + "」，只能使用小写字母、数字和短横线");
+            }
+            if (!seenContainers.add(container)) {
+                throw BizException.badRequest("容器名重复：" + container);
+            }
+            String appName = str(am.get("app_name")).trim();
+            if (appName.isEmpty()) {
+                appName = str(am.get("appName")).trim();
+            }
+            if (appName.isEmpty()) {
+                appName = container;
+            }
+            if (!ContainerCollectorYaml.isValidAppName(appName)) {
+                throw BizException.badRequest("应用名格式不正确：「" + appName + "」，不能包含空白或引号");
+            }
+            String multilineRaw = str(am.get("multiline"));
+            String multiline = ContainerCollectorYaml.normalizeMultiline(multilineRaw);
+            if (multiline == null) {
+                throw BizException.badRequest("多行合并只支持 ruilog-managed 或 none");
+            }
+            apps.add(new ContainerCollectorYaml.App(container, appName, multiline));
+        }
+
+        String clusterId = str(body.get("cluster_id")).trim();
+        if (clusterId.isEmpty() && existing != null) {
+            clusterId = str(existing.get("cluster_id")).trim();
+        }
+        if (clusterId.isEmpty()) {
+            clusterId = COLLECTOR_CLUSTER_ID;
+        }
+        if (clusterId.isEmpty()) {
+            clusterId = "default";
+        }
+        if (!ContainerCollectorYaml.isValidClusterId(clusterId)) {
+            throw BizException.badRequest("集群标识格式不正确，不能包含空白或引号");
+        }
+
+        String imageRepo = str(body.get("image_repo")).trim();
+        if (imageRepo.isEmpty() && existing != null) {
+            imageRepo = str(existing.get("image_repo")).trim();
+        }
+        if (imageRepo.isEmpty()) {
+            imageRepo = COLLECTOR_IMAGE_REPO;
+        }
+        if (!ContainerCollectorYaml.isValidImageRepo(imageRepo)) {
+            throw BizException.badRequest("镜像仓库格式不正确");
+        }
+
+        String imageVersion = str(body.get("image_version")).trim();
+        if (imageVersion.isEmpty() && existing != null) {
+            imageVersion = str(existing.get("image_version")).trim();
+        }
+        if (imageVersion.isEmpty()) {
+            imageVersion = COLLECTOR_IMAGE_VERSION;
+        }
+        if (!ContainerCollectorYaml.isValidImageVersion(imageVersion)) {
+            throw BizException.badRequest("镜像版本格式不正确");
+        }
+
+        String imageArchRaw = str(body.get("image_arch")).trim();
+        if (imageArchRaw.isEmpty() && existing != null) {
+            imageArchRaw = str(existing.get("image_arch")).trim();
+        }
+        if (imageArchRaw.isEmpty()) {
+            imageArchRaw = COLLECTOR_IMAGE_ARCH;
+        }
+        String imageArch = ContainerCollectorYaml.normalizeArch(imageArchRaw);
+        if (imageArch == null) {
+            throw BizException.badRequest("镜像架构只支持 amd64 或 arm64");
+        }
+
+        boolean includeNamespace = boolOf(body.get("include_namespace"));
+        String oldCode = existing == null ? "" : str(existing.get("credential_code")).trim();
+        String credential = str(body.get("credential")).trim().toLowerCase();
+        if (credential.isEmpty()) {
+            credential = !oldCode.isEmpty() ? "reuse" : "create";
+        }
+        if (!List.of("create", "reuse", "existing", "none").contains(credential)) {
+            throw BizException.badRequest("credential 只能是 create / reuse / existing / none");
+        }
+
+        String code = null;
+        String key = null;
+        boolean issued = false;
+        boolean reused = false;
+        boolean includeSecret = true;
+        List<String> warnings = new ArrayList<>();
+        if ("reuse".equals(credential)) {
+            if (oldCode.isEmpty()) {
+                throw BizException.badRequest("当前采集端没有可复用凭证，请选择生成新凭证");
+            }
+            reused = true;
+            includeSecret = false;
+            code = oldCode;
+        } else if ("create".equals(credential)) {
+            Map<String, String> cred = issueCollector(collectorName, effective);
+            code = cred.get("code");
+            key = cred.get("key");
+            issued = true;
+        } else if ("existing".equals(credential)) {
+            key = safeCredential(str(body.get("collector_key")));
+            code = oldCode.isEmpty() ? null : oldCode;
+        } else {
+            key = ContainerCollectorYaml.PLACEHOLDER_KEY;
+            if (!oldCode.isEmpty()) {
+                // 已有采集端选择“暂不填”时不要用占位符覆盖集群里正在使用的 Secret
+                includeSecret = false;
+                warnings.add("未包含 Secret，沿用集群已有 Secret；如尚未部署 Secret，请重新选择自动生成凭证");
+            } else {
+                includeSecret = true;
+                warnings.add("当前 YAML 未携带有效凭证，需替换 Secret 中的 REPLACE_ME_WITH_COLLECTOR_KEY 后再 apply");
+            }
+        }
+
+        ContainerCollectorYaml.Params params = new ContainerCollectorYaml.Params();
+        params.tenant = effective;
+        params.tenantName = tenantName(effective);
+        params.namespace = namespace;
+        params.collectorName = collectorName;
+        params.clusterId = clusterId;
+        params.platformNamespace = PLATFORM_NAMESPACE;
+        params.imageRepo = imageRepo;
+        params.imageVersion = imageVersion;
+        params.imageArch = imageArch;
+        params.apps = apps;
+        params.collectorKey = key == null || key.isEmpty() ? ContainerCollectorYaml.PLACEHOLDER_KEY : key;
+        params.includeSecret = includeSecret;
+        params.includeNamespace = includeNamespace;
+        params.generatedAt = AgentView.toLocal(System.currentTimeMillis());
+        params.collectorCode = code == null ? "" : code;
+        params.credentialReused = reused;
+        params.warnings = warnings;
+
+        String yaml;
+        try {
+            yaml = ContainerCollectorYaml.renderYaml(params);
+        } catch (RuntimeException ex) {
+            if (issued && code != null) {
+                revokeCollector(code);
+            }
+            throw new BizException(500, "采集端 YAML 生成失败：" + ex.getMessage());
+        }
+
+        String storedCode = issued ? code : ((oldCode.isEmpty() && "none".equals(credential)) ? "" : oldCode);
+        long collectorId;
+        try {
+            if (existing == null) {
+                jdbc.update("""
+                        INSERT INTO collector_configs
+                          (tenant_id, namespace, name, cluster_id, image_repo, image_version, image_arch, credential_code)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        """, effective, namespace, collectorName, clusterId, imageRepo, imageVersion,
+                        imageArch, storedCode == null ? "" : storedCode);
+                collectorId = jdbc.queryForObject(
+                        "SELECT id FROM collector_configs WHERE tenant_id = ? AND namespace = ?",
+                        Long.class, effective, namespace);
+            } else {
+                collectorId = existingId;
+                jdbc.update("""
+                        UPDATE collector_configs
+                           SET cluster_id = ?, image_repo = ?, image_version = ?, image_arch = ?,
+                               credential_code = ?, updated_at = now()
+                         WHERE id = ?
+                        """, clusterId, imageRepo, imageVersion, imageArch,
+                        storedCode == null ? "" : storedCode, collectorId);
+            }
+            jdbc.update("DELETE FROM collector_apps WHERE collector_id = ?", collectorId);
+            for (ContainerCollectorYaml.App app : apps) {
+                jdbc.update("""
+                        INSERT INTO collector_apps (collector_id, container_name, app_name, multiline, updated_at)
+                        VALUES (?, ?, ?, ?, now())
+                        """, collectorId, app.containerName, app.appName, app.multiline);
+            }
+        } catch (RuntimeException ex) {
+            if (issued && code != null) {
+                revokeCollector(code);
+            }
+            throw new BizException(500, "保存采集端配置失败：" + ex.getMessage());
+        }
+        // 重签凭证成功后，旧凭证不再保留，避免多个有效 key 同时存在
+        if (issued && code != null && !oldCode.isEmpty() && !oldCode.equals(code)) {
+            revokeCollector(oldCode);
+        }
+
+        String fileName = ContainerCollectorYaml.fileName(params);
+        HttpHeaders headers = new HttpHeaders();
+        headers.set(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + fileName + "\"");
+        headers.set("X-Package-Variant", "container");
+        headers.set("X-Yaml-Mode", includeSecret ? "full" : "update");
+        headers.set("X-Collector-Reused", reused ? "true" : "false");
+        if (code != null && !code.isEmpty()) {
+            headers.set("X-Collector-Code", code);
+        }
+        if (issued && key != null) {
+            headers.set("X-Collector-Key", asciiHeaderSafe(key));
+        }
+        log.info("采集端 YAML 已生成：租户 {}，命名空间 {}，采集端 {}，应用 {} 个，模式 {}，凭证 {}",
+                effective, namespace, collectorName, apps.size(), includeSecret ? "完整" : "更新",
+                code == null || code.isEmpty() ? "未签发" : code);
+
+        HttpHeaders responseHeaders = new HttpHeaders();
+        responseHeaders.putAll(headers);
+        return ResponseEntity.ok().headers(responseHeaders)
+                .contentType(MediaType.parseMediaType("text/yaml;charset=UTF-8"))
+                .body(yaml.getBytes(StandardCharsets.UTF_8));
+    }
+
     @PostMapping("/install-package")
     public ResponseEntity<byte[]> installPackage(@RequestBody(required = false) Map<String, Object> payload,
                                                  @RequestParam(required = false) String tenant,
@@ -834,11 +1216,22 @@ public class AgentController {
         if (!List.of("host", "container").contains(p.variant)) {
             throw new BizException(422, "variant 只能是 host 或 container");
         }
-        p.multiline = str(body.get("multiline")).isEmpty() ? "ruilog-java" : str(body.get("multiline"));
-        if ("container".equals(p.variant)
-                && !List.of("ruilog-java", "ruilog-go", "ruilog-python", "none").contains(p.multiline)) {
-            throw BizException.badRequest("multiline 只支持 ruilog-java / ruilog-go / ruilog-python / none");
+        String multiline = str(body.get("multiline")).trim();
+        if (multiline.isEmpty()) {
+            multiline = ContainerCollectorYaml.PARSER_NAME;
         }
+        if ("container".equals(p.variant)) {
+            if ("ruilog-java".equalsIgnoreCase(multiline) || "ruilog-go".equalsIgnoreCase(multiline)
+                    || "ruilog-python".equalsIgnoreCase(multiline)
+                    || "ruilog-managed".equalsIgnoreCase(multiline)) {
+                multiline = ContainerCollectorYaml.PARSER_NAME;
+            } else if (!"none".equalsIgnoreCase(multiline)) {
+                throw BizException.badRequest("multiline 只支持 ruilog-managed / none");
+            } else {
+                multiline = "none";
+            }
+        }
+        p.multiline = multiline;
         String uri = str(body.get("ingest_uri")).trim();
         p.ingestUri = uri.isEmpty() ? "/ingest/collector" : uri;
         if (!p.ingestUri.startsWith("/") || p.ingestUri.contains(" ")) {
@@ -1158,6 +1551,24 @@ public class AgentController {
         } catch (Exception ex) {
             throw new IllegalStateException("SHA-256 不可用", ex);
         }
+    }
+
+    private String tenantName(String tenant) {
+        try {
+            List<String> names = jdbc.queryForList(
+                    "SELECT name FROM tenants WHERE code = ?", String.class, tenant);
+            return names.isEmpty() ? "" : names.get(0);
+        } catch (RuntimeException ex) {
+            return "";
+        }
+    }
+
+    private static boolean boolOf(Object value) {
+        if (value == null) {
+            return false;
+        }
+        return "true".equalsIgnoreCase(String.valueOf(value).trim())
+                || "1".equals(String.valueOf(value).trim());
     }
 
     private static String env(String name, String fallback) {

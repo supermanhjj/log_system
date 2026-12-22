@@ -82,27 +82,17 @@ public final class AgentPackage {
                 Time_Format %Y-%m-%dT%H:%M:%S.%L%z
 
             # ---- 多行分帧：堆栈/异常续行并入首行，否则一条异常会被拆成几十条日志 ----
-            # 判据：首行以「时间戳 + 级别」开头；后续不以时间戳开头的行都属于上一条。
+            # 统一使用 ruilog-managed，不暴露平台实现语言相关名称。
             [MULTILINE_PARSER]
-                Name          ruilog-java
+                Name          ruilog-managed
                 Type          regex
-                Flush_Timeout 1000
-                Rule          "start_state" "/(?<time>[0-9]{4}-[0-9]{2}-[0-9]{2}[^ ]*)[ ]+(?<level>[A-Z]+)[ ]+(?<message>.*)/" "cont"
-                Rule          "cont" "/(?![0-9]{4}-[0-9]{2}-[0-9]{2})(?<message>.*)/" "cont"
-
-            [MULTILINE_PARSER]
-                Name          ruilog-go
-                Type          regex
-                Flush_Timeout 1000
-                Rule          "start_state" "/(?<time>[0-9]{4}-[0-9]{2}-[0-9]{2}[^ ]*)[ ]+(?<message>.*)/" "cont"
-                Rule          "cont" "/(?![0-9]{4}-[0-9]{2}-[0-9]{2})(?<message>.*)/" "cont"
-
-            [MULTILINE_PARSER]
-                Name          ruilog-python
-                Type          regex
-                Flush_Timeout 1000
-                Rule          "start_state" "/(?<time>[0-9]{4}-[0-9]{2}-[0-9]{2}[^ ]*)[ ]+(?<level>[A-Z]+)[ ]+(?<message>.*)/" "cont"
-                Rule          "cont" "/(?![0-9]{4}-[0-9]{2}-[0-9]{2})(?<message>.*)/" "cont"
+                Key_Content   log
+                Flush_Timeout 2000
+                Rule          "start_state"  "/^\\d{4}-\\d{2}-\\d{2}[ T]\\d{2}:\\d{2}:\\d{2}/"  "cont"
+                Rule          "cont"         "/^\\s+at .*/"        "cont"
+                Rule          "cont"         "/^\\s*Caused by:.*/"  "cont"
+                Rule          "cont"         "/^\\s*\\.\\.\\. .*/"    "cont"
+                Rule          "cont"         "/^[A-Za-z_$].*/"     "cont"
             """;
 
     private static final String HOST_CONF = """
@@ -453,7 +443,7 @@ public final class AgentPackage {
         public String nginxAccessPath = "/var/log/nginx/access.log";
         public String nginxErrorPath = "/var/log/nginx/error.log";
         public String containerLogGlob = "/var/log/containers/*.log";
-        public String multiline = "ruilog-java";
+        public String multiline = "ruilog-managed";
         public String collectorKey = "REPLACE_ME_WITH_COLLECTOR_KEY";
         public String collectorCode;
         public String hostLedger = "skipped";

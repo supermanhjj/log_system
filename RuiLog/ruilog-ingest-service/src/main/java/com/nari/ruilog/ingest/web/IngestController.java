@@ -1041,6 +1041,13 @@ public class IngestController {
         String t = security.resolveTenant(identity, tenant);
         db.exec("DELETE FROM data_sources WHERE tenant=? AND source_key=?", t, sourceKey);
         sources.clearCache();
+        // 重新对账一次来源列表：若该来源已无日志且不再出现，其静默告警立即收口。
+        try {
+            sources.mergeSources(t, sources.loadSettings(), false);
+        } catch (RuntimeException ex) {
+            log.warn("删除数据源后刷新监测状态失败（{}）：{}: {}",
+                    sourceKey, ex.getClass().getSimpleName(), ex.getMessage());
+        }
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("ok", true);
         out.put("sourceKey", sourceKey);

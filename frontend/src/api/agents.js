@@ -93,6 +93,28 @@ export async function listCollectorCredentials() {
   return data
 }
 
+// 容器接入弹窗选项：当前租户已登记的 namespace 映射 + 已有采集端/应用清单 + 平台默认值
+export async function getInstallOptions(tenant = currentTenant()) {
+  const { data } = await client.get('/install-options', { params: { tenant } })
+  return data
+}
+
+// 集群内容器形态：下载平台生成的完整 YAML，直接 kubectl apply。
+// 首次接入返回完整配置（含 Secret）和凭证明文；已有采集端新增 app 默认返回更新配置（不含 Secret）。
+export async function installCollectorYaml(payload, tenant = currentTenant()) {
+  const resp = await client.post('/install-yaml', payload, {
+    params: { tenant }, responseType: 'blob', timeout: 60000,
+  })
+  return {
+    name: downloadBlob(resp, `ruilog-collector-${payload.namespace || 'collector'}.yaml`),
+    code: resp.headers['x-collector-code'] || '',
+    key: resp.headers['x-collector-key'] || '',
+    mode: resp.headers['x-yaml-mode'] || 'full',
+    reused: resp.headers['x-collector-reused'] === 'true',
+    variant: 'container',
+  }
+}
+
 export async function revokeCollectorCredential(code) {
   const { data } = await client.delete(`/collector-credentials/${encodeURIComponent(code)}`)
   return data

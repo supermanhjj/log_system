@@ -1,0 +1,218 @@
+# =============================================================================
+# 瑞行·日志 容器采集端部署清单（由平台按配置生成）
+# 租户：ruilog_test（测试系统）
+# 命名空间：ruilog-test-namespace
+# 采集端：ruilog-test-namespace-collector
+# 集群标识：default
+# 镜像：ruilog-fluent-bit:0.2.3-arm64
+# 配置版本：0.2.3    配置校验：87328d8263d46a00
+# 生成时间：示例
+# 采集应用：
+#   - 容器 app1  ->  应用 ruilog-test-app1，多行合并 ruilog-managed
+#   - 容器 app2  ->  应用 ruilog-test-app2，多行合并 none
+#
+# 使用方式：kubectl apply -f ruilog-collector-ruilog-test-namespace-collector.yaml
+# 说明：不需要手工修改本文件；调整应用、镜像或凭证请在平台重新生成。
+# 模式：完整配置（包含 Secret ruilog-test-namespace-collector-secret，凭证明文随本文件下发，请妥善保管）。
+# 凭证编号：agent-ruilog-test-namespace-collector-xxxxxx
+# =============================================================================
+apiVersion: v1
+kind: Secret
+metadata:
+  name: ruilog-test-namespace-collector-secret
+  namespace: ruilog-test-namespace
+type: Opaque
+stringData:
+  collector-key: "REPLACE_ME_WITH_COLLECTOR_KEY"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ruilog-test-namespace-collector-config
+  namespace: ruilog-test-namespace
+data:
+  fluent-bit.conf: |
+    [SERVICE]
+        Flush            1
+        Daemon           off
+        Log_Level        info
+        Parsers_File     /fluent-bit/etc/parsers.conf
+        HTTP_Server      On
+        HTTP_Listen      0.0.0.0
+        HTTP_Port        2020
+        storage.path     /var/lib/ruilog/buffer/
+        storage.sync     normal
+        storage.max_chunks_up 128
+
+    # ---------------------------------------------------------------------
+    # 应用日志：容器 app1（应用 ruilog-test-app1）
+    # ---------------------------------------------------------------------
+    [INPUT]
+        Name              tail
+        Path              /var/log/containers/*_ruilog-test-namespace_app1-*.log
+        Parser            cri
+        Tag               kube.ruilog-test-namespace.app1
+        Path_Key          src_file
+        DB                /var/lib/ruilog/ruilog-test-namespace-app1.db
+        Refresh_Interval  5
+        Mem_Buf_Limit     16MB
+        Skip_Long_Lines   On
+        storage.type      filesystem
+
+    [FILTER]
+        Name                  multiline
+        Match                 kube.ruilog-test-namespace.app1
+        Buffer                On
+        multiline.key_content log
+        multiline.parser      ruilog-managed
+
+    [FILTER]
+        Name              record_modifier
+        Match             kube.ruilog-test-namespace.app1
+        Record            log_class business
+        Record            source_type app
+        Record            app ruilog-test-app1
+        Record            host ${NODE_NAME}
+        Record            cluster_id default
+
+    # ---------------------------------------------------------------------
+    # 应用日志：容器 app2（应用 ruilog-test-app2）
+    # ---------------------------------------------------------------------
+    [INPUT]
+        Name              tail
+        Path              /var/log/containers/*_ruilog-test-namespace_app2-*.log
+        Parser            cri
+        Tag               kube.ruilog-test-namespace.app2
+        Path_Key          src_file
+        DB                /var/lib/ruilog/ruilog-test-namespace-app2.db
+        Refresh_Interval  5
+        Mem_Buf_Limit     16MB
+        Skip_Long_Lines   On
+        storage.type      filesystem
+
+    [FILTER]
+        Name              record_modifier
+        Match             kube.ruilog-test-namespace.app2
+        Record            log_class business
+        Record            source_type app
+        Record            app ruilog-test-app2
+        Record            host ${NODE_NAME}
+        Record            cluster_id default
+
+    # ---------------------------------------------------------------------
+    # 统一上报到平台接入网关（同集群跨命名空间，使用 Service 全名）
+    # ---------------------------------------------------------------------
+    [OUTPUT]
+        Name              http
+        Match             kube.*
+        Host              ingest-service.ruilog-managed.svc.cluster.local
+        Port              8000
+        URI               /ingest/collector
+        Format            json
+        Header            Content-Type application/json
+        Header            X-Collector-Key ${COLLECTOR_KEY}
+        Retry_Limit       False
+
+    # ---------------------------------------------------------------------
+    # 采集器心跳：Agent 管理页据此显示在线（30 秒一次）
+    # ---------------------------------------------------------------------
+    [INPUT]
+        Name         dummy
+        Tag          agent.heartbeat
+        Dummy        {"hostname":"${NODE_NAME}","tenant":"ruilog_test","version":"0.2.3","os":"linux","status":"online"}
+        Interval_Sec 30
+
+    [OUTPUT]
+        Name         http
+        Match        agent.heartbeat
+        Host         agent-service.ruilog-managed.svc.cluster.local
+        Port         8000
+        URI          /heartbeat
+        Format       json
+        Header       Content-Type application/json
+        Header       X-Collector-Key ${COLLECTOR_KEY}
+        Retry_Limit  False
+  parsers.conf: |
+    # =============================================================================
+    # 瑞行·日志 容器采集 parser 集（由平台随配置下发）
+    # CRI 格式：time stream logtag log；多行分帧在 CRI 拆包之后进行。
+    # =============================================================================
+    [PARSER]
+        Name        cri
+        Format      regex
+        Regex       ^(?<time>[^ ]+) (?<stream>stdout|stderr) (?<logtag>[^ ]*) (?<log>.*)$
+        Time_Key    time
+        Time_Format %Y-%m-%dT%H:%M:%S.%L%z
+
+    [MULTILINE_PARSER]
+        Name          ruilog-managed
+        Type          regex
+        Key_Content   log
+        Flush_Timeout 2000
+        Rule          "start_state"  "/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}/"  "cont"
+        Rule          "cont"         "/^\s+at .*/"        "cont"
+        Rule          "cont"         "/^\s*Caused by:.*/"  "cont"
+        Rule          "cont"         "/^\s*\.\.\. .*/"    "cont"
+        Rule          "cont"         "/^[A-Za-z_$].*/"     "cont"
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: ruilog-test-namespace-collector
+  namespace: ruilog-test-namespace
+  labels:
+    app: ruilog-test-namespace-collector
+spec:
+  selector:
+    matchLabels:
+      app: ruilog-test-namespace-collector
+  template:
+    metadata:
+      labels:
+        app: ruilog-test-namespace-collector
+      annotations:
+        ruilog.io/config-version: "0.2.3"
+        ruilog.io/config-checksum: "87328d8263d46a00"
+        ruilog.io/credential-code: "agent-ruilog-test-namespace-collector-xxxxxx"
+        ruilog.io/credential-checksum: "0000000000000000"
+    spec:
+      terminationGracePeriodSeconds: 30
+      tolerations:
+        - operator: Exists
+      containers:
+        - name: fluent-bit
+          image: "ruilog-fluent-bit:0.2.3-arm64"
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: COLLECTOR_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: ruilog-test-namespace-collector-secret
+                  key: collector-key
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { cpu: 1000m, memory: 512Mi }
+          volumeMounts:
+            - name: varlog
+              mountPath: /var/log
+              readOnly: true
+            - name: db
+              mountPath: /var/lib/ruilog
+            - name: config
+              mountPath: /fluent-bit/etc
+      volumes:
+        - name: varlog
+          hostPath:
+            path: /var/log
+            type: Directory
+        - name: db
+          hostPath:
+            path: /var/lib/ruilog/ruilog-test-namespace
+            type: DirectoryOrCreate
+        - name: config
+          configMap:
+            name: ruilog-test-namespace-collector-config

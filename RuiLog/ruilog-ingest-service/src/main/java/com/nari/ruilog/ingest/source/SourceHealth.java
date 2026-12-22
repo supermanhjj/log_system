@@ -2,6 +2,8 @@ package com.nari.ruilog.ingest.source;
 
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -118,6 +120,58 @@ public class SourceHealth {
         } catch (RuntimeException ex) {
             log.warn("数据源静默事件写入失败：{}: {}", ex.getClass().getSimpleName(), ex.getMessage());
         }
+    }
+
+    /**
+     * 数据源已删除或已从来源列表消失时，立即收口其仍在“告警中”的日志静默事件。
+     *
+     * <p>不再出现在当前合并来源列表里的 key 不可能继续产生心跳，等待 24 小时陈旧回收
+     * 会让告警长期挂账；这里按当前来源全集做一次对账，只保留仍在监测的来源事件。
+     */
+    public void reconcileMissing(String tenant, Collection<String> presentKeys, Executor executor) {
+        String prefix = "source:" + tenant + ":";
+        LinkedHashMap<String, Boolean> present = new LinkedHashMap<>();
+        if (presentKeys != null) {
+            for (String key : presentKeys) {
+                if (key != null && !key.isEmpty()) {
+                    present.put(key, Boolean.TRUE);
+                }
+            }
+        }
+        StringBuilder sql = new StringBuilder("""
+                UPDATE platform_health_events
+                   SET status='已恢复', recovered_at=?, updated_at=?, health_status='ok',
+                       detail=CONCAT(COALESCE(detail, ''), ?)
+                 WHERE status='告警中' AND event_id LIKE ? ESCAPE '!'
+                """);
+        LocalDateTime now = LocalDateTime.now(ZoneOffset.UTC);
+        List<Object> args = new ArrayList<>();
+        args.add(now);
+        args.add(now);
+        args.add("（数据源已删除或已从来源列表移除，自动收口）");
+        args.add(escapeLike(prefix) + "%");
+        if (!present.isEmpty()) {
+            sql.append(" AND event_id NOT IN (");
+            boolean first = true;
+            for (String key : present.keySet()) {
+                if (!first) {
+                    sql.append(", ");
+                }
+                sql.append("?");
+                args.add(prefix + key);
+                first = false;
+            }
+            sql.append(")");
+        }
+        try {
+            executor.run(sql.toString(), args.toArray());
+        } catch (RuntimeException ex) {
+            log.warn("已删除数据源的静默事件收口失败：{}: {}", ex.getClass().getSimpleName(), ex.getMessage());
+        }
+    }
+
+    private static String escapeLike(String s) {
+        return s.replace("!", "!!").replace("%", "!%").replace("_", "!_");
     }
 
     /** 把长期没有评估的静默事件置为已恢复（避免假告警永久挂账）。 */

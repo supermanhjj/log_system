@@ -740,6 +740,11 @@ public class SourceService {
                     LogSchema.toInt(item.get("offlineMin"), LogSchema.toInt(settings.get("silence_offline_min"), 120)),
                     db::exec);
         }
+        // 自动发现失败或字段角色未配置时列表并不完整，不能据此误收口；完整列表下，
+        // 已删除/已从来源列表消失的数据源应立即恢复其静默告警，而不是再等 24 小时陈旧回收。
+        if (!discoveryEnabled || meta.get("error") == null) {
+            sourceHealth.reconcileMissing(tenant, keys, db::exec);
+        }
 
         items.sort(Comparator
                 .comparingInt((Map<String, Object> x) -> STATUS_RANK.getOrDefault(LogSchema.str(x.get("status")), 9))

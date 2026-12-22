@@ -332,12 +332,7 @@ public class StorageController {
         Map<String, Object> cfg = storage.readConfig();
 
         if ("drop".equals(mode)) {
-            IndexState state = storage.indexState(ix, cfg,
-                    ((Number) storage.clusterFs().get("nodes")).intValue() <= 1);
-            if (!"cold".equals(state.status())) {
-                throw BizException.badRequest("「" + name + "」当前状态为 " + state.status()
-                        + "（" + state.reason() + "），只允许删除已转冷的索引");
-            }
+            // 手动删除索引不受保留期/冷热状态限制，管理员确认后直接删除整个 logs-* 索引。
             try {
                 es.delete("/" + name);
             } catch (Exception ex) {
@@ -362,7 +357,7 @@ public class StorageController {
                     Map.of("query", Map.of("range", Map.of("@timestamp",
                             Map.of("lt", "now-" + retainDays + "d/d")))),
                     EsClient.params("refresh", "true", "conflicts", "proceed",
-                            "request_timeout", "120"));
+                            "timeout", "120s"));
             deleted = res.path("deleted").asLong(0);
         } catch (Exception ex) {
             throw EsClient.unavailable(ex);

@@ -1546,6 +1546,39 @@ ALTER TABLE ONLY users
 
 
 --
+-- Name: collector_configs / collector_apps; Type: TABLE; Schema: public; Owner: -
+-- 容器采集端配置：一个(租户, 命名空间)一条配置，应用清单挂在 collector_apps 下。
+--
+
+CREATE TABLE collector_configs (
+    id serial PRIMARY KEY,
+    tenant_id text DEFAULT '' NOT NULL,
+    namespace text NOT NULL,
+    name text NOT NULL,
+    cluster_id text DEFAULT 'default' NOT NULL,
+    image_repo text DEFAULT 'ruilog-fluent-bit' NOT NULL,
+    image_version text DEFAULT '0.2.2' NOT NULL,
+    image_arch text DEFAULT 'amd64' NOT NULL,
+    credential_code text DEFAULT '' NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+CREATE UNIQUE INDEX uq_collector_configs_tenant_ns ON collector_configs USING btree (tenant_id, namespace);
+
+CREATE TABLE collector_apps (
+    id serial PRIMARY KEY,
+    collector_id integer NOT NULL,
+    container_name text NOT NULL,
+    app_name text NOT NULL,
+    multiline text DEFAULT 'ruilog-managed' NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+CREATE UNIQUE INDEX uq_collector_apps_container ON collector_apps USING btree (collector_id, container_name);
+
+
+--
 -- PostgreSQL database dump complete
 --
 

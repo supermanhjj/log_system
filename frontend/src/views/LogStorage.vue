@@ -258,7 +258,7 @@ async function doDrop(row) {
   try {
     await ElMessageBox.confirm(
       `将删除整个索引「${row.name}」（${row.sizeText} / ${row.docs} 条文档），`
-      + '该索引的数据将无法恢复。仅冷索引允许删除，确定继续？',
+      + '该索引及其中的全部日志将无法恢复，确定继续？',
       '删除索引',
       { type: 'error', confirmButtonText: '删除索引', cancelButtonText: '取消' },
     )
@@ -621,7 +621,6 @@ watch(rangeLabel, () => loadCapacity())
                   @click="doClean(row)"
                 >清理过期</el-button>
                 <el-button
-                  v-if="row.status === 'cold'"
                   size="small" type="danger" plain
                   :disabled="!canClean"
                   @click="doDrop(row)"
