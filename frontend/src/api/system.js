@@ -119,6 +119,16 @@ export async function putParams(items) {
   return data
 }
 
+export async function getExportConfig() {
+  const { data } = await client.get('/export-config')
+  return data
+}
+
+export async function putExportConfig(items) {
+  const { data } = await client.put('/export-config', { items })
+  return data
+}
+
 export async function listAudit(params) {
   const { data } = await client.get('/audit', { params: toQuery(params) })
   return data

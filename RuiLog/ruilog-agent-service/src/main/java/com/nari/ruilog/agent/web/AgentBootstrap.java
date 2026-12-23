@@ -95,9 +95,11 @@ public class AgentBootstrap implements ApplicationRunner {
                         tenant_allow {{jsonArr}},
                         key_hash     TEXT NOT NULL DEFAULT '',
                         last_seen    TIMESTAMPTZ,
+                        retire_at    TIMESTAMPTZ,
                         created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
                     )
                     """));
+            jdbc.execute("ALTER TABLE log_collectors ADD COLUMN IF NOT EXISTS retire_at TIMESTAMPTZ");
             // 容器采集端在平台侧保存的配置：一个命名空间一个采集端，应用清单挂在其下。
             // 这样后续新增 app 不需要重复填租户/命名空间，也能生成不含 Secret 的更新 YAML。
             jdbc.execute("""

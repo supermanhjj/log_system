@@ -317,6 +317,7 @@ CREATE TABLE IF NOT EXISTS `log_collectors` (
   `tenant_allow` VARCHAR(1024) NOT NULL DEFAULT '[]',
   `key_hash` VARCHAR(1024) NOT NULL DEFAULT '',
   `last_seen` DATETIME(3),
+  `retire_at` DATETIME(3) DEFAULT NULL,
   `created_at` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
   PRIMARY KEY (`id`),
   UNIQUE KEY `log_collectors_code_key` (`code`)
@@ -389,6 +390,28 @@ CREATE TABLE IF NOT EXISTS `saved_views` (
   `updated_at` DATETIME(3) DEFAULT CURRENT_TIMESTAMP(3),
   PRIMARY KEY (`id`),
   UNIQUE KEY `saved_views_tenant_id_owner_name_key` (`tenant_id`, `owner`, `name`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `log_export_tasks` (
+  `task_id` VARCHAR(64) NOT NULL,
+  `tenant_id` VARCHAR(191) NOT NULL,
+  `owner` VARCHAR(191) NOT NULL,
+  `status` VARCHAR(32) NOT NULL,
+  `request_payload` LONGTEXT NOT NULL,
+  `total` BIGINT NOT NULL DEFAULT -1,
+  `processed` BIGINT NOT NULL DEFAULT 0,
+  `file_name` VARCHAR(255) NOT NULL DEFAULT '',
+  `file_path` VARCHAR(1024) NOT NULL DEFAULT '',
+  `file_size` BIGINT NOT NULL DEFAULT 0,
+  `error_message` VARCHAR(1024) NOT NULL DEFAULT '',
+  `note` VARCHAR(512) NOT NULL DEFAULT '',
+  `created_at` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  `updated_at` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  `finished_at` DATETIME(3),
+  `expires_at` DATETIME(3),
+  PRIMARY KEY (`task_id`),
+  KEY `idx_log_export_tasks_owner` (`owner`, `created_at`),
+  KEY `idx_log_export_tasks_status` (`status`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS `storage_config` (

@@ -26,12 +26,19 @@ final class SearchLimits {
         return Math.max(1, raw);
     }
 
-    /** 返回 from；超出可翻页窗口时抛 400，提示收窄条件或走导出。 */
+    /** 当前每页条数下允许在线浏览的最大页码（向下取整，最后一页必须完整落在窗口内）。 */
+    static int maxPage(int pageSize) {
+        int size = pageSize(pageSize);
+        return Math.max(1, MAX_WINDOW / size);
+    }
+
+    /** 返回 from；超出可翻页窗口时抛 400，提示收窄条件或使用日志导出。 */
     static long from(int page, int pageSize) {
         long from = (long) (page(page) - 1) * pageSize(pageSize);
         if (from + pageSize > MAX_WINDOW) {
-            throw BizException.badRequest("翻页超出上限：最多可浏览前 " + MAX_WINDOW
-                    + " 条（当前 from=" + from + "）。请用时间范围或过滤条件收窄结果，导出请用 /export");
+            throw BizException.badRequest("翻页超出上限：最多可在线浏览前 " + MAX_WINDOW
+                    + " 条（当前每页 " + pageSize(pageSize) + " 条，最多 " + maxPage(pageSize)
+                    + " 页）。请收窄时间范围或过滤条件，或使用“导出结果”导出全部命中");
         }
         return from;
     }

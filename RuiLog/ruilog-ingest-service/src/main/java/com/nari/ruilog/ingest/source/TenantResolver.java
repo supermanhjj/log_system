@@ -14,6 +14,7 @@ import org.springframework.stereotype.Component;
 import com.nari.ruilog.ingest.db.IngestDb;
 import com.nari.ruilog.ingest.schema.LogSchema;
 import com.nari.ruilog.ingest.util.Json;
+import com.nari.ruilog.common.db.CollectorCredentials;
 
 /**
  * 采集器通道的租户归属判定（Python derive_tenant 移植，安全关键路径）。
@@ -221,17 +222,16 @@ public class TenantResolver {
         String digest = sha256(key.trim());
         try {
             List<Map<String, Object>> rows = db.query(
-                    "SELECT code, name, tenant_allow FROM log_collectors WHERE key_hash=?", digest);
-            if (!rows.isEmpty()) {
-                Map<String, Object> row = rows.get(0);
-                List<String> allow = new ArrayList<>();
-                Object raw = row.get("tenant_allow");
-                if (raw != null) {
-                    for (Object o : Json.listOf(raw instanceof String s ? s : Json.write(raw))) {
-                        allow.add(String.valueOf(o));
-                    }
+                    "SELECT * FROM log_collectors WHERE key_hash=? ORDER BY id DESC", digest);
+            for (Map<String, Object> row : rows) {
+                if (CollectorCredentials.isRetired(row)) {
+                    continue;
                 }
+                List<String> allow = CollectorCredentials.tenantAllow(row.get("tenant_allow"));
                 return new Collector(LogSchema.str(row.get("code")), LogSchema.str(row.get("name")), allow, false);
+            }
+            if (!rows.isEmpty()) {
+                return null;
             }
         } catch (RuntimeException ex) {
             log.warn("采集器凭证台账查询失败，沿用环境变量凭证：{}: {}", ex.getClass().getSimpleName(), ex.getMessage());

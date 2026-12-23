@@ -26,6 +26,7 @@ import jakarta.servlet.http.HttpServletRequest;
 public class ParamController {
 
     private static final String INTERNAL_PREFIX = "migration.";
+    private static final String EXPORT_PREFIX = "search_export_";
 
     private final JdbcTemplate jdbc;
     private final SystemSecurity security;
@@ -138,7 +139,7 @@ public class ParamController {
         Map<String, Map<String, Object>> out = new LinkedHashMap<>();
         for (Map<String, Object> r : jdbc.queryForList("SELECT * FROM system_params ORDER BY pkey")) {
             String key = String.valueOf(r.get("pkey"));
-            if (!key.startsWith(INTERNAL_PREFIX)) {
+            if (!key.startsWith(INTERNAL_PREFIX) && !key.startsWith(EXPORT_PREFIX)) {
                 out.put(key, r);
             }
         }

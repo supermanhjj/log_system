@@ -133,6 +133,7 @@ public final class AgentPackage {
                 URI          /heartbeat
                 Format       json
                 Header       Content-Type application/json
+                Header       X-Collector-Key ${COLLECTOR_KEY}
                 Retry_Limit  False
 
             # ---- 业务日志：应用直接输出的一行一条 JSON ----
@@ -316,6 +317,7 @@ public final class AgentPackage {
                 URI          /heartbeat
                 Format       json
                 Header       Content-Type application/json
+                Header       X-Collector-Key ${COLLECTOR_KEY}
                 Retry_Limit  False
 
             [OUTPUT]

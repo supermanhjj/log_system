@@ -5,8 +5,10 @@ import { ElMessage } from 'element-plus'
 import { Download, Refresh } from '@element-plus/icons-vue'
 import {
   exportAuditCsv,
+  getExportConfig,
   getParams,
   listAudit,
+  putExportConfig,
   putParams,
 } from '../api/system'
 import { useAppStore } from '../stores/app'
@@ -21,6 +23,7 @@ const me = computed(() => auth.user || {})
 // ---- 页签：按权限决定可见性 ----
 const TABS = [
   { key: 'params', label: '系统参数', perm: ['param', 'view'] },
+  { key: 'export', label: '日志导出', perm: ['param', 'view'] },
   { key: 'audit', label: '审计日志', perm: ['audit', 'view'] },
 ]
 const visibleTabs = computed(() => TABS.filter((t) => auth.has(t.perm[0], t.perm[1])))
@@ -84,6 +87,72 @@ async function saveParams() {
   }
 }
 
+// ---- 日志导出配置 ----
+const exportLoading = ref(false)
+const exportError = ref('')
+const exportSaving = ref(false)
+const exportItems = ref([])
+const exportForm = reactive({})
+const exportNote = ref('')
+
+async function loadExportConfig() {
+  exportLoading.value = true
+  exportError.value = ''
+  try {
+    const res = await getExportConfig()
+    exportItems.value = res.items || []
+    exportNote.value = res.note || ''
+    Object.keys(exportForm).forEach((k) => delete exportForm[k])
+    exportItems.value.forEach((p) => {
+      exportForm[p.key] = p.type === 'int' ? Number(p.value) : p.value
+    })
+  } catch (e) {
+    exportError.value = errText(e, '日志导出配置加载失败')
+  } finally {
+    exportLoading.value = false
+  }
+}
+
+async function saveExportConfig() {
+  const items = {}
+  for (const p of exportItems.value) {
+    const raw = exportForm[p.key]
+    if (p.type === 'int') {
+      const n = Number(raw)
+      if (raw === '' || raw === null || raw === undefined || !Number.isInteger(n)) {
+        ElMessage.warning(`「${p.label}」必须是整数`)
+        return
+      }
+      if (n < p.min || n > p.max) {
+        ElMessage.warning(`「${p.label}」需在 ${p.min}–${p.max} 之间`)
+        return
+      }
+      items[p.key] = String(n)
+    } else {
+      const text = String(raw ?? '').trim()
+      if (!text) {
+        ElMessage.warning(`「${p.label}」不能为空`)
+        return
+      }
+      items[p.key] = text
+    }
+  }
+  if (Number(items.search_export_max_active_per_tenant) < Number(items.search_export_max_active_per_user)) {
+    ElMessage.warning('「单租户并发任务」不能小于「单账号并发任务」')
+    return
+  }
+  exportSaving.value = true
+  try {
+    const res = await putExportConfig(items)
+    ElMessage.success(res.message || '日志导出配置已保存')
+    loadExportConfig()
+  } catch (e) {
+    ElMessage.error(errText(e, '保存失败'))
+  } finally {
+    exportSaving.value = false
+  }
+}
+
 // ---- 审计日志 ----
 const auditLoading = ref(false)
 const auditError = ref('')
@@ -133,11 +202,13 @@ const canExport = computed(() => activeTab.value === 'audit' && auth.has('audit'
 
 function reloadActive() {
   if (activeTab.value === 'params') loadParams()
+  else if (activeTab.value === 'export') loadExportConfig()
   else loadAudit()
 }
 
 function onTabChange(key) {
   if (key === 'params' && !paramList.value.length) loadParams()
+  if (key === 'export' && !exportItems.value.length) loadExportConfig()
   if (key === 'audit' && !auditItems.value.length) loadAudit()
 }
 
@@ -163,7 +234,7 @@ onMounted(async () => {
       <div class="head-bar">
         <div>
           <h1 class="title">系统设置</h1>
-          <p class="desc">系统参数与操作审计，变更实时生效</p>
+          <p class="desc">系统参数、日志导出与操作审计，变更实时生效</p>
         </div>
         <div class="head-actions">
           <el-button :icon="Refresh" @click="reloadActive">刷新</el-button>
@@ -217,6 +288,38 @@ onMounted(async () => {
           </div>
         </div>
         <p v-if="paramNote" class="note">{{ paramNote }}</p>
+      </div>
+
+      <!-- ================= 日志导出 ================= -->
+      <div v-else-if="activeTab === 'export'">
+        <el-alert v-if="exportError" type="error" :closable="false" show-icon :title="exportError" class="block-alert" />
+        <div v-loading="exportLoading" class="param-body">
+          <div v-for="p in exportItems" :key="p.key" class="param-row">
+            <label class="param-label">{{ p.label }}</label>
+            <div class="param-control">
+              <el-input-number
+                v-if="p.type === 'int'"
+                v-model="exportForm[p.key]"
+                :min="p.min"
+                :max="p.max"
+                :step="1"
+                controls-position="right"
+                style="width: 170px"
+              />
+              <el-input v-else v-model="exportForm[p.key]" style="width: 300px" />
+              <span v-if="p.unit" class="param-note">{{ p.unit }}</span>
+              <span class="param-note">{{ p.note }}</span>
+            </div>
+          </div>
+          <div class="param-row">
+            <span class="param-label"></span>
+            <div class="param-control">
+              <el-button type="primary" :loading="exportSaving" :disabled="!auth.has('param', 'update')" @click="saveExportConfig">保存</el-button>
+              <el-button @click="loadExportConfig">重置</el-button>
+            </div>
+          </div>
+        </div>
+        <p v-if="exportNote" class="note">{{ exportNote }}</p>
       </div>
 
       <!-- ================= 审计日志 ================= -->

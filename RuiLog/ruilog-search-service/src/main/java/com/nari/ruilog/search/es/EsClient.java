@@ -47,6 +47,7 @@ public class EsClient {
     private final Duration timeout;
     private final HttpClient http;
     private final ObjectMapper mapper = new ObjectMapper();
+    private volatile String cachedVersion;
 
     public EsClient() {
         this.baseUrl = resolveUrl();
@@ -275,6 +276,116 @@ public class EsClient {
         JsonNode node = post("/" + index + "/_search", body, null);
         return mapper.convertValue(node, new TypeReference<Map<String, Object>>() {
         });
+    }
+
+    /** ES 版本号（如 7.10.2 / 8.5.3），拿不到返回空串；结果缓存，避免每次游标翻页都探测。 */
+    public String version() {
+        String cached = cachedVersion;
+        if (cached != null && !cached.isEmpty()) {
+            return cached;
+        }
+        try {
+            JsonNode node = get("/", null);
+            String version = node.path("version").path("number").asText("");
+            if (!version.isEmpty()) {
+                cachedVersion = version;
+            }
+            return version;
+        } catch (Exception ex) {
+            log.debug("探测 ES 版本失败：{}", ex.getMessage());
+            return "";
+        }
+    }
+
+    /**
+     * 打开 Point-in-Time（ES ≥ 7.10）。PIT 搜索必须走 /_search 而不能带索引路径，
+     * 返回的 pit_id 每次响应都可能变化，调用方需要持续使用最新值。
+     *
+     * <p>兼容性：ES 7.10+/8.x 正常返回 {"id":"..."}；同时兼容个别版本或代理返回裸文本 id 的情况。
+     */
+    public String openPit(String index, String keepAlive) {
+        String alive = keepAlive == null || keepAlive.isBlank() ? "2m" : keepAlive;
+        String path = "/" + index + "/_pit";
+        String query = "?keep_alive=" + URLEncoder.encode(alive, StandardCharsets.UTF_8);
+        HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(baseUrl + path + query))
+                .timeout(timeout)
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json")
+                .POST(HttpRequest.BodyPublishers.noBody());
+        if (authorization != null) {
+            builder.header("Authorization", authorization);
+        }
+        String text;
+        try {
+            HttpResponse<String> resp = http.send(builder.build(),
+                    HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            if (resp.statusCode() >= 400) {
+                throw new SearchError("POST " + path + " -> HTTP " + resp.statusCode()
+                        + ": " + truncate(resp.body(), 400), resp.statusCode());
+            }
+            text = resp.body() == null ? "" : resp.body().trim();
+        } catch (SearchError ex) {
+            throw ex;
+        } catch (Exception ex) {
+            throw new SearchError("POST " + path + " 请求失败: "
+                    + ex.getClass().getSimpleName() + " " + truncate(String.valueOf(ex.getMessage()), 160));
+        }
+        String id = "";
+        if (text.startsWith("{")) {
+            try {
+                id = mapper.readTree(text).path("id").asText("");
+            } catch (Exception ex) {
+                throw new SearchError("解析 PIT 响应失败: " + truncate(ex.getMessage(), 160));
+            }
+        } else if (text.length() >= 2 && text.startsWith("\"") && text.endsWith("\"")) {
+            id = text.substring(1, text.length() - 1);
+        } else {
+            id = text;
+        }
+        if (id.isEmpty()) {
+            throw new SearchError("ES 打开 PIT 未返回 id");
+        }
+        return id;
+    }
+
+    public Map<String, Object> searchPit(Map<String, Object> body) {
+        JsonNode node = post("/_search", body, null);
+        return mapper.convertValue(node, new TypeReference<Map<String, Object>>() {
+        });
+    }
+
+    /** 关闭 PIT；过期或已被关闭时忽略错误，避免影响主流程。 */
+    public void closePitQuietly(String pitId) {
+        if (pitId == null || pitId.isBlank()) {
+            return;
+        }
+        try {
+            request("DELETE", "/_pit", Map.of("id", pitId), null);
+        } catch (Exception ex) {
+            log.debug("关闭 PIT 失败（可忽略）：{}", ex.getMessage());
+        }
+    }
+
+    /** scroll 通道：批量导出不上 from/size 深翻页，也不依赖 ES 7/8 的 PIT 版本差异。 */
+    public Map<String, Object> scrollStart(String index, Map<String, Object> body, String keepAlive) {
+        JsonNode node = post("/" + index + "/_search", body, params("scroll", keepAlive));
+        return mapper.convertValue(node, new TypeReference<Map<String, Object>>() {
+        });
+    }
+
+    public Map<String, Object> scrollNext(String scrollId, String keepAlive) {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("scroll", keepAlive);
+        body.put("scroll_id", scrollId);
+        JsonNode node = post("/_search/scroll", body, null);
+        return mapper.convertValue(node, new TypeReference<Map<String, Object>>() {
+        });
+    }
+
+    public void scrollClear(String scrollId) {
+        if (scrollId != null && !scrollId.isBlank()) {
+            request("DELETE", "/_search/scroll", Map.of("scroll_id", java.util.List.of(scrollId)), null);
+        }
     }
 
     /** PPL/直方图需要知道 HTTP 状态码时用它（400 与 502 的语义要区分）。 */

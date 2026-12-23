@@ -8,7 +8,10 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
+import java.sql.SQLException;
+import java.sql.Timestamp;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.LinkedHashMap;
@@ -38,7 +41,10 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.nari.ruilog.agent.pkg.AgentPackage;
 import com.nari.ruilog.agent.pkg.ContainerCollectorYaml;
 import com.nari.ruilog.agent.security.AgentSecurity;
+import com.nari.ruilog.common.db.CollectorCredentials;
 import com.nari.ruilog.common.db.Jsonb;
+import com.nari.ruilog.common.db.RuiLogJdbcTemplate;
+import com.nari.ruilog.common.db.UniqueConstraintIndex;
 import com.nari.ruilog.common.security.TenantSecurity;
 import com.nari.ruilog.common.web.BizException;
 
@@ -137,10 +143,12 @@ public class AgentController {
         if (hostname.isEmpty()) {
             hostname = "unknown";
         }
+        CollectorAuth collector = requireCollectorCredential(collectorKey);
         long serverTs = System.currentTimeMillis();
         List<String> degraded = new ArrayList<>();
 
-        // 采集端无 JWT：租户取心跳 body；未传则用历史默认租户（现有采集端都没传，不能因此拒收）。
+        // 采集端无 JWT：先校验 X-Collector-Key 有效且未过过渡期；租户取心跳 body，
+        // 未传则用历史默认租户（需在凭证 tenant_allow 允许范围内）。
         // 显式传了但租户不存在/停用则直接 400，避免静默归到 i6000 掩盖配置错误。
         String rawTenant = str(body.get("tenant")).trim();
         String tenant = rawTenant.isEmpty() ? AgentView.DEFAULT_TENANT : rawTenant;
@@ -156,6 +164,10 @@ public class AgentController {
             } catch (RuntimeException ex) {
                 degraded.add("tenant-check: " + truncate(String.valueOf(ex.getMessage()), 120));
             }
+        }
+
+        if (!collector.tenantAllow().isEmpty() && !collector.tenantAllow().contains(tenant)) {
+            throw BizException.forbidden("采集器凭证无权访问租户「" + tenant + "」");
         }
 
         // 当前 dummy 心跳不带 IP：以服务端真实观测到的连接对端为准，不造数据。
@@ -184,15 +196,11 @@ public class AgentController {
             degraded.add("redis: " + str(rec.getOrDefault("redisError", "unavailable")));
         }
 
-        // 采集器凭证的在线时间：心跳带上 X-Collector-Key，按 key_hash 反查 code 刷新 last_seen，
-        // 否则「采集器管理」里永远是「从未上线」，还无法判断凭证是否真的在用。
-        if (collectorKey != null && !collectorKey.isBlank()) {
-            try {
-                jdbc.update("UPDATE log_collectors SET last_seen = now() WHERE key_hash = ?",
-                        sha256Hex(collectorKey.trim()));
-            } catch (RuntimeException ex) {
-                degraded.add("collector-seen: " + truncate(String.valueOf(ex.getMessage()), 120));
-            }
+        // 采集器凭证已在上方完成校验，这里刷新对应台账的最近使用时间。
+        try {
+            jdbc.update("UPDATE log_collectors SET last_seen = now() WHERE code = ?", collector.code());
+        } catch (RuntimeException ex) {
+            degraded.add("collector-seen: " + truncate(String.valueOf(ex.getMessage()), 120));
         }
 
         List<Map<String, Object>> commands = new ArrayList<>();
@@ -507,11 +515,17 @@ public class AgentController {
 
     @PostMapping("/commands/{commandId}/ack")
     public Map<String, Object> ackCommand(@PathVariable long commandId,
-                                          @RequestBody(required = false) Map<String, Object> payload) {
+                                          @RequestBody(required = false) Map<String, Object> payload,
+                                          @RequestHeader(value = "X-Collector-Key", required = false) String collectorKey) {
+        CollectorAuth collector = requireCollectorCredential(collectorKey);
         List<Map<String, Object>> rows = jdbc.queryForList(
                 "SELECT * FROM agent_commands WHERE id = ?", commandId);
         if (rows.isEmpty()) {
             throw BizException.notFound("指令不存在");
+        }
+        String commandTenant = str(rows.get(0).get("tenant_id"));
+        if (!collector.tenantAllow().isEmpty() && !collector.tenantAllow().contains(commandTenant)) {
+            throw BizException.forbidden("采集器凭证无权确认该指令");
         }
         Map<String, Object> body = payload == null ? Map.of() : payload;
         String status = "acked".equals(str(body.get("status"))) ? "acked" : "failed";
@@ -823,6 +837,30 @@ public class AgentController {
     public ResponseEntity<byte[]> installYaml(@RequestBody(required = false) Map<String, Object> payload,
                                               @RequestParam(required = false) String tenant,
                                               @RequestHeader(value = "Authorization", required = false) String auth) {
+        for (int attempt = 0; attempt < 2; attempt++) {
+            try {
+                return installYamlAttempt(payload, tenant, auth);
+            } catch (BizException ex) {
+                throw ex;
+            } catch (RuntimeException ex) {
+                // 首次创建同一租户+命名空间时并发请求会撞唯一索引；整个事务已回滚，重跑一次即可
+                // 进入已存在分支，按更新处理，不能把半更新或半签发留在库里。
+                if (isUniqueConflict(ex) && attempt == 0) {
+                    log.info("采集端配置并发创建冲突，事务已回滚并重试一次：租户 {}，命名空间 {}",
+                            tenant, str(mapOf(payload).get("namespace")));
+                    continue;
+                }
+                if (isUniqueConflict(ex)) {
+                    throw new BizException(500, "采集端配置并发保存失败，请重试");
+                }
+                throw new BizException(500, "保存采集端配置失败：" + ex.getMessage());
+            }
+        }
+        throw new BizException(500, "保存采集端配置失败");
+    }
+
+    private ResponseEntity<byte[]> installYamlAttempt(Map<String, Object> payload,
+                                                      String tenant, String auth) {
         TenantSecurity.Identity identity = security.currentIdentity(auth);
         String effective = security.resolveTenant(identity, tenant);
         if ("all".equals(effective)) {
@@ -844,10 +882,13 @@ public class AgentController {
             throw BizException.forbidden("命名空间「" + namespace + "」属于其他租户，当前账号无权为其生成配置");
         }
 
+        return inTransaction(() -> {
         Map<String, Object> existing = null;
         Long existingId = null;
+        // 同一租户+命名空间串行化：已有配置锁行，首次创建由唯一索引兜底并在外层重试一次。
         List<Map<String, Object>> erows = jdbc.queryForList(
-                "SELECT * FROM collector_configs WHERE tenant_id = ? AND namespace = ?", effective, namespace);
+                "SELECT * FROM collector_configs WHERE tenant_id = ? AND namespace = ? FOR UPDATE",
+                effective, namespace);
         if (!erows.isEmpty()) {
             existing = erows.get(0);
             existingId = ((Number) existing.get("id")).longValue();
@@ -1022,51 +1063,41 @@ public class AgentController {
         try {
             yaml = ContainerCollectorYaml.renderYaml(params);
         } catch (RuntimeException ex) {
-            if (issued && code != null) {
-                revokeCollector(code);
-            }
             throw new BizException(500, "采集端 YAML 生成失败：" + ex.getMessage());
         }
 
         String storedCode = issued ? code : ((oldCode.isEmpty() && "none".equals(credential)) ? "" : oldCode);
         long collectorId;
-        try {
-            if (existing == null) {
-                jdbc.update("""
-                        INSERT INTO collector_configs
-                          (tenant_id, namespace, name, cluster_id, image_repo, image_version, image_arch, credential_code)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                        """, effective, namespace, collectorName, clusterId, imageRepo, imageVersion,
-                        imageArch, storedCode == null ? "" : storedCode);
-                collectorId = jdbc.queryForObject(
-                        "SELECT id FROM collector_configs WHERE tenant_id = ? AND namespace = ?",
-                        Long.class, effective, namespace);
-            } else {
-                collectorId = existingId;
-                jdbc.update("""
-                        UPDATE collector_configs
-                           SET cluster_id = ?, image_repo = ?, image_version = ?, image_arch = ?,
-                               credential_code = ?, updated_at = now()
-                         WHERE id = ?
-                        """, clusterId, imageRepo, imageVersion, imageArch,
-                        storedCode == null ? "" : storedCode, collectorId);
-            }
-            jdbc.update("DELETE FROM collector_apps WHERE collector_id = ?", collectorId);
-            for (ContainerCollectorYaml.App app : apps) {
-                jdbc.update("""
-                        INSERT INTO collector_apps (collector_id, container_name, app_name, multiline, updated_at)
-                        VALUES (?, ?, ?, ?, now())
-                        """, collectorId, app.containerName, app.appName, app.multiline);
-            }
-        } catch (RuntimeException ex) {
-            if (issued && code != null) {
-                revokeCollector(code);
-            }
-            throw new BizException(500, "保存采集端配置失败：" + ex.getMessage());
+        if (existing == null) {
+            jdbc.update("""
+                    INSERT INTO collector_configs
+                      (tenant_id, namespace, name, cluster_id, image_repo, image_version, image_arch, credential_code)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """, effective, namespace, collectorName, clusterId, imageRepo, imageVersion,
+                    imageArch, storedCode == null ? "" : storedCode);
+            collectorId = jdbc.queryForObject(
+                    "SELECT id FROM collector_configs WHERE tenant_id = ? AND namespace = ?",
+                    Long.class, effective, namespace);
+        } else {
+            collectorId = existingId;
+            jdbc.update("""
+                    UPDATE collector_configs
+                       SET cluster_id = ?, image_repo = ?, image_version = ?, image_arch = ?,
+                           credential_code = ?, updated_at = now()
+                     WHERE id = ?
+                    """, clusterId, imageRepo, imageVersion, imageArch,
+                    storedCode == null ? "" : storedCode, collectorId);
         }
-        // 重签凭证成功后，旧凭证不再保留，避免多个有效 key 同时存在
+        jdbc.update("DELETE FROM collector_apps WHERE collector_id = ?", collectorId);
+        for (ContainerCollectorYaml.App app : apps) {
+            jdbc.update("""
+                    INSERT INTO collector_apps (collector_id, container_name, app_name, multiline, updated_at)
+                    VALUES (?, ?, ?, ?, now())
+                    """, collectorId, app.containerName, app.appName, app.multiline);
+        }
+        // 新凭证与配置写入同一事务；旧凭证进入过渡期而不是立即删除，避免旧采集端滚动更新时 401。
         if (issued && code != null && !oldCode.isEmpty() && !oldCode.equals(code)) {
-            revokeCollector(oldCode);
+            retireCollector(oldCode);
         }
 
         String fileName = ContainerCollectorYaml.fileName(params);
@@ -1090,6 +1121,7 @@ public class AgentController {
         return ResponseEntity.ok().headers(responseHeaders)
                 .contentType(MediaType.parseMediaType("text/yaml;charset=UTF-8"))
                 .body(yaml.getBytes(StandardCharsets.UTF_8));
+        });
     }
 
     @PostMapping("/install-package")
@@ -1330,11 +1362,14 @@ public class AgentController {
         if (!security.isAdmin(identity)) {
             throw BizException.forbidden("仅平台管理员可查看采集器凭证台账");
         }
+        purgeExpiredCollectors();
         List<Map<String, Object>> items = new ArrayList<>();
         for (Map<String, Object> r : jdbc.queryForList("""
                 SELECT id, code, name, tenant_allow, last_seen, created_at
-                  FROM log_collectors ORDER BY id DESC
-                """)) {
+                  FROM log_collectors
+                 WHERE retire_at IS NULL OR retire_at > ?
+                 ORDER BY id DESC
+                """, Timestamp.from(Instant.now()))) {
             Map<String, Object> item = new LinkedHashMap<>();
             item.put("id", r.get("id"));
             item.put("code", r.get("code"));
@@ -1402,6 +1437,61 @@ public class AgentController {
         }
         jdbc.update("DELETE FROM log_collectors WHERE code = ?", code);
         return true;
+    }
+
+    /** 重签后旧凭证进入过渡期，不立即删除，避免集群滚动更新期间出现 401。 */
+    private void retireCollector(String code) {
+        jdbc.update("UPDATE log_collectors SET retire_at = ? WHERE code = ? AND retire_at IS NULL",
+                Timestamp.from(Instant.now().plus(CollectorCredentials.ROTATION_GRACE)), code);
+    }
+
+    private void purgeExpiredCollectors() {
+        try {
+            jdbc.update("DELETE FROM log_collectors WHERE retire_at IS NOT NULL AND retire_at <= ?",
+                    Timestamp.from(Instant.now()));
+        } catch (RuntimeException ex) {
+            log.debug("清理过期采集器凭证失败：{}", truncate(String.valueOf(ex.getMessage()), 120));
+        }
+    }
+
+    private record CollectorAuth(String code, String name, List<String> tenantAllow) {
+    }
+
+    private CollectorAuth requireCollectorCredential(String key) {
+        if (key == null || key.isBlank()) {
+            throw BizException.unauthorized("缺少采集器凭证（X-Collector-Key）");
+        }
+        List<Map<String, Object>> rows;
+        try {
+            rows = jdbc.queryForList("SELECT * FROM log_collectors WHERE key_hash = ? ORDER BY id DESC",
+                    sha256Hex(key.trim()));
+        } catch (RuntimeException ex) {
+            throw new BizException(503, "采集器凭证校验失败：" + truncate(String.valueOf(ex.getMessage()), 120));
+        }
+        for (Map<String, Object> row : rows) {
+            if (CollectorCredentials.isRetired(row)) {
+                continue;
+            }
+            return new CollectorAuth(str(row.get("code")), str(row.get("name")),
+                    CollectorCredentials.tenantAllow(row.get("tenant_allow")));
+        }
+        throw BizException.unauthorized("采集器凭证无效或已过期");
+    }
+
+    private <T> T inTransaction(java.util.function.Supplier<T> work) {
+        if (jdbc instanceof RuiLogJdbcTemplate tx) {
+            return tx.inTransaction(work);
+        }
+        return work.get();
+    }
+
+    private static boolean isUniqueConflict(Throwable ex) {
+        for (Throwable t = ex; t != null; t = t.getCause()) {
+            if (t instanceof SQLException sql && UniqueConstraintIndex.isUniqueViolation(sql)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

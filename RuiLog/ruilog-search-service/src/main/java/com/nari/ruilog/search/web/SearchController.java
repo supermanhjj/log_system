@@ -105,6 +105,14 @@ public class SearchController {
     /** 精确总数开关：大索引可关掉，退化为 10000 上限的估算。 */
     private static final boolean EXACT_TOTAL = boolEnv("SEARCH_TRACK_TOTAL_HITS", true);
 
+    /** 在线游标翻页的 PIT keepalive；每次翻页都会续期。 */
+    private static final String CURSOR_KEEPALIVE = env("SEARCH_CURSOR_KEEPALIVE", "5m");
+
+    /** 跳页时单批跳过的条数（search_after 大批量扫描，只取 sort 不取 _source）。 */
+    private static final int CURSOR_SEEK_BATCH = Math.max(1, intEnv("SEARCH_CURSOR_SEEK_BATCH", 5000));
+    /** 单次跳页最多扫描批次数，避免一次跳转把集群打满。 */
+    private static final int CURSOR_SEEK_MAX_BATCHES = Math.max(1, intEnv("SEARCH_CURSOR_SEEK_MAX_BATCHES", 200));
+
     /** 租户/来源展示名的短缓存：检索热路径不该每页都查一次库。 */
     private static final long META_TTL_MS = Math.max(0,
             (long) (doubleEnv("SEARCH_META_CACHE_SECONDS", 30) * 1000));
@@ -200,7 +208,7 @@ public class SearchController {
         return out;
     }
 
-    private static String indexFor(String tenant) {
+    static String indexFor(String tenant) {
         if (tenant == null || tenant.isEmpty() || "all".equals(tenant) || "*".equals(tenant)) {
             return "logs-*";
         }
@@ -218,10 +226,35 @@ public class SearchController {
         String idx = indexFor(tenant);
         Map<String, Object> timeRange = mapOf(req.get("timeRange"));
         Map<String, Object> filters = mapOf(req.get("filters"));
+        String pageRaw = str(req.get("page")).trim();
         int page = SearchLimits.page(intOf(req.get("page"), 1));
+        Integer requestedPage = pageRaw.isEmpty() ? null : page;
         int pageSize = SearchLimits.pageSize(intOf(req.get("pageSize"), 20));
-        long from = SearchLimits.from(page, pageSize);
+        Map<String, Object> sortReq = mapOf(req.get("sort"));
+        String cursorToken = str(req.get("cursor")).trim();
+        String closeCursor = str(req.get("closeCursor")).trim();
+        if (!closeCursor.isEmpty()) {
+            closeCursorQuietly(closeCursor, tenant);
+        }
+        boolean cursorMode = boolOf(req.get("cursorMode")) || !cursorToken.isEmpty();
 
+        long t0 = System.nanoTime();
+        if (cursorMode) {
+            try {
+                Map<String, Object> out = queryCursor(tenant, idx, timeRange, filters, pageSize, sortReq, cursorToken, requestedPage);
+                recordMetric(tenant, idx, "query", round1((System.nanoTime() - t0) / 1_000_000.0), true);
+                return out;
+            } catch (BizException ex) {
+                recordMetric(tenant, idx, "query", round1((System.nanoTime() - t0) / 1_000_000.0), false);
+                throw ex;
+            } catch (RuntimeException ex) {
+                recordMetric(tenant, idx, "query", round1((System.nanoTime() - t0) / 1_000_000.0), false);
+                log.error("游标检索失败：租户 {}，原因 {}: {}", tenant, ex.getClass().getSimpleName(), ex.getMessage());
+                throw new BizException(502, "opensearch error: " + ex.getMessage());
+            }
+        }
+
+        long from = SearchLimits.from(page, pageSize);
         List<Object> must = buildMust(timeRange, filters, false);
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("from", from);
@@ -229,20 +262,20 @@ public class SearchController {
         body.put("track_total_hits", EXACT_TOTAL ? true : SearchLimits.MAX_WINDOW);
         body.put("query", must.isEmpty() ? Map.of("match_all", Map.of())
                 : Map.of("bool", Map.of("must", must)));
-        Map<String, Object> sort = mapOf(req.get("sort"));
-        body.put("sort", List.of(sort.isEmpty() ? Map.of("@timestamp", Map.of("order", "desc")) : sort));
+        body.put("sort", List.of(sortReq.isEmpty() ? Map.of("@timestamp", Map.of("order", "desc")) : sortReq));
         body.put("_source", LOG_FIELDS);
 
-        long t0 = System.nanoTime();
         try {
             Map<String, Object> resp = es.search(idx, body);
             long total = hitTotal(resp);
+            String totalRelation = hitTotalRelation(resp);
             // 默认字段没命中时再回退到 log 原始整行：异常栈/容器原文往往只存在于 log
             if (total == 0 && !str(filters.get("keyword")).isEmpty()) {
                 List<Object> fulltext = buildMust(timeRange, filters, true);
                 body.put("query", Map.of("bool", Map.of("must", fulltext)));
                 resp = es.search(idx, body);
                 total = hitTotal(resp);
+                totalRelation = hitTotalRelation(resp);
             }
             double cost = round1((System.nanoTime() - t0) / 1_000_000.0);
             recordMetric(tenant, idx, "query", cost, true);
@@ -255,6 +288,10 @@ public class SearchController {
             }
             Map<String, Object> out = new LinkedHashMap<>();
             out.put("total", total);
+            out.put("totalRelation", totalRelation);
+            out.put("maxWindow", SearchLimits.MAX_WINDOW);
+            out.put("maxPage", SearchLimits.maxPage(pageSize));
+            out.put("windowExceeded", total > SearchLimits.MAX_WINDOW || !"eq".equals(totalRelation));
             out.put("took_ms", resp.get("took"));
             out.put("page", page);
             out.put("pageSize", pageSize);
@@ -262,11 +299,304 @@ public class SearchController {
             out.put("index", idx);
             out.put("hits", hits);
             return out;
+        } catch (BizException ex) {
+            recordMetric(tenant, idx, "query", round1((System.nanoTime() - t0) / 1_000_000.0), false);
+            throw ex;
         } catch (RuntimeException ex) {
             recordMetric(tenant, idx, "query", round1((System.nanoTime() - t0) / 1_000_000.0), false);
             log.error("检索失败：租户 {}，原因 {}: {}", tenant, ex.getClass().getSimpleName(), ex.getMessage());
             throw new BizException(502, "opensearch error: " + ex.getMessage());
         }
+    }
+
+    // ------------------------------------------------------------------
+    // 在线游标翻页：search_after + PIT（兼容 ES 7.10+/8.x，<7.10 退化为纯 search_after）
+    // ------------------------------------------------------------------
+    private Map<String, Object> queryCursor(String tenant, String idx, Map<String, Object> timeRange,
+                                            Map<String, Object> filters, int pageSize,
+                                            Map<String, Object> sortReq, String cursorToken,
+                                            Integer requestedPage) {
+        String fingerprint = SearchCursor.fingerprint(tenant, timeRange, filters, sortReq, pageSize);
+        SearchCursor.State incoming = null;
+        if (!cursorToken.isEmpty()) {
+            incoming = SearchCursor.decode(cursorToken);
+            if (!tenant.equals(incoming.tenant()) || !fingerprint.equals(incoming.fingerprint())) {
+                throw BizException.badRequest("分页游标与当前检索条件不一致，请重新查询");
+            }
+        }
+        // 正常翻页时请求的 page 与游标指向的页一致；只有显式请求另一页时才触发跳页扫描。
+        int targetPage = incoming == null ? 1 : incoming.page();
+        boolean jump = false;
+        if (incoming != null && requestedPage != null && requestedPage != incoming.page()) {
+            targetPage = requestedPage;
+            jump = true;
+        }
+        if (jump && "eq".equals(incoming.totalRelation())) {
+            long totalPages = Math.max(1L, (incoming.total() + pageSize - 1) / pageSize);
+            if (targetPage > totalPages) {
+                throw BizException.badRequest("跳转页码超出范围，当前共 " + totalPages + " 页");
+            }
+        }
+        boolean fulltext = incoming != null && incoming.fulltext();
+        String esVersion = es.version();
+        SearchCursor.Capabilities caps = SearchCursor.capabilities(esVersion);
+        boolean usePit;
+        String pitId = "";
+        if (incoming == null) {
+            usePit = caps.pit();
+            if (usePit) {
+                try {
+                    pitId = es.openPit(idx, CURSOR_KEEPALIVE);
+                } catch (EsClient.SearchError ex) {
+                    // 版本探测失败时允许兜底到纯 search_after；已知版本（尤其 ES 8）不能
+                    // 因为打开 PIT 失败就改用 _id 排序，否则会触发 ES 8 的 fielddata 限制。
+                    if (isPitUnsupported(ex) && (esVersion == null || esVersion.isBlank())) {
+                        usePit = false;
+                    } else {
+                        throw ex;
+                    }
+                }
+            }
+        } else {
+            usePit = !incoming.legacy() && !incoming.pitId().isEmpty();
+            pitId = incoming.pitId();
+        }
+        boolean shardDoc = usePit && caps.shardDoc();
+        List<Object> sortClause = cursorSort(sortReq, usePit, shardDoc);
+        List<Object> after = incoming == null ? null : incoming.after();
+        long total = incoming == null ? 0 : incoming.total();
+        String totalRelation = incoming == null ? "eq" : incoming.totalRelation();
+
+        if (jump) {
+            long skip = (long) (targetPage - 1) * pageSize;
+            if (skip > (long) CURSOR_SEEK_BATCH * CURSOR_SEEK_MAX_BATCHES) {
+                throw BizException.badRequest("目标页距离过远，请先收窄检索条件或使用“导出结果”");
+            }
+            after = null;
+            long remaining = skip;
+            int batches = 0;
+            try {
+                while (remaining > 0) {
+                    int chunk = (int) Math.min(CURSOR_SEEK_BATCH, remaining);
+                    Map<String, Object> seekResp = executeSeekSearch(tenant, idx, timeRange, filters, fulltext,
+                            usePit, pitId, sortClause, after, chunk);
+                    String seekPit = str(seekResp.get("pit_id"));
+                    if (usePit && !seekPit.isEmpty()) {
+                        pitId = seekPit;
+                    }
+                    List<Object> seekHits = listOf(mapOf(seekResp.get("hits")).get("hits"));
+                    if (seekHits.size() < chunk) {
+                        throw BizException.badRequest("跳转页码超出结果范围，请重新查询");
+                    }
+                    Map<String, Object> lastHit = mapOf(seekHits.get(seekHits.size() - 1));
+                    Object sortVal = lastHit.get("sort");
+                    if (!(sortVal instanceof List<?> sl) || sl.isEmpty()) {
+                        throw new BizException(502, "opensearch error: 跳页扫描缺少排序值");
+                    }
+                    after = new ArrayList<>(sl);
+                    remaining -= seekHits.size();
+                    batches++;
+                    if (batches > CURSOR_SEEK_MAX_BATCHES) {
+                        throw BizException.badRequest("目标页距离过远，请先收窄检索条件或使用“导出结果”");
+                    }
+                }
+            } catch (EsClient.SearchError ex) {
+                if (isPitExpired(ex)) {
+                    throw new BizException(410, "分页游标已过期，请重新查询");
+                }
+                throw ex;
+            }
+        }
+
+        Map<String, Object> resp;
+        try {
+            resp = executeCursorSearch(tenant, idx, timeRange, filters, pageSize, fulltext, usePit, pitId,
+                    sortClause, after, incoming == null);
+            // 更新 PIT id：ES 在响应里可能下发新的 pit_id，后续请求必须使用最新值
+            String updatedPit = str(resp.get("pit_id"));
+            if (usePit && !updatedPit.isEmpty()) {
+                pitId = updatedPit;
+            }
+            if (incoming == null) {
+                total = hitTotal(resp);
+                totalRelation = hitTotalRelation(resp);
+                // 和 legacy 路径一致：默认字段 0 命中且有关键词时，回退到 log 原文再查一次
+                if (total == 0 && !fulltext && !str(filters.get("keyword")).isEmpty()) {
+                    fulltext = true;
+                    resp = executeCursorSearch(tenant, idx, timeRange, filters, pageSize, true, usePit, pitId,
+                            sortClause, after, true);
+                    updatedPit = str(resp.get("pit_id"));
+                    if (usePit && !updatedPit.isEmpty()) {
+                        pitId = updatedPit;
+                    }
+                    total = hitTotal(resp);
+                    totalRelation = hitTotalRelation(resp);
+                }
+            }
+        } catch (EsClient.SearchError ex) {
+            if (isPitExpired(ex)) {
+                throw new BizException(410, "分页游标已过期，请重新查询");
+            }
+            throw ex;
+        }
+
+        List<Object> rawHits = listOf(mapOf(resp.get("hits")).get("hits"));
+        if (jump && rawHits.isEmpty()) {
+            throw BizException.badRequest("跳转页码超出结果范围，请重新查询");
+        }
+        boolean hasNext = rawHits.size() > pageSize;
+        List<Object> pageHits = hasNext ? rawHits.subList(0, pageSize) : rawHits;
+        Map<String, String> code2name = tenantNames();
+        Map<String, String> aliases = sourceAliases(tenant);
+        List<Map<String, Object>> hits = new ArrayList<>();
+        List<Object> lastSort = null;
+        for (Object h : pageHits) {
+            Map<String, Object> hm = mapOf(h);
+            hits.add(normalizeHit(hm, code2name, aliases));
+            Object s = hm.get("sort");
+            if (s instanceof List<?> sl && !sl.isEmpty()) {
+                lastSort = new ArrayList<>(sl);
+            }
+        }
+        if (hasNext && lastSort == null) {
+            hasNext = false;
+        }
+        String enginePit = usePit ? pitId : "";
+        String selfCursor = SearchCursor.encode(new SearchCursor.State(
+                tenant, fingerprint, enginePit, after == null ? List.of() : after,
+                targetPage, total, totalRelation, fulltext, !usePit));
+        String nextCursor = null;
+        if (hasNext) {
+            nextCursor = SearchCursor.encode(new SearchCursor.State(
+                    tenant, fingerprint, enginePit, lastSort,
+                    targetPage + 1, total, totalRelation, fulltext, !usePit));
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("total", total);
+        out.put("totalRelation", totalRelation);
+        out.put("took_ms", resp.get("took"));
+        out.put("page", targetPage);
+        out.put("pageSize", pageSize);
+        out.put("tenant", tenant);
+        out.put("index", idx);
+        out.put("hits", hits);
+        out.put("cursorMode", true);
+        out.put("cursorEngine", usePit ? "pit" : "search_after");
+        out.put("hasNext", hasNext);
+        out.put("cursor", selfCursor);
+        out.put("nextCursor", nextCursor);
+        return out;
+    }
+
+    private Map<String, Object> executeCursorSearch(String tenant, String idx, Map<String, Object> timeRange,
+                                                    Map<String, Object> filters, int pageSize, boolean fulltext,
+                                                    boolean usePit, String pitId, List<Object> sortClause,
+                                                    List<Object> after, boolean firstPage) {
+        List<Object> must = buildMust(timeRange, filters, fulltext);
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("size", pageSize + 1);
+        body.put("track_total_hits", firstPage ? (EXACT_TOTAL ? true : SearchLimits.MAX_WINDOW) : false);
+        body.put("query", must.isEmpty() ? Map.of("match_all", Map.of())
+                : Map.of("bool", Map.of("must", must)));
+        body.put("sort", sortClause);
+        body.put("_source", LOG_FIELDS);
+        if (after != null && !after.isEmpty()) {
+            body.put("search_after", after);
+        }
+        if (usePit) {
+            body.put("pit", Map.of("id", pitId, "keep_alive", CURSOR_KEEPALIVE));
+            return es.searchPit(body);
+        }
+        return es.search(idx, body);
+    }
+
+    /** 跳页扫描：按同一 PIT / 排序大批量向后跳，只取排序值不取 _source。 */
+    private Map<String, Object> executeSeekSearch(String tenant, String idx, Map<String, Object> timeRange,
+                                                  Map<String, Object> filters, boolean fulltext, boolean usePit,
+                                                  String pitId, List<Object> sortClause, List<Object> after, int size) {
+        List<Object> must = buildMust(timeRange, filters, fulltext);
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("size", size);
+        body.put("track_total_hits", false);
+        body.put("query", must.isEmpty() ? Map.of("match_all", Map.of())
+                : Map.of("bool", Map.of("must", must)));
+        body.put("sort", sortClause);
+        body.put("_source", false);
+        if (after != null && !after.isEmpty()) {
+            body.put("search_after", after);
+        }
+        if (usePit) {
+            body.put("pit", Map.of("id", pitId, "keep_alive", CURSOR_KEEPALIVE));
+            return es.searchPit(body);
+        }
+        return es.search(idx, body);
+    }
+
+    private static List<Object> cursorSort(Map<String, Object> sortReq, boolean usePit, boolean shardDoc) {
+        List<Object> sort = new ArrayList<>();
+        if (sortReq == null || sortReq.isEmpty()) {
+            sort.add(Map.of("@timestamp", Map.of("order", "desc")));
+        } else {
+            for (Map.Entry<String, Object> e : sortReq.entrySet()) {
+                String field = e.getKey();
+                if (field == null || field.isBlank() || field.startsWith("_")) {
+                    throw BizException.badRequest("不支持按内部字段排序");
+                }
+                Object val = e.getValue();
+                Map<String, Object> cfg;
+                if (val instanceof Map<?, ?> m) {
+                    cfg = new LinkedHashMap<>(mapOf(m));
+                    if (cfg.isEmpty()) {
+                        cfg.put("order", "desc");
+                    }
+                } else {
+                    String order = str(val).trim();
+                    cfg = Map.of("order", order.isEmpty() ? "desc" : order);
+                }
+                sort.add(Map.of(field, cfg));
+            }
+        }
+        // tiebreaker 必须由服务端固定追加，不能被前端传入的 sort 覆盖；
+        // ES 8 禁止对 _id 排序，≥7.12 统一用 PIT 下的 _shard_doc。
+        if (usePit && shardDoc) {
+            sort.add(Map.of("_shard_doc", Map.of("order", "asc")));
+        } else {
+            sort.add(Map.of("_id", Map.of("order", "asc")));
+        }
+        return sort;
+    }
+
+    private void closeCursorQuietly(String token, String tenant) {
+        try {
+            SearchCursor.State state = SearchCursor.decode(token);
+            if (state.tenant().equals(tenant) && !state.pitId().isEmpty()) {
+                es.closePitQuietly(state.pitId());
+            }
+        } catch (RuntimeException ex) {
+            log.debug("忽略无效的关闭游标请求：{}", ex.getMessage());
+        }
+    }
+
+    private static boolean isPitUnsupported(EsClient.SearchError ex) {
+        int status = ex.status();
+        return status == 400 || status == 404 || status == 405 || status == 501;
+    }
+
+    private static boolean isPitExpired(EsClient.SearchError ex) {
+        String msg = ex.getMessage() == null ? "" : ex.getMessage().toLowerCase();
+        return msg.contains("search_context_missing")
+                || msg.contains("no such point in time")
+                || (msg.contains("point in time") && (msg.contains("missing") || msg.contains("not found")
+                || msg.contains("expired")))
+                || (msg.contains("pit") && (msg.contains("not found") || msg.contains("expired")));
+    }
+
+    private static boolean boolOf(Object value) {
+        if (value instanceof Boolean b) {
+            return b;
+        }
+        String s = str(value).trim().toLowerCase();
+        return s.equals("1") || s.equals("true") || s.equals("yes") || s.equals("on");
     }
 
     // ------------------------------------------------------------------
@@ -591,8 +921,9 @@ public class SearchController {
     // ------------------------------------------------------------------
     // 查询构造
     // ------------------------------------------------------------------
-    private static List<Object> buildMust(Map<String, Object> timeRange, Map<String, Object> filters,
-                                          boolean keywordFulltext) {
+    /** 查询条件构造：检索页与异步导出共用，避免两处过滤口径漂移。 */
+    static List<Object> buildMust(Map<String, Object> timeRange, Map<String, Object> filters,
+                                  boolean keywordFulltext) {
         List<Object> must = new ArrayList<>();
         if (timeRange != null && !timeRange.isEmpty()) {
             String from = str(timeRange.get("from"));
@@ -733,6 +1064,15 @@ public class SearchController {
             total = m.get("value");
         }
         return total instanceof Number n ? n.longValue() : 0L;
+    }
+
+    /** ES hits.total.relation：精确计数为 eq，按窗口封顶时为 gte。 */
+    static String hitTotalRelation(Map<String, Object> resp) {
+        Object total = mapOf(resp.get("hits")).get("total");
+        if (total instanceof Map<?, ?> m && m.get("relation") != null) {
+            return String.valueOf(m.get("relation"));
+        }
+        return "eq";
     }
 
     private Map<String, Object> normalizeHit(Map<String, Object> hit, Map<String, String> code2name,

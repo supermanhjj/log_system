@@ -243,7 +243,20 @@ public final class SystemSchema {
             new ParamSeed("session_timeout_min", "30", "int", "会话超时",
                     "分钟，超时后需重新登录", List.of()),
             new ParamSeed("audit_enabled", "true", "bool", "操作审计",
-                    "记录检索、导出、规则变更等操作，保留 180 天", List.of())
+                    "记录检索、导出、规则变更等操作，保留 180 天", List.of()),
+            // 系统设置 · 日志导出页签（search_export_ 前缀由 ExportConfigController 单独维护）
+            new ParamSeed("search_export_max_rows", "50000", "int", "单次导出上限",
+                    "单次异步导出最多导出的日志条数，超过后按时间倒序截断并提示", List.of()),
+            new ParamSeed("search_export_ttl_hours", "24", "int", "文件保留时长",
+                    "导出文件超过保留时长后自动清理", List.of()),
+            new ParamSeed("search_export_max_active_per_user", "1", "int", "单账号并发任务",
+                    "同一账号同时运行的导出任务上限", List.of()),
+            new ParamSeed("search_export_max_active_per_tenant", "2", "int", "单租户并发任务",
+                    "同一租户同时运行的导出任务上限，不能小于单账号并发任务", List.of()),
+            new ParamSeed("search_export_batch_size", "1000", "int", "每批读取条数",
+                    "后台从 ES scroll 读取的批大小，读取完成后逐行写入 CSV", List.of()),
+            new ParamSeed("search_export_dir", "/tmp/ruilog-exports", "string", "导出目录",
+                    "搜索服务容器内本地目录，仅影响之后发起的任务；多副本部署需使用共享存储", List.of())
     );
 
     public static final List<String> RETIRED_PARAMS = List.of("log_retain_days");

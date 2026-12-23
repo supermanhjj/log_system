@@ -91,8 +91,16 @@ public final class UniqueConstraintIndex {
             return null;
         }
         String tbl = normalize(table);
-        Map<String, List<String>> indexes = CACHE.computeIfAbsent(
-                (schema + "." + tbl).toLowerCase(Locale.ROOT), k -> load(con, schema, tbl));
+        String cacheKey = (schema + "." + tbl).toLowerCase(Locale.ROOT);
+        Map<String, List<String>> indexes = CACHE.get(cacheKey);
+        if (indexes == null) {
+            LoadResult loaded = load(con, schema, tbl);
+            indexes = loaded.indexes();
+            // 只有元数据查询成功才写缓存；瞬时故障不能把空 Map 永久留在进程里。
+            if (loaded.ok()) {
+                CACHE.putIfAbsent(cacheKey, indexes);
+            }
+        }
         String key = name.toLowerCase(Locale.ROOT);
         List<String> cols = indexes.get(key);
         if (cols == null) {
@@ -137,6 +145,9 @@ public final class UniqueConstraintIndex {
     private record IndexOwner(String table, List<String> columns) {
     }
 
+    private record LoadResult(boolean ok, Map<String, List<String>> indexes) {
+    }
+
     /**
      * 按索引名反查归属表与列。用于"按表名查不到这个索引"的兜底：
      * 现场报文里的约束名是权威的，表名可能被调用方加了引号或 schema 前缀。
@@ -168,7 +179,7 @@ public final class UniqueConstraintIndex {
         }
     }
 
-    private static Map<String, List<String>> load(Connection con, String schema, String table) {
+    private static LoadResult load(Connection con, String schema, String table) {
         Map<String, List<String>> out = new LinkedHashMap<>();
         String sql = "SELECT i.relname AS idx, a.attname AS col"
                 + " FROM pg_class t"
@@ -187,10 +198,11 @@ public final class UniqueConstraintIndex {
                             .add(rs.getString("col").toLowerCase(Locale.ROOT));
                 }
             }
+            return new LoadResult(true, out);
         } catch (SQLException ex) {
-            log.debug("读取唯一约束失败，按未知处理：{}.{} {}", schema, table, ex.getMessage());
+            log.debug("读取唯一约束失败，按未知处理且不缓存：{}.{} {}", schema, table, ex.getMessage());
+            return new LoadResult(false, Map.of());
         }
-        return out;
     }
 
     /** 测试用：清缓存。 */

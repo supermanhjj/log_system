@@ -5,7 +5,11 @@ import * as echarts from 'echarts'
 import { ElMessage } from 'element-plus'
 import { Search, RefreshLeft, Download, DocumentCopy, MagicStick } from '@element-plus/icons-vue'
 import { useAppStore } from '../stores/app'
-import { searchQuery, searchHistogram, searchPql, searchContext } from '../api/search'
+import {
+  searchQuery, searchHistogram, searchPql, searchContext,
+  searchExportOptions, createSearchExport, listSearchExports,
+  getSearchExport, cancelSearchExport, downloadSearchExport,
+} from '../api/search'
 import { nl2ppl } from '../api/ai'
 
 const app = useAppStore()
@@ -71,7 +75,9 @@ const timeFormatKey = computed(() => {
 const splText = ref('')
 const loading = ref(false)
 const page = ref(1)
+const jumpPage = ref('1')
 const pageSize = ref(20)
+watch(page, (p) => { jumpPage.value = String(p) })
 // 结果表格可视高度：默认约 10 条（多行内容也能看全几行），随窗口高低自适应
 const tableHeight = ref(700)
 function calcTableHeight() {
@@ -79,12 +85,26 @@ function calcTableHeight() {
   // 故 640 起步；窗口更高时顺势加高，最多 880，避免把分页条顶出屏幕。
   tableHeight.value = Math.min(880, Math.max(640, window.innerHeight - 240))
 }
-function onPageSizeChange() { page.value = 1; doSearch() }
+function onPageSizeChange() { page.value = 1; jumpPage.value = '1'; doSearch() }
 
 const tableData = ref([])
 const total = ref(0)
+const totalRelation = ref('eq')
 const took = ref(0)
 const selectedRows = ref([])
+const hasNext = ref(false)
+// 游标分页：page -> cursor 令牌；首次查询固定时间范围/过滤条件后，翻页只换游标。
+let cursorTokens = {}
+let activeQuery = null
+
+const totalDisplay = computed(() => {
+  const n = Number(total.value || 0).toLocaleString('zh-CN')
+  return totalRelation.value === 'gte' ? `≥ ${n}` : n
+})
+const totalPages = computed(() => {
+  if (totalRelation.value !== 'eq') return null
+  return Math.max(1, Math.ceil(Number(total.value || 0) / Number(pageSize.value || 20)))
+})
 
 const histogramBuckets = ref([])
 const chartEl = ref(null)
@@ -264,33 +284,114 @@ function parseSpl(raw) {
   return { filters }
 }
 
-function buildPayload() {
+function buildQueryConditions() {
   return {
     tenant: app.tenant,
     timeRange: buildTimeRange(),
     filters: parseSpl(splText.value).filters,
-    page: page.value,
-    pageSize: pageSize.value,
   }
 }
 
-async function runQuery() {
+async function runQuery(options = {}) {
+  const fresh = !!options.fresh
+  const prevCursor = fresh ? (cursorTokens[page.value] || '') : ''
+  const query = fresh ? buildQueryConditions() : (activeQuery || buildQueryConditions())
+  if (fresh) {
+    activeQuery = query
+    page.value = 1
+    jumpPage.value = '1'
+    cursorTokens = {}
+    hasNext.value = false
+  }
+  const targetPage = fresh ? 1 : Number(options.page || page.value)
+  const payload = {
+    ...query,
+    page: targetPage,
+    pageSize: pageSize.value,
+    cursorMode: true,
+  }
+  if (options.cursor) payload.cursor = options.cursor
+  if (fresh && prevCursor) payload.closeCursor = prevCursor
   loading.value = true
   try {
-    const payload = buildPayload()
     const [q, h] = await Promise.all([
       searchQuery(payload),
-      searchHistogram({ ...payload, interval: effectiveInterval.value }),
+      fresh ? searchHistogram({ ...query, interval: effectiveInterval.value }) : Promise.resolve(null),
     ])
     tableData.value = q.hits || []
-    total.value = q.total
+    total.value = Number(q.total || 0)
+    totalRelation.value = q.totalRelation || 'eq'
     took.value = q.took_ms
-    histogramBuckets.value = h.buckets
+    page.value = Number(q.page || targetPage)
+    hasNext.value = !!q.hasNext
+    if (q.cursor) cursorTokens[page.value] = q.cursor
+    if (q.nextCursor) cursorTokens[page.value + 1] = q.nextCursor
+    else delete cursorTokens[page.value + 1]
+    if (h) histogramBuckets.value = h.buckets
+    return true
   } catch (e) {
-    ElMessage.error('检索失败：' + (e.response?.data?.detail || e.message))
+    if (e.response?.status === 410) {
+      cursorTokens = {}
+      hasNext.value = false
+      ElMessage.warning(e.response?.data?.detail || '分页游标已过期，请重新点击查询')
+    } else {
+      ElMessage.error('检索失败：' + (e.response?.data?.detail || e.message))
+    }
+    return false
   } finally {
     loading.value = false
   }
+}
+
+async function gotoPage(target) {
+  if (loading.value) return
+  const prev = page.value
+  // 优先用目标页令牌（O(1) 翻页）；跨页跳转后中间页没有令牌时，
+  // 用当前页令牌 + 目标页码让服务端在同一 PIT 上 seek。
+  const cursor = cursorTokens[target] || cursorTokens[prev]
+  if (!cursor) {
+    ElMessage.warning('分页游标已失效，请重新点击查询')
+    return
+  }
+  page.value = target
+  const ok = await runQuery({ cursor, page: target })
+  if (!ok) page.value = prev
+}
+
+async function goPrevPage() {
+  if (page.value <= 1 || loading.value) return
+  await gotoPage(page.value - 1)
+}
+
+async function goNextPage() {
+  if (!hasNext.value || loading.value) return
+  await gotoPage(page.value + 1)
+}
+
+async function jumpToPage() {
+  if (loading.value) return
+  const raw = String(jumpPage.value ?? '').trim()
+  if (!/^\d+$/.test(raw)) {
+    ElMessage.warning('请输入正确的页码')
+    jumpPage.value = String(page.value)
+    return
+  }
+  const target = Number(raw)
+  if (!Number.isSafeInteger(target) || target < 1 || target > 2147483647) {
+    ElMessage.warning('请输入正确的页码')
+    jumpPage.value = String(page.value)
+    return
+  }
+  if (totalPages.value && target > totalPages.value) {
+    ElMessage.warning(`页码超出范围，当前共 ${totalPages.value} 页`)
+    jumpPage.value = String(page.value)
+    return
+  }
+  if (target === page.value) {
+    jumpPage.value = String(page.value)
+    return
+  }
+  await gotoPage(target)
 }
 
 async function runPql() {
@@ -321,7 +422,7 @@ async function runPql() {
 
 async function doSearch() {
   if (isPql.value) await runPql()
-  else await runQuery()
+  else await runQuery({ fresh: true })
 }
 
 // ---- PPL 结果单行详情 ----
@@ -739,8 +840,238 @@ function copyStatement() {
   navigator.clipboard?.writeText(stmt)
   ElMessage.success('已复制检索语句')
 }
+// ---- 异步日志导出 ----
+const exportDialogVisible = ref(false)
+const exportTask = ref(null)
+const exportConfirm = ref(null)
+const exportTasks = ref([])
+const exportOptions = ref({ maxRows: 50000, ttlHours: 24, maxActivePerTenant: 2, maxActivePerUser: 1 })
+const exportCreating = ref(false)
+const exportListLoading = ref(false)
+const exportError = ref('')
+let exportPoll = null
+
+const EXPORT_STATUS = {
+  pending: { label: '排队中', type: 'info' },
+  running: { label: '导出中', type: 'warning' },
+  succeeded: { label: '已完成', type: 'success' },
+  failed: { label: '失败', type: 'danger' },
+  cancelled: { label: '已取消', type: 'info' },
+  expired: { label: '已过期', type: 'info' },
+}
+const exportStatusLabel = (s) => EXPORT_STATUS[s]?.label || s || '-'
+const exportStatusType = (s) => EXPORT_STATUS[s]?.type || 'info'
+const exportTaskIsActive = (t) => !!t && ['pending', 'running'].includes(t.status)
+const exportPercent = computed(() => {
+  const t = exportTask.value
+  if (!t) return 0
+  if (t.status === 'succeeded') return 100
+  if (t.status === 'failed' || t.status === 'cancelled' || t.status === 'expired') return 100
+  return t.total > 0 ? Math.min(99, Math.round((Number(t.processed || 0) / Number(t.total)) * 100)) : 0
+})
+const formatExportTime = (ms) => (ms ? new Date(ms).toLocaleString('zh-CN', { hour12: false }) : '—')
+const formatBytes = (n) => {
+  const v = Number(n || 0)
+  if (v < 1024) return `${v} B`
+  if (v < 1024 * 1024) return `${(v / 1024).toFixed(1)} KB`
+  return `${(v / 1024 / 1024).toFixed(2)} MB`
+}
+
+function stopExportPolling() {
+  if (exportPoll) {
+    clearInterval(exportPoll)
+    exportPoll = null
+  }
+}
+
+async function errorText(e) {
+  const data = e?.response?.data
+  if (data instanceof Blob) {
+    try {
+      const text = await data.text()
+      try {
+        return JSON.parse(text)?.detail || text || '操作失败'
+      } catch {
+        return text || '操作失败'
+      }
+    } catch {
+      return e?.message || '操作失败'
+    }
+  }
+  return data?.detail || e?.message || '操作失败'
+}
+
+function upsertExportTask(task) {
+  if (!task?.taskId) return
+  const i = exportTasks.value.findIndex((x) => x.taskId === task.taskId)
+  if (i >= 0) exportTasks.value.splice(i, 1, task)
+  else exportTasks.value.unshift(task)
+}
+
+function applyExportOptions(res) {
+  if (!res) return
+  exportOptions.value = {
+    maxRows: Number(res.maxRows || exportOptions.value.maxRows),
+    ttlHours: Number(res.ttlHours || exportOptions.value.ttlHours),
+    maxActivePerTenant: Number(res.maxActivePerTenant || exportOptions.value.maxActivePerTenant),
+    maxActivePerUser: Number(res.maxActivePerUser || exportOptions.value.maxActivePerUser),
+  }
+}
+
+function startExportPolling(taskId) {
+  stopExportPolling()
+  if (!taskId) return
+  exportPoll = setInterval(async () => {
+    if (!exportDialogVisible.value) {
+      stopExportPolling()
+      return
+    }
+    try {
+      const task = await getSearchExport(taskId)
+      exportTask.value = task
+      upsertExportTask(task)
+      if (!exportTaskIsActive(task)) {
+        stopExportPolling()
+        loadExportTasks(false)
+      }
+    } catch (e) {
+      stopExportPolling()
+      exportError.value = await errorText(e)
+    }
+  }, 1500)
+}
+
+async function loadExportTasks(showLoading = true) {
+  if (showLoading) exportListLoading.value = true
+  try {
+    const res = await listSearchExports({ tenant: app.tenant, limit: 10 })
+    exportTasks.value = res.items || []
+    applyExportOptions(res)
+  } catch (e) {
+    if (!exportError.value) exportError.value = await errorText(e)
+  } finally {
+    exportListLoading.value = false
+  }
+}
+
+function formatExportRangePoint(value) {
+  const t = typeof value === 'number' ? value : Date.parse(value)
+  return Number.isFinite(t) ? new Date(t).toLocaleString('zh-CN', { hour12: false }) : '—'
+}
+
+function describeExportFilters(filters) {
+  const f = filters || {}
+  const rows = []
+  const add = (label, value) => {
+    if (value !== undefined && value !== null && String(value).trim() !== '') {
+      rows.push({ label, value: String(value) })
+    }
+  }
+  add('关键词', f.keyword)
+  add('日志类型', f.logClass)
+  add('来源类型', f.sourceType)
+  add('级别', f.level)
+  add('来源', f.source)
+  add('主机', f.host)
+  add('应用', f.app)
+  add('traceId', f.traceId)
+  if (f.status !== undefined && f.status !== null) add('状态', `= ${f.status}`)
+  if (f.statusGte !== undefined && f.statusGte !== null) add('状态', `>= ${f.statusGte}`)
+  if (f.statusLte !== undefined && f.statusLte !== null) add('状态', `<= ${f.statusLte}`)
+  return rows
+}
+
 function onExport() {
-  ElMessage.info('导出结果（上限 5,000 条）规划中')
+  if (isPql.value) {
+    ElMessage.warning('PPL 分析模式暂不支持导出结果，请切回日志检索模式')
+    return
+  }
+  if (!Number(total.value || 0)) {
+    ElMessage.warning('当前筛选条件未命中日志')
+    return
+  }
+  const timeRange = buildTimeRange()
+  const parsed = parseSpl(splText.value)
+  stopExportPolling()
+  exportTask.value = null
+  exportError.value = ''
+  exportConfirm.value = {
+    tenant: app.tenant,
+    timeRange,
+    filters: parsed.filters,
+    spl: (splText.value || '').trim(),
+    fromText: formatExportRangePoint(timeRange.from),
+    toText: formatExportRangePoint(timeRange.to),
+    filterRows: describeExportFilters(parsed.filters),
+    totalText: totalDisplay.value,
+  }
+  exportDialogVisible.value = true
+  loadExportTasks()
+}
+
+async function confirmExport() {
+  const req = exportConfirm.value
+  if (!req || exportCreating.value) return
+  exportCreating.value = true
+  exportError.value = ''
+  try {
+    const task = await createSearchExport({
+      tenant: req.tenant,
+      timeRange: req.timeRange,
+      filters: req.filters,
+    })
+    exportConfirm.value = null
+    exportTask.value = task
+    upsertExportTask(task)
+    startExportPolling(task.taskId)
+  } catch (e) {
+    exportError.value = await errorText(e)
+    const active = exportTasks.value.find((t) => exportTaskIsActive(t))
+    if (active) {
+      exportConfirm.value = null
+      exportTask.value = active
+      startExportPolling(active.taskId)
+    }
+  } finally {
+    exportCreating.value = false
+  }
+}
+
+async function cancelExport(task) {
+  if (!task?.taskId) return
+  try {
+    const next = await cancelSearchExport(task.taskId)
+    upsertExportTask(next)
+    if (exportTask.value?.taskId === next.taskId) {
+      exportTask.value = next
+      stopExportPolling()
+    }
+    ElMessage.success('已取消导出任务')
+  } catch (e) {
+    ElMessage.error('取消失败：' + await errorText(e))
+  }
+}
+
+async function downloadExport(task) {
+  if (!task?.taskId || task.status !== 'succeeded') {
+    ElMessage.warning('导出尚未完成')
+    return
+  }
+  try {
+    const res = await downloadSearchExport(task.taskId)
+    const blob = new Blob([res.data], { type: 'text/csv;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = task.fileName || `ruilog-logs-${task.taskId}.csv`
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+    URL.revokeObjectURL(url)
+    ElMessage.success('已开始下载')
+  } catch (e) {
+    ElMessage.error('下载失败：' + await errorText(e))
+  }
 }
 
 function renderChart() {
@@ -821,9 +1152,11 @@ onMounted(async () => {
   calcTableHeight()
   window.addEventListener('resize', resizeChart)
   window.addEventListener('resize', calcTableHeight)
+  searchExportOptions().then(applyExportOptions).catch(() => {})
   doSearch()
 })
 onBeforeUnmount(() => {
+  stopExportPolling()
   window.removeEventListener('resize', resizeChart)
   window.removeEventListener('resize', calcTableHeight)
   chart && chart.dispose()
@@ -872,7 +1205,7 @@ watch(
             @change="onCustomChange"
           />
           <el-button v-if="usingCustom" text size="small" @click="clearCustomRange">清除</el-button>
-          <el-button :icon="Download" @click="onExport">导出结果</el-button>
+          <el-button :icon="Download" :loading="exportCreating" @click="onExport">导出结果</el-button>
         </div>
       </div>
     </div>
@@ -910,7 +1243,7 @@ watch(
         <div class="card-head">
           <span class="card-title">日志分布直方图</span>
           <span class="hint">
-            命中 {{ total }} 条 · 耗时 {{ took }} ms<template v-if="usingCustom"> · 自定义区间（{{ customRangeLabel }}）</template> · 点击柱体缩小到该时段<template v-if="zoomRange"> ·
+            命中 {{ totalDisplay }} 条 · 耗时 {{ took }} ms<template v-if="usingCustom"> · 自定义区间（{{ customRangeLabel }}）</template> · 点击柱体缩小到该时段<template v-if="zoomRange"> ·
             <a class="lnk" @click="resetZoom">重置时段</a></template>
           </span>
         </div>
@@ -1042,7 +1375,9 @@ watch(
           </el-table>
 
           <div class="pager">
-            <span class="total">共 {{ total }} 条</span>
+            <div class="pager-total">
+              <span class="total">共 {{ totalDisplay }} 条</span>
+            </div>
             <div class="pager-right">
               <div class="page-size">
                 <span>每页</span>
@@ -1051,13 +1386,19 @@ watch(
                 </el-select>
                 <span>条</span>
               </div>
-              <el-pagination
-                v-model:current-page="page"
-                :total="total" :page-size="pageSize"
-                layout="prev, pager, next"
-                background
-                @current-change="doSearch"
-              />
+              <div class="cursor-pager">
+                <el-button size="small" :disabled="page <= 1 || loading" @click="goPrevPage">上一页</el-button>
+                <span class="page-indicator">
+                  第 {{ page }} 页<template v-if="totalPages"> / 共 {{ totalPages }} 页</template>
+                </span>
+                <el-button size="small" type="primary" plain :disabled="!hasNext || loading" @click="goNextPage">下一页</el-button>
+                <div class="jump-pager">
+                  <span>跳至</span>
+                  <el-input v-model="jumpPage" size="small" class="jump-input" placeholder="页码" @keyup.enter="jumpToPage" />
+                  <span>页</span>
+                  <el-button size="small" :disabled="loading" @click="jumpToPage">跳转</el-button>
+                </div>
+              </div>
             </div>
           </div>
         </template>
@@ -1239,6 +1580,94 @@ watch(
       </div>
     </el-dialog>
 
+    <!-- 异步导出：与当前筛选条件一致，不受页面 10000 条在线窗口限制 -->
+    <el-dialog v-model="exportDialogVisible" title="导出日志" width="680px"
+      align-center :close-on-click-modal="false" @closed="stopExportPolling">
+      <div class="export-tip">
+        导出当前筛选条件下的全部命中，CSV 格式，最多 {{ Number(exportOptions.maxRows).toLocaleString('zh-CN') }} 条，文件保留 {{ exportOptions.ttlHours }} 小时。
+      </div>
+      <el-alert v-if="exportError" type="warning" :closable="false" show-icon
+        :title="exportError" class="export-alert" />
+      <div v-if="exportConfirm" class="export-confirm">
+        <div class="export-current-head">
+          <span class="export-current-title">确认导出条件</span>
+        </div>
+        <dl class="export-confirm-list">
+          <div><dt>日志空间</dt><dd>{{ exportConfirm.tenant }}</dd></div>
+          <div><dt>时间范围</dt><dd>{{ exportConfirm.fromText }} ~ {{ exportConfirm.toText }}</dd></div>
+          <div><dt>当前命中</dt><dd>{{ exportConfirm.totalText }} 条</dd></div>
+          <div><dt>检索语句</dt><dd><code>{{ exportConfirm.spl || '（无检索条件）' }}</code></dd></div>
+          <div>
+            <dt>筛选条件</dt>
+            <dd>
+              <span v-if="!exportConfirm.filterRows.length">无额外筛选条件</span>
+              <span v-else class="export-confirm-tags">
+                <el-tag v-for="(f, i) in exportConfirm.filterRows" :key="i" size="small" effect="plain">{{ f.label }}：{{ f.value }}</el-tag>
+              </span>
+            </dd>
+          </div>
+        </dl>
+        <div class="export-confirm-note">
+          将按以上条件导出全部命中日志，CSV 格式，最多 {{ Number(exportOptions.maxRows).toLocaleString('zh-CN') }} 条，文件保留 {{ exportOptions.ttlHours }} 小时。
+        </div>
+      </div>
+      <div v-if="exportTask" class="export-current">
+        <div class="export-current-head">
+          <span class="export-current-title">当前任务</span>
+          <el-tag :type="exportStatusType(exportTask.status)" size="small" effect="plain">
+            {{ exportStatusLabel(exportTask.status) }}
+          </el-tag>
+        </div>
+        <el-progress
+          :percentage="exportPercent"
+          :indeterminate="exportTaskIsActive(exportTask) && !(exportTask.total > 0)"
+          :status="exportTask.status === 'succeeded' ? 'success' : exportTask.status === 'failed' ? 'exception' : undefined"
+          :stroke-width="8"
+        />
+        <div class="export-current-meta">
+          已导出 {{ exportTask.processed || 0 }} 条<template v-if="exportTask.fileSize"> · {{ formatBytes(exportTask.fileSize) }}</template>
+          <template v-if="exportTask.status === 'pending'"> · 等待执行</template>
+        </div>
+        <div v-if="exportTask.error" class="export-error">{{ exportTask.error }}</div>
+        <div v-if="exportTask.note" class="export-note">{{ exportTask.note }}</div>
+        <div class="export-current-actions">
+          <el-button v-if="exportTask.status === 'succeeded'" type="primary" size="small"
+            :icon="Download" @click="downloadExport(exportTask)">下载 CSV</el-button>
+          <el-button v-if="exportTaskIsActive(exportTask)" size="small"
+            @click="cancelExport(exportTask)">取消任务</el-button>
+        </div>
+      </div>
+      <div class="export-history-head">
+        <span>最近导出</span>
+        <el-button text size="small" :loading="exportListLoading" @click="loadExportTasks()">刷新</el-button>
+      </div>
+      <el-table :data="exportTasks" size="small" max-height="220" v-loading="exportListLoading" empty-text="暂无导出任务">
+        <el-table-column label="创建时间" min-width="150">
+          <template #default="{ row }">{{ formatExportTime(row.createdAt) }}</template>
+        </el-table-column>
+        <el-table-column label="状态" width="86">
+          <template #default="{ row }">
+            <el-tag :type="exportStatusType(row.status)" size="small" effect="plain">{{ exportStatusLabel(row.status) }}</el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="条数" width="90">
+          <template #default="{ row }">{{ row.processed || 0 }}</template>
+        </el-table-column>
+        <el-table-column label="操作" width="120">
+          <template #default="{ row }">
+            <el-button v-if="row.status === 'succeeded'" link type="primary" size="small"
+              @click="downloadExport(row)">下载</el-button>
+            <el-button v-if="exportTaskIsActive(row)" link type="danger" size="small"
+              @click="cancelExport(row)">取消</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+      <template #footer>
+        <el-button @click="exportDialogVisible = false">{{ exportConfirm ? '取消' : '关闭' }}</el-button>
+        <el-button v-if="exportConfirm" type="primary" :loading="exportCreating" @click="confirmExport">导出</el-button>
+      </template>
+    </el-dialog>
+
     <!-- 智能检索：自然语言 → PPL -->
     <el-dialog v-model="aiDialogVisible" title="智能检索 · ChatPPL" width="920px"
       align-center :close-on-click-modal="false" class="ai-dialog">
@@ -1395,8 +1824,32 @@ watch(
 .related-note-label { flex-shrink: 0; font-weight: 600; color: var(--color-primary); }
 .batch-bar { display: flex; justify-content: space-between; align-items: center; background: var(--el-color-primary-light-9); border: 1px solid var(--el-color-primary-light-7); border-radius: 4px; padding: 6px 12px; margin-bottom: 10px; font-size: 13px; color: var(--color-text-2); }
 .batch-actions { display: flex; gap: 4px; }
-.pager { display: flex; justify-content: space-between; align-items: center; margin-top: 12px; }
-.total { font-size: 13px; color: var(--color-text-3); }
+.pager { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-top: 12px; }
+.pager-total { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-width: 0; }
+.total { font-size: 13px; color: var(--color-text-3); white-space: nowrap; }
+.cursor-pager { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+.page-indicator { font-size: 13px; color: var(--color-text-2); white-space: nowrap; }
+.jump-pager { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--color-text-2); white-space: nowrap; }
+.jump-input { width: 64px; }
+
+.export-tip { font-size: 13px; color: var(--color-text-2); line-height: 1.7; margin-bottom: 10px; }
+.export-confirm { border: 1px solid var(--color-border-1); border-radius: 4px; padding: 12px 14px; margin-bottom: 14px; background: #fafcfc; }
+.export-confirm-list { margin: 0; display: grid; gap: 8px; }
+.export-confirm-list > div { display: flex; gap: 12px; align-items: baseline; }
+.export-confirm-list dt { flex: 0 0 72px; color: var(--color-text-3); font-size: 12px; }
+.export-confirm-list dd { margin: 0; min-width: 0; color: var(--color-text-1); font-size: 13px; line-height: 1.6; word-break: break-word; }
+.export-confirm-list code { font-family: inherit; white-space: pre-wrap; }
+.export-confirm-tags { display: inline-flex; flex-wrap: wrap; gap: 6px; }
+.export-confirm-note { margin-top: 10px; padding-top: 8px; border-top: 1px dashed var(--color-border-1); font-size: 12px; color: var(--color-text-3); line-height: 1.6; }
+.export-alert { margin-bottom: 12px; }
+.export-current { border: 1px solid var(--color-border-1); border-radius: 4px; padding: 12px 14px; margin-bottom: 14px; background: #fafcfc; }
+.export-current-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+.export-current-title { font-size: 13px; font-weight: 600; color: var(--color-text-1); }
+.export-current-meta { margin-top: 8px; font-size: 12px; color: var(--color-text-3); }
+.export-error { margin-top: 8px; font-size: 12px; color: var(--el-color-danger); line-height: 1.6; word-break: break-word; }
+.export-note { margin-top: 8px; font-size: 12px; color: var(--el-color-warning-dark-2); line-height: 1.6; }
+.export-current-actions { display: flex; gap: 8px; margin-top: 10px; }
+.export-history-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; font-size: 13px; font-weight: 600; color: var(--color-text-1); }
 
 /* 智能检索弹窗：左自然语言 / 中生成 / 右 PPL */
 .ai-body { display: grid; grid-template-columns: minmax(0, 1fr) 84px minmax(0, 1fr); gap: 16px; align-items: start; }

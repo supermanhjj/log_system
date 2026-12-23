@@ -180,7 +180,7 @@ public class PipelineStore {
 
         seedPipeline("java-logback-business", "业务应用 logback（示例）", 100,
                 Map.of("log_class", "business", "source_type", "app"),
-                orderedMap("level", "level", "source", "logger", "attrs.thread", "thread",
+                orderedMap("level", "level", "attrs.logger", "logger", "attrs.thread", "thread",
                         "attrs.body_ts", "ts", "message", "message"),
                 "", "java-logback");
 
@@ -198,7 +198,7 @@ public class PipelineStore {
         seedPipeline("java-logback-i6000-status", "I6000 业务日志（含状态码）", 90,
                 Map.of("log_class", "business", "source_type", "app",
                         "path_glob", "*i6000-order*"),
-                orderedMap("level", "level", "source", "logger", "status", "status:int",
+                orderedMap("level", "level", "attrs.logger", "logger", "status", "status:int",
                         "attrs.thread", "thread", "attrs.body_ts", "ts", "message", "message"),
                 "i6000", "java-logback-http-status");
 
@@ -222,8 +222,11 @@ public class PipelineStore {
 
         // 定点迁移：早期种子把 @timestamp 映射到正文时间（正文时间无时区，会把正确时间改错）
         migrateTimestampMapping("java-logback-business", orderedMap(
-                "level", "level", "source", "logger", "attrs.thread", "thread",
+                "level", "level", "attrs.logger", "logger", "attrs.thread", "thread",
                 "attrs.body_ts", "ts", "message", "message"));
+        // 定点迁移：logger 是日志正文里的类名，不能覆盖采集端确定的 source（数据源身份）
+        migrateLoggerSourceMapping("java-logback-business");
+        migrateLoggerSourceMapping("java-logback-i6000-status");
     }
 
 
@@ -259,6 +262,32 @@ public class PipelineStore {
         db.exec("UPDATE log_pipelines SET mapping = ?::jsonb WHERE code = ?",
                 Json.write(conversion), code);
         log.info("已修正流水线 {} 的 @timestamp 映射", code);
+    }
+
+    /**
+     * 定点迁移：把映射里 {@code source <- logger} 改成 {@code attrs.logger <- logger}，
+     * 保留采集端/归一化得到的 source，避免数据源身份被日志正文覆盖。
+     */
+    private void migrateLoggerSourceMapping(String code) {
+        Map<String, Object> row = db.one("SELECT mapping FROM log_pipelines WHERE code=?", code);
+        if (row.isEmpty() || row.get("mapping") == null) {
+            return;
+        }
+        Object raw = normalizeRow(row).get("mapping");
+        if (!(raw instanceof Map<?, ?> m)) {
+            return;
+        }
+        Map<String, Object> current = castMap(m);
+        if (!"logger".equals(String.valueOf(current.get("source")))) {
+            return;
+        }
+        current.remove("source");
+        if (current.get("attrs.logger") == null || String.valueOf(current.get("attrs.logger")).isBlank()) {
+            current.put("attrs.logger", "logger");
+        }
+        db.exec("UPDATE log_pipelines SET mapping = ?::jsonb, updated_at = now() WHERE code = ?",
+                Json.write(current), code);
+        log.info("已修正流水线 {} 的 source 映射为 attrs.logger", code);
     }
 
     private static Map<String, Object> castMap(Map<?, ?> raw) {

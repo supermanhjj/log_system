@@ -585,6 +585,7 @@ CREATE TABLE log_collectors (
     tenant_allow jsonb DEFAULT '[]'::jsonb NOT NULL,
     key_hash text DEFAULT ''::text NOT NULL,
     last_seen timestamp with time zone,
+    retire_at timestamp with time zone,
     created_at timestamp with time zone DEFAULT now() NOT NULL
 );
 
@@ -1577,6 +1578,34 @@ CREATE TABLE collector_apps (
 
 CREATE UNIQUE INDEX uq_collector_apps_container ON collector_apps USING btree (collector_id, container_name);
 
+
+
+--
+-- Name: log_export_tasks; Type: TABLE; Schema: public; Owner: -
+-- 日志异步导出任务：状态落库，文件由 search-service 本地临时目录保存并按过期时间清理。
+--
+
+CREATE TABLE IF NOT EXISTS log_export_tasks (
+    task_id varchar(64) PRIMARY KEY,
+    tenant_id varchar(191) NOT NULL,
+    owner varchar(191) NOT NULL,
+    status varchar(32) NOT NULL,
+    request_payload text NOT NULL,
+    total bigint DEFAULT -1 NOT NULL,
+    processed bigint DEFAULT 0 NOT NULL,
+    file_name varchar(255) DEFAULT '' NOT NULL,
+    file_path varchar(1024) DEFAULT '' NOT NULL,
+    file_size bigint DEFAULT 0 NOT NULL,
+    error_message varchar(1024) DEFAULT '' NOT NULL,
+    note varchar(512) DEFAULT '' NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    finished_at timestamp with time zone,
+    expires_at timestamp with time zone
+);
+
+CREATE INDEX IF NOT EXISTS idx_log_export_tasks_owner ON log_export_tasks USING btree (owner, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_log_export_tasks_status ON log_export_tasks USING btree (status);
 
 --
 -- PostgreSQL database dump complete

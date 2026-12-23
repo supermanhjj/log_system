@@ -48,4 +48,20 @@ class SearchLimitsTest {
         assertThatThrownBy(() -> SearchLimits.from(2, 100000))
                 .isInstanceOf(BizException.class);
     }
+
+    @Test
+    void maxPageFollowsEffectivePageSize() {
+        assertThat(SearchLimits.maxPage(20)).isEqualTo(SearchLimits.MAX_WINDOW / 20);
+        assertThat(SearchLimits.maxPage(50)).isEqualTo(SearchLimits.MAX_WINDOW / 50);
+        assertThat(SearchLimits.maxPage(100)).isEqualTo(SearchLimits.MAX_WINDOW / 100);
+    }
+
+    @Test
+    void errorMessageDoesNotPointToIngestExport() {
+        int tooFar = SearchLimits.maxPage(20) + 1;
+        assertThatThrownBy(() -> SearchLimits.from(tooFar, 20))
+                .isInstanceOf(BizException.class)
+                .hasMessageContaining("导出结果")
+                .hasMessageNotContaining("/export");
+    }
 }

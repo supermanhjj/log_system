@@ -7,6 +7,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Pattern;
 
@@ -24,7 +25,7 @@ import com.nari.ruilog.ingest.util.Times;
  *
  * <p>三种模式（PIPELINE_MODE）：
  * <ul>
- *   <li>active（默认）解析结果覆盖 level / source / host / message 等契约字段</li>
+ *   <li>active（默认）解析结果覆盖 level / host / message 等契约字段；source / app / tenant_id 身份字段已有值时不覆盖</li>
  *   <li>shadow 只写 attrs.__shadow，主字段走老链路，便于逐条比对</li>
  *   <li>off 完全停用</li>
  * </ul>
@@ -54,6 +55,9 @@ public class Pipeline {
     private final AtomicLong matched = new AtomicLong();
     private final AtomicLong unmatched = new AtomicLong();
     private final AtomicLong errors = new AtomicLong();
+
+    /** 采集端/配置确定的身份字段：解析规则只能补充空值，不能覆盖已有值。 */
+    private static final Set<String> IDENTITY_FIELDS = Set.of("source", "app", "tenant_id");
 
     public Pipeline(PipelineStore store) {
         this.store = store;
@@ -346,14 +350,7 @@ public class Pipeline {
             }
             boolean isMatched = Boolean.TRUE.equals(result.get("matched"));
             if ("active".equals(useMode) && isMatched) {
-                Map<String, Object> mapped = Json.mapOf(result.get("mapped"));
-                for (Map.Entry<String, Object> e : mapped.entrySet()) {
-                    if (e.getKey().startsWith("attrs.")) {
-                        attrs(doc).put(e.getKey().substring("attrs.".length()), e.getValue());
-                    } else {
-                        doc.put(e.getKey(), e.getValue());
-                    }
-                }
+                applyMappedFields(doc, Json.mapOf(result.get("mapped")));
                 doc.put("parse_status", "parsed");
             } else {
                 Map<String, Object> shadow = new LinkedHashMap<>();
@@ -375,6 +372,24 @@ public class Pipeline {
             }
         }
         return docs;
+    }
+
+    /** 把解析映射写回文档；source/app/tenant_id 等身份字段不允许被解析结果覆盖。 */
+    static void applyMappedFields(Map<String, Object> doc, Map<String, Object> mapped) {
+        for (Map.Entry<String, Object> e : mapped.entrySet()) {
+            String key = e.getKey();
+            if (key.startsWith("attrs.")) {
+                attrs(doc).put(key.substring("attrs.".length()), e.getValue());
+                continue;
+            }
+            if (IDENTITY_FIELDS.contains(key)) {
+                Object current = doc.get(key);
+                if (current != null && !String.valueOf(current).isBlank()) {
+                    continue;
+                }
+            }
+            doc.put(key, e.getValue());
+        }
     }
 
     @SuppressWarnings("unchecked")

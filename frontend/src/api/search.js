@@ -26,3 +26,36 @@ export async function searchContext(payload) {
   const { data } = await client.post('/context', payload)
   return data
 }
+
+// ---- 异步日志导出任务 ----
+export async function searchExportOptions() {
+  const { data } = await client.get('/export-tasks/options')
+  return data
+}
+
+export async function createSearchExport(payload) {
+  const { data } = await client.post('/export-tasks', payload)
+  return data
+}
+
+export async function listSearchExports(params) {
+  const { data } = await client.get('/export-tasks', { params })
+  return data
+}
+
+export async function getSearchExport(taskId) {
+  const { data } = await client.get(`/export-tasks/${encodeURIComponent(taskId)}`)
+  return data
+}
+
+export async function cancelSearchExport(taskId) {
+  const { data } = await client.post(`/export-tasks/${encodeURIComponent(taskId)}/cancel`)
+  return data
+}
+
+export async function downloadSearchExport(taskId) {
+  return client.get(`/export-tasks/${encodeURIComponent(taskId)}/download`, {
+    responseType: 'blob',
+    timeout: 120000,
+  })
+}

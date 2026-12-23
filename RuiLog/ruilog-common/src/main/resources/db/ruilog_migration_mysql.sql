@@ -42,3 +42,6 @@ CREATE TABLE IF NOT EXISTS `collector_apps` (
   PRIMARY KEY (`id`),
   UNIQUE KEY `uq_collector_apps_container` (`collector_id`, `container_name`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- 采集器凭证重签过渡期：NULL 表示正常有效，到期后失效
+ALTER TABLE `log_collectors` ADD COLUMN `retire_at` DATETIME(3) DEFAULT NULL;
