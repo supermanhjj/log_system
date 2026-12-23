@@ -27,7 +27,11 @@ public class ParamController {
 
     private static final String INTERNAL_PREFIX = "migration.";
     private static final String EXPORT_PREFIX = "search_export_";
+    private static final String SEARCH_PREFIX = "search_";
     private static final String LOGIN_PREFIX = "login_";
+    /** 早期通用系统参数仍留在「系统参数」页签，其余 search_* 由「检索设置」维护。 */
+    private static final java.util.Set<String> LEGACY_SEARCH_KEYS =
+            java.util.Set.of("search_limit", "search_p95_target");
 
     private final JdbcTemplate jdbc;
     private final SystemSecurity security;
@@ -142,7 +146,8 @@ public class ParamController {
             String key = String.valueOf(r.get("pkey"));
             if (!key.startsWith(INTERNAL_PREFIX)
                     && !key.startsWith(EXPORT_PREFIX)
-                    && !key.startsWith(LOGIN_PREFIX)) {
+                    && !key.startsWith(LOGIN_PREFIX)
+                    && (!key.startsWith(SEARCH_PREFIX) || LEGACY_SEARCH_KEYS.contains(key))) {
                 out.put(key, r);
             }
         }

@@ -1,5 +1,6 @@
 import axios from 'axios'
 import { attachAuth, currentTenant } from './http'
+import { TOKEN_KEY } from './auth'
 
 // search-service（nginx 路由 /api/search/ → search-service:8000/）
 const client = axios.create({ baseURL: '/api/search', timeout: 20000 })
@@ -10,6 +11,21 @@ client.interceptors.request.use(attachAuth)
 export async function searchQuery(payload) {
   const { data } = await client.post('/query', payload)
   return data
+}
+
+// 关闭游标对应的 PIT：页面卸载时用 keepalive，避免路由切换/关页后请求被中断。
+export function closeSearchCursor(cursor) {
+  if (!cursor) return Promise.resolve()
+  const token = localStorage.getItem(TOKEN_KEY) || ''
+  return fetch('/api/search/cursor/close', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+    body: JSON.stringify({ cursor }),
+    keepalive: true,
+  }).catch(() => {})
 }
 
 export async function searchHistogram(payload) {

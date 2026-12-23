@@ -38,13 +38,15 @@ class SearchQueryWindowTest {
         resp.put("hits", hits);
         when(es.search(anyString(), anyMap())).thenReturn(resp);
 
-        SearchController controller = new SearchController(security, es, jdbc);
+        SearchController controller = new SearchController(security, es, jdbc,
+                SearchRuntimePolicy.fixed(SearchRuntimePolicy.DEFAULTS));
         Map<String, Object> out = controller.query(
                 Map.of("tenant", "t1", "page", 1, "pageSize", 20), "Bearer t");
         assertThat(out.get("total")).isEqualTo(13412L);
         assertThat(out.get("totalRelation")).isEqualTo("eq");
-        assertThat(out.get("maxWindow")).isEqualTo(SearchLimits.MAX_WINDOW);
-        assertThat(out.get("maxPage")).isEqualTo(SearchLimits.maxPage(20));
+        SearchRuntimePolicy.Settings cfg = SearchRuntimePolicy.DEFAULTS;
+        assertThat(out.get("maxWindow")).isEqualTo(cfg.maxWindow());
+        assertThat(out.get("maxPage")).isEqualTo(SearchLimits.maxPage(20, cfg));
         assertThat(out.get("windowExceeded")).isEqualTo(true);
     }
 

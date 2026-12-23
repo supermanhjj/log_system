@@ -154,14 +154,7 @@ common:
   INGEST_CONSUMER_URL: "http://ingest-consumer:8000"   # 全链路检测探活消费端
 
   # ---- 可选微调（不填走程序默认值，现场排障时再动）----
-  # 检索保护：并发超限直接 429，慢查询只告警不拦
-  SEARCH_MAX_CONCURRENT: "0"              # 0=不限并发
-  SEARCH_SLOW_MS: "3000"
-  # 检索分页保护：单页封顶与最大可翻页深度，越界返回 400
-  SEARCH_MAX_PAGE_SIZE: "200"
-  SEARCH_MAX_WINDOW: "10000"
-  SEARCH_TRACK_TOTAL_HITS: "true"         # true=精确总数（有开销），false=按窗口封顶
-  SEARCH_META_CACHE_SECONDS: "30"         # 租户目录/来源名缓存秒数
+  # 检索并发、分页窗口、游标等运行期参数统一在「系统设置 · 检索设置」维护，不再放 Nacos
   AGENT_HB_LOG_SECONDS: "60"              # 采集器心跳日志限流（秒），避免刷屏
   SEARCH_ENGINE: "elasticsearch"          # 搜索后端类型：elasticsearch / opensearch
   ACTIVEMQ_RECEIPT_TIMEOUT: "8"           # 等 broker 持久化回执的超时（秒）

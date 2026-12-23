@@ -129,6 +129,16 @@ export async function putExportConfig(items) {
   return data
 }
 
+export async function getSearchConfig() {
+  const { data } = await client.get('/search-config')
+  return data
+}
+
+export async function putSearchConfig(items) {
+  const { data } = await client.put('/search-config', { items })
+  return data
+}
+
 export async function getLoginSecurityConfig() {
   const { data } = await client.get('/login-security-config')
   return data

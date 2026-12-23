@@ -8,10 +8,12 @@ import {
   getExportConfig,
   getLoginSecurityConfig,
   getParams,
+  getSearchConfig,
   listAudit,
   putExportConfig,
   putLoginSecurityConfig,
   putParams,
+  putSearchConfig,
 } from '../api/system'
 import { useAppStore } from '../stores/app'
 import { useAuthStore } from '../stores/auth'
@@ -26,6 +28,7 @@ const me = computed(() => auth.user || {})
 const TABS = [
   { key: 'params', label: '系统参数', perm: ['param', 'view'] },
   { key: 'export', label: '日志导出', perm: ['param', 'view'] },
+  { key: 'search', label: '检索设置', perm: ['param', 'view'] },
   { key: 'login', label: '登录安全', perm: ['param', 'view'] },
   { key: 'audit', label: '审计日志', perm: ['audit', 'view'] },
 ]
@@ -156,6 +159,68 @@ async function saveExportConfig() {
   }
 }
 
+// ---- 检索设置 ----
+const searchLoading = ref(false)
+const searchError = ref('')
+const searchSaving = ref(false)
+const searchItems = ref([])
+const searchForm = reactive({})
+const searchNote = ref('')
+
+async function loadSearchConfig() {
+  searchLoading.value = true
+  searchError.value = ''
+  try {
+    const res = await getSearchConfig()
+    searchItems.value = res.items || []
+    searchNote.value = res.note || ''
+    Object.keys(searchForm).forEach((k) => delete searchForm[k])
+    searchItems.value.forEach((p) => {
+      if (p.type === 'bool') searchForm[p.key] = String(p.value) === 'true'
+      else searchForm[p.key] = Number(p.value)
+    })
+  } catch (e) {
+    searchError.value = errText(e, '检索配置加载失败')
+  } finally {
+    searchLoading.value = false
+  }
+}
+
+async function saveSearchConfig() {
+  const items = {}
+  for (const p of searchItems.value) {
+    const raw = searchForm[p.key]
+    if (p.type === 'bool') {
+      items[p.key] = raw ? 'true' : 'false'
+      continue
+    }
+    const n = Number(raw)
+    if (raw === '' || raw === null || raw === undefined || !Number.isInteger(n)) {
+      ElMessage.warning(`「${p.label}」必须是整数`)
+      return
+    }
+    if (n < p.min || n > p.max) {
+      ElMessage.warning(`「${p.label}」需在 ${p.min}–${p.max} 之间`)
+      return
+    }
+    items[p.key] = String(n)
+  }
+  if (Number(items.search_max_window) < Number(items.search_max_page_size)) {
+    ElMessage.warning('「翻页窗口上限」不能小于「单页条数上限」')
+    return
+  }
+  searchSaving.value = true
+  try {
+    const res = await putSearchConfig(items)
+    ElMessage.success(res.message || '检索配置已保存')
+    loadSearchConfig()
+  } catch (e) {
+    ElMessage.error(errText(e, '保存失败'))
+  } finally {
+    searchSaving.value = false
+  }
+}
+
 // ---- 登录安全配置 ----
 const loginLoading = ref(false)
 const loginError = ref('')
@@ -259,6 +324,7 @@ const canExport = computed(() => activeTab.value === 'audit' && auth.has('audit'
 function reloadActive() {
   if (activeTab.value === 'params') loadParams()
   else if (activeTab.value === 'export') loadExportConfig()
+  else if (activeTab.value === 'search') loadSearchConfig()
   else if (activeTab.value === 'login') loadLoginConfig()
   else loadAudit()
 }
@@ -266,6 +332,7 @@ function reloadActive() {
 function onTabChange(key) {
   if (key === 'params' && !paramList.value.length) loadParams()
   if (key === 'export' && !exportItems.value.length) loadExportConfig()
+  if (key === 'search' && !searchItems.value.length) loadSearchConfig()
   if (key === 'login' && !loginItems.value.length) loadLoginConfig()
   if (key === 'audit' && !auditItems.value.length) loadAudit()
 }
@@ -292,7 +359,7 @@ onMounted(async () => {
       <div class="head-bar">
         <div>
           <h1 class="title">系统设置</h1>
-          <p class="desc">系统参数、日志导出、登录安全与操作审计，变更实时生效</p>
+          <p class="desc">系统参数、检索设置、日志导出、登录安全与操作审计，变更实时生效</p>
         </div>
         <div class="head-actions">
           <el-button :icon="Refresh" @click="reloadActive">刷新</el-button>
@@ -378,6 +445,38 @@ onMounted(async () => {
           </div>
         </div>
         <p v-if="exportNote" class="note">{{ exportNote }}</p>
+      </div>
+
+      <!-- ================= 检索设置 ================= -->
+      <div v-else-if="activeTab === 'search'">
+        <el-alert v-if="searchError" type="error" :closable="false" show-icon :title="searchError" class="block-alert" />
+        <div v-loading="searchLoading" class="param-body">
+          <div v-for="p in searchItems" :key="p.key" class="param-row">
+            <label class="param-label">{{ p.label }}</label>
+            <div class="param-control">
+              <el-switch v-if="p.type === 'bool'" v-model="searchForm[p.key]" />
+              <el-input-number
+                v-else
+                v-model="searchForm[p.key]"
+                :min="p.min"
+                :max="p.max"
+                :step="1"
+                controls-position="right"
+                style="width: 170px"
+              />
+              <span v-if="p.unit" class="param-note">{{ p.unit }}</span>
+              <span class="param-note">{{ p.note }}</span>
+            </div>
+          </div>
+          <div class="param-row">
+            <span class="param-label"></span>
+            <div class="param-control">
+              <el-button type="primary" :loading="searchSaving" :disabled="!auth.has('param', 'update')" @click="saveSearchConfig">保存</el-button>
+              <el-button @click="loadSearchConfig">重置</el-button>
+            </div>
+          </div>
+        </div>
+        <p v-if="searchNote" class="note">{{ searchNote }}</p>
       </div>
 
       <!-- ================= 登录安全 ================= -->

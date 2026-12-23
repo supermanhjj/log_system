@@ -6,7 +6,7 @@ import { ElMessage } from 'element-plus'
 import { Search, RefreshLeft, Download, DocumentCopy, MagicStick } from '@element-plus/icons-vue'
 import { useAppStore } from '../stores/app'
 import {
-  searchQuery, searchHistogram, searchPql, searchContext,
+  searchQuery, searchHistogram, searchPql, searchContext, closeSearchCursor,
   searchExportOptions, createSearchExport, listSearchExports,
   getSearchExport, cancelSearchExport, downloadSearchExport,
 } from '../api/search'
@@ -95,6 +95,8 @@ const selectedRows = ref([])
 const hasNext = ref(false)
 // 游标分页：page -> cursor 令牌；首次查询固定时间范围/过滤条件后，翻页只换游标。
 let cursorTokens = {}
+let latestCursor = ''
+let unmounted = false
 let activeQuery = null
 
 const totalDisplay = computed(() => {
@@ -301,6 +303,7 @@ async function runQuery(options = {}) {
     page.value = 1
     jumpPage.value = '1'
     cursorTokens = {}
+    latestCursor = ''
     hasNext.value = false
   }
   const targetPage = fresh ? 1 : Number(options.page || page.value)
@@ -324,14 +327,22 @@ async function runQuery(options = {}) {
     took.value = q.took_ms
     page.value = Number(q.page || targetPage)
     hasNext.value = !!q.hasNext
-    if (q.cursor) cursorTokens[page.value] = q.cursor
+    if (q.cursor) {
+      cursorTokens[page.value] = q.cursor
+      latestCursor = q.cursor
+    }
     if (q.nextCursor) cursorTokens[page.value + 1] = q.nextCursor
     else delete cursorTokens[page.value + 1]
+    if (unmounted) {
+      closeSearchCursor(q.cursor || q.nextCursor)
+      return true
+    }
     if (h) histogramBuckets.value = h.buckets
     return true
   } catch (e) {
     if (e.response?.status === 410) {
       cursorTokens = {}
+      latestCursor = ''
       hasNext.value = false
       ElMessage.warning(e.response?.data?.detail || '分页游标已过期，请重新点击查询')
     } else {
@@ -1156,6 +1167,11 @@ onMounted(async () => {
   doSearch()
 })
 onBeforeUnmount(() => {
+  unmounted = true
+  if (latestCursor) {
+    closeSearchCursor(latestCursor)
+    latestCursor = ''
+  }
   stopExportPolling()
   window.removeEventListener('resize', resizeChart)
   window.removeEventListener('resize', calcTableHeight)

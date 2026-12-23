@@ -79,6 +79,7 @@ public class SearchController {
     private final SearchSecurity security;
     private final EsClient es;
     private final JdbcTemplate jdbc;
+    private final SearchRuntimePolicy runtimePolicy;
     private final String metricsPrefix = env("SEARCH_METRICS_INDEX_PREFIX", "ruilog-metrics-search");
     private final boolean metricsEnabled = !Set.of("0", "false", "no", "off")
             .contains(env("SEARCH_METRICS_ENABLED", "1").toLowerCase());
@@ -102,20 +103,6 @@ public class SearchController {
             new java.util.concurrent.atomic.AtomicBoolean();
     private volatile boolean metricsRunning = true;
 
-    /** 精确总数开关：大索引可关掉，退化为 10000 上限的估算。 */
-    private static final boolean EXACT_TOTAL = boolEnv("SEARCH_TRACK_TOTAL_HITS", true);
-
-    /** 在线游标翻页的 PIT keepalive；每次翻页都会续期。 */
-    private static final String CURSOR_KEEPALIVE = env("SEARCH_CURSOR_KEEPALIVE", "5m");
-
-    /** 跳页时单批跳过的条数（search_after 大批量扫描，只取 sort 不取 _source）。 */
-    private static final int CURSOR_SEEK_BATCH = Math.max(1, intEnv("SEARCH_CURSOR_SEEK_BATCH", 5000));
-    /** 单次跳页最多扫描批次数，避免一次跳转把集群打满。 */
-    private static final int CURSOR_SEEK_MAX_BATCHES = Math.max(1, intEnv("SEARCH_CURSOR_SEEK_MAX_BATCHES", 200));
-
-    /** 租户/来源展示名的短缓存：检索热路径不该每页都查一次库。 */
-    private static final long META_TTL_MS = Math.max(0,
-            (long) (doubleEnv("SEARCH_META_CACHE_SECONDS", 30) * 1000));
     private volatile List<Map<String, String>> tenantDir = List.of();
     private volatile long tenantDirAt;
     private volatile Map<String, String> tenantNameCache = Map.of();
@@ -157,22 +144,16 @@ public class SearchController {
         metricWorker.shutdownNow();
     }
 
-    public SearchController(SearchSecurity security, EsClient es, JdbcTemplate jdbc) {
+    public SearchController(SearchSecurity security, EsClient es, JdbcTemplate jdbc,
+                            SearchRuntimePolicy runtimePolicy) {
         this.security = security;
         this.es = es;
         this.jdbc = jdbc;
+        this.runtimePolicy = runtimePolicy;
     }
 
     private static String env(String name, String fallback) {
         return Config.get(name, fallback);
-    }
-
-    private static int intEnv(String name, int fallback) {
-        try {
-            return Integer.parseInt(env(name, String.valueOf(fallback)).trim());
-        } catch (RuntimeException ex) {
-            return fallback;
-        }
     }
 
     private static double doubleEnv(String name, double fallback) {
@@ -181,11 +162,6 @@ public class SearchController {
         } catch (RuntimeException ex) {
             return fallback;
         }
-    }
-
-    private static boolean boolEnv(String name, boolean fallback) {
-        return !Set.of("0", "false", "no", "off")
-                .contains(env(name, String.valueOf(fallback)).toLowerCase());
     }
 
     // ------------------------------------------------------------------
@@ -224,12 +200,13 @@ public class SearchController {
         SearchSecurity.Identity identity = security.currentIdentity(authorization);
         String tenant = security.resolveTenant(identity, str(req.get("tenant")));
         String idx = indexFor(tenant);
+        SearchRuntimePolicy.Settings cfg = runtimePolicy.current();
         Map<String, Object> timeRange = mapOf(req.get("timeRange"));
         Map<String, Object> filters = mapOf(req.get("filters"));
         String pageRaw = str(req.get("page")).trim();
         int page = SearchLimits.page(intOf(req.get("page"), 1));
         Integer requestedPage = pageRaw.isEmpty() ? null : page;
-        int pageSize = SearchLimits.pageSize(intOf(req.get("pageSize"), 20));
+        int pageSize = SearchLimits.pageSize(intOf(req.get("pageSize"), 20), cfg);
         Map<String, Object> sortReq = mapOf(req.get("sort"));
         String cursorToken = str(req.get("cursor")).trim();
         String closeCursor = str(req.get("closeCursor")).trim();
@@ -241,7 +218,8 @@ public class SearchController {
         long t0 = System.nanoTime();
         if (cursorMode) {
             try {
-                Map<String, Object> out = queryCursor(tenant, idx, timeRange, filters, pageSize, sortReq, cursorToken, requestedPage);
+                Map<String, Object> out = queryCursor(tenant, idx, timeRange, filters, pageSize, sortReq,
+                        cursorToken, requestedPage, cfg);
                 recordMetric(tenant, idx, "query", round1((System.nanoTime() - t0) / 1_000_000.0), true);
                 return out;
             } catch (BizException ex) {
@@ -254,12 +232,12 @@ public class SearchController {
             }
         }
 
-        long from = SearchLimits.from(page, pageSize);
+        long from = SearchLimits.from(page, pageSize, cfg);
         List<Object> must = buildMust(timeRange, filters, false);
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("from", from);
         body.put("size", pageSize);
-        body.put("track_total_hits", EXACT_TOTAL ? true : SearchLimits.MAX_WINDOW);
+        body.put("track_total_hits", cfg.trackTotalHits() ? true : cfg.maxWindow());
         body.put("query", must.isEmpty() ? Map.of("match_all", Map.of())
                 : Map.of("bool", Map.of("must", must)));
         body.put("sort", List.of(sortReq.isEmpty() ? Map.of("@timestamp", Map.of("order", "desc")) : sortReq));
@@ -289,9 +267,9 @@ public class SearchController {
             Map<String, Object> out = new LinkedHashMap<>();
             out.put("total", total);
             out.put("totalRelation", totalRelation);
-            out.put("maxWindow", SearchLimits.MAX_WINDOW);
-            out.put("maxPage", SearchLimits.maxPage(pageSize));
-            out.put("windowExceeded", total > SearchLimits.MAX_WINDOW || !"eq".equals(totalRelation));
+            out.put("maxWindow", cfg.maxWindow());
+            out.put("maxPage", SearchLimits.maxPage(pageSize, cfg));
+            out.put("windowExceeded", total > cfg.maxWindow() || !"eq".equals(totalRelation));
             out.put("took_ms", resp.get("took"));
             out.put("page", page);
             out.put("pageSize", pageSize);
@@ -315,7 +293,7 @@ public class SearchController {
     private Map<String, Object> queryCursor(String tenant, String idx, Map<String, Object> timeRange,
                                             Map<String, Object> filters, int pageSize,
                                             Map<String, Object> sortReq, String cursorToken,
-                                            Integer requestedPage) {
+                                            Integer requestedPage, SearchRuntimePolicy.Settings cfg) {
         String fingerprint = SearchCursor.fingerprint(tenant, timeRange, filters, sortReq, pageSize);
         SearchCursor.State incoming = null;
         if (!cursorToken.isEmpty()) {
@@ -346,7 +324,7 @@ public class SearchController {
             usePit = caps.pit();
             if (usePit) {
                 try {
-                    pitId = es.openPit(idx, CURSOR_KEEPALIVE);
+                    pitId = es.openPit(idx, cfg.cursorKeepalive());
                 } catch (EsClient.SearchError ex) {
                     // 版本探测失败时允许兜底到纯 search_after；已知版本（尤其 ES 8）不能
                     // 因为打开 PIT 失败就改用 _id 排序，否则会触发 ES 8 的 fielddata 限制。
@@ -369,7 +347,10 @@ public class SearchController {
 
         if (jump) {
             long skip = (long) (targetPage - 1) * pageSize;
-            if (skip > (long) CURSOR_SEEK_BATCH * CURSOR_SEEK_MAX_BATCHES) {
+            int seekBatch = cfg.seekBatchSize();
+            int maxBatches = cfg.seekMaxBatches();
+            long deadline = System.nanoTime() + cfg.seekTimeoutMs() * 1_000_000L;
+            if (skip > (long) seekBatch * maxBatches) {
                 throw BizException.badRequest("目标页距离过远，请先收窄检索条件或使用“导出结果”");
             }
             after = null;
@@ -377,9 +358,15 @@ public class SearchController {
             int batches = 0;
             try {
                 while (remaining > 0) {
-                    int chunk = (int) Math.min(CURSOR_SEEK_BATCH, remaining);
+                    if (batches >= maxBatches) {
+                        throw BizException.badRequest("目标页距离过远，请先收窄检索条件或使用“导出结果”");
+                    }
+                    if (System.nanoTime() - deadline >= 0) {
+                        throw BizException.badRequest("跳页耗时超出限制，请收窄检索条件或使用“导出结果”");
+                    }
+                    int chunk = (int) Math.min(seekBatch, remaining);
                     Map<String, Object> seekResp = executeSeekSearch(tenant, idx, timeRange, filters, fulltext,
-                            usePit, pitId, sortClause, after, chunk);
+                            usePit, pitId, sortClause, after, chunk, cfg);
                     String seekPit = str(seekResp.get("pit_id"));
                     if (usePit && !seekPit.isEmpty()) {
                         pitId = seekPit;
@@ -396,8 +383,8 @@ public class SearchController {
                     after = new ArrayList<>(sl);
                     remaining -= seekHits.size();
                     batches++;
-                    if (batches > CURSOR_SEEK_MAX_BATCHES) {
-                        throw BizException.badRequest("目标页距离过远，请先收窄检索条件或使用“导出结果”");
+                    if (System.nanoTime() - deadline >= 0) {
+                        throw BizException.badRequest("跳页耗时超出限制，请收窄检索条件或使用“导出结果”");
                     }
                 }
             } catch (EsClient.SearchError ex) {
@@ -411,7 +398,7 @@ public class SearchController {
         Map<String, Object> resp;
         try {
             resp = executeCursorSearch(tenant, idx, timeRange, filters, pageSize, fulltext, usePit, pitId,
-                    sortClause, after, incoming == null);
+                    sortClause, after, incoming == null, cfg);
             // 更新 PIT id：ES 在响应里可能下发新的 pit_id，后续请求必须使用最新值
             String updatedPit = str(resp.get("pit_id"));
             if (usePit && !updatedPit.isEmpty()) {
@@ -424,7 +411,7 @@ public class SearchController {
                 if (total == 0 && !fulltext && !str(filters.get("keyword")).isEmpty()) {
                     fulltext = true;
                     resp = executeCursorSearch(tenant, idx, timeRange, filters, pageSize, true, usePit, pitId,
-                            sortClause, after, true);
+                            sortClause, after, true, cfg);
                     updatedPit = str(resp.get("pit_id"));
                     if (usePit && !updatedPit.isEmpty()) {
                         pitId = updatedPit;
@@ -491,11 +478,12 @@ public class SearchController {
     private Map<String, Object> executeCursorSearch(String tenant, String idx, Map<String, Object> timeRange,
                                                     Map<String, Object> filters, int pageSize, boolean fulltext,
                                                     boolean usePit, String pitId, List<Object> sortClause,
-                                                    List<Object> after, boolean firstPage) {
+                                                    List<Object> after, boolean firstPage,
+                                                    SearchRuntimePolicy.Settings cfg) {
         List<Object> must = buildMust(timeRange, filters, fulltext);
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("size", pageSize + 1);
-        body.put("track_total_hits", firstPage ? (EXACT_TOTAL ? true : SearchLimits.MAX_WINDOW) : false);
+        body.put("track_total_hits", firstPage ? (cfg.trackTotalHits() ? true : cfg.maxWindow()) : false);
         body.put("query", must.isEmpty() ? Map.of("match_all", Map.of())
                 : Map.of("bool", Map.of("must", must)));
         body.put("sort", sortClause);
@@ -504,7 +492,7 @@ public class SearchController {
             body.put("search_after", after);
         }
         if (usePit) {
-            body.put("pit", Map.of("id", pitId, "keep_alive", CURSOR_KEEPALIVE));
+            body.put("pit", Map.of("id", pitId, "keep_alive", cfg.cursorKeepalive()));
             return es.searchPit(body);
         }
         return es.search(idx, body);
@@ -513,7 +501,8 @@ public class SearchController {
     /** 跳页扫描：按同一 PIT / 排序大批量向后跳，只取排序值不取 _source。 */
     private Map<String, Object> executeSeekSearch(String tenant, String idx, Map<String, Object> timeRange,
                                                   Map<String, Object> filters, boolean fulltext, boolean usePit,
-                                                  String pitId, List<Object> sortClause, List<Object> after, int size) {
+                                                  String pitId, List<Object> sortClause, List<Object> after, int size,
+                                                  SearchRuntimePolicy.Settings cfg) {
         List<Object> must = buildMust(timeRange, filters, fulltext);
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("size", size);
@@ -526,7 +515,7 @@ public class SearchController {
             body.put("search_after", after);
         }
         if (usePit) {
-            body.put("pit", Map.of("id", pitId, "keep_alive", CURSOR_KEEPALIVE));
+            body.put("pit", Map.of("id", pitId, "keep_alive", cfg.cursorKeepalive()));
             return es.searchPit(body);
         }
         return es.search(idx, body);
@@ -564,6 +553,28 @@ public class SearchController {
             sort.add(Map.of("_id", Map.of("order", "asc")));
         }
         return sort;
+    }
+
+    /** 主动关闭游标对应的 PIT；页面卸载、放弃查询时由前端调用。 */
+    @PostMapping("/cursor/close")
+    public Map<String, Object> closeCursor(@RequestBody Map<String, Object> req,
+                                           @RequestHeader(value = "Authorization", required = false) String authorization) {
+        SearchSecurity.Identity identity = security.currentIdentity(authorization);
+        String tenant = security.resolveTenant(identity, str(req.get("tenant")));
+        String token = str(req.get("cursor")).trim();
+        if (token.isEmpty()) {
+            throw BizException.badRequest("分页游标不能为空");
+        }
+        SearchCursor.State state = SearchCursor.decode(token);
+        if (!tenant.equals(state.tenant())) {
+            throw BizException.badRequest("分页游标与当前租户不一致");
+        }
+        if (!state.pitId().isEmpty()) {
+            es.closePitQuietly(state.pitId());
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("ok", true);
+        return out;
     }
 
     private void closeCursorQuietly(String token, String tenant) {
@@ -1111,11 +1122,12 @@ public class SearchController {
     }
 
     /** 数据源显示名：source_key → display_name（与「数据接入 → 数据源」同一张表）。 */
-    /** 租户目录（code→name 展示用）短缓存：30s 内复用，新增租户最多延迟一个 TTL 可见。 */
+    /** 租户目录（code→name 展示用）短缓存：TTL 由检索设置控制。 */
     private List<Map<String, String>> tenantDirectory() {
         long now = System.currentTimeMillis();
+        long ttl = runtimePolicy.current().metaTtlMs();
         List<Map<String, String>> cur = tenantDir;
-        if (!cur.isEmpty() && META_TTL_MS > 0 && now - tenantDirAt < META_TTL_MS) {
+        if (!cur.isEmpty() && ttl > 0 && now - tenantDirAt < ttl) {
             return cur;
         }
         List<Map<String, String>> loaded = security.tenantDirectory();
@@ -1129,8 +1141,9 @@ public class SearchController {
 
     private Map<String, String> tenantNames() {
         long now = System.currentTimeMillis();
+        long ttl = runtimePolicy.current().metaTtlMs();
         Map<String, String> cur = tenantNameCache;
-        if (!cur.isEmpty() && META_TTL_MS > 0 && now - tenantNamesAt < META_TTL_MS) {
+        if (!cur.isEmpty() && ttl > 0 && now - tenantNamesAt < ttl) {
             return cur;
         }
         Map<String, String> m = new LinkedHashMap<>();
@@ -1145,8 +1158,9 @@ public class SearchController {
     private Map<String, String> sourceAliases(String tenant) {
         String key = tenant == null ? "" : tenant;
         long now = System.currentTimeMillis();
+        long ttl = runtimePolicy.current().metaTtlMs();
         CachedAliases hit = aliasCache.get(key);
-        if (hit != null && META_TTL_MS > 0 && now - hit.at < META_TTL_MS) {
+        if (hit != null && ttl > 0 && now - hit.at < ttl) {
             return hit.names;
         }
         Map<String, String> out = new LinkedHashMap<>();

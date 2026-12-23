@@ -26,7 +26,13 @@ import com.nari.ruilog.search.security.SearchSecurity;
 class SearchQueryCursorTest {
 
     private static SearchController controller(SearchSecurity security, EsClient es) {
-        return new SearchController(security, es, mock(JdbcTemplate.class));
+        return controller(security, es, SearchRuntimePolicy.DEFAULTS);
+    }
+
+    private static SearchController controller(SearchSecurity security, EsClient es,
+                                               SearchRuntimePolicy.Settings cfg) {
+        return new SearchController(security, es, mock(JdbcTemplate.class),
+                SearchRuntimePolicy.fixed(cfg));
     }
 
     private static SearchSecurity security() {
@@ -35,6 +41,7 @@ class SearchQueryCursorTest {
                 "platform_admin", "平台管理员", "t1", "租户一", true);
         when(security.currentIdentity(anyString())).thenReturn(identity);
         when(security.resolveTenant(identity, "t1")).thenReturn("t1");
+        when(security.resolveTenant(identity, "")).thenReturn("t1");
         when(security.tenantDirectory()).thenReturn(List.of());
         return security;
     }
@@ -107,6 +114,46 @@ class SearchQueryCursorTest {
         assertThat(body2.get("track_total_hits")).isEqualTo(false);
         assertThat(String.valueOf(body2.get("pit"))).contains("pit-1");
         verify(es, times(1)).openPit(anyString(), anyString());
+    }
+
+    @Test
+    void dedicatedCloseEndpointClosesCurrentPit() {
+        SearchSecurity security = security();
+        EsClient es = mock(EsClient.class);
+        when(es.version()).thenReturn("8.5.3");
+        when(es.openPit(anyString(), anyString())).thenReturn("pit-close");
+        when(es.searchPit(anyMap())).thenReturn(resp(5, "eq", "pit-close", List.of(
+                hit(List.of(1000L, 3L), "one"))));
+
+        SearchController controller = controller(security, es);
+        Map<String, Object> out = controller.query(Map.of(
+                "tenant", "t1", "cursorMode", true, "pageSize", 1), "Bearer t");
+        Map<String, Object> closed = controller.closeCursor(
+                Map.of("cursor", out.get("cursor")), "Bearer t");
+
+        assertThat(closed.get("ok")).isEqualTo(true);
+        verify(es).closePitQuietly("pit-close");
+    }
+
+    @Test
+    void seekUsesRuntimeBatchLimit() {
+        SearchSecurity security = security();
+        EsClient es = mock(EsClient.class);
+        when(es.version()).thenReturn("8.5.3");
+        when(es.openPit(anyString(), anyString())).thenReturn("pit-seek");
+        when(es.searchPit(anyMap())).thenReturn(resp(5, "eq", "pit-seek", List.of(
+                hit(List.of(1000L, 3L), "one"))));
+        SearchRuntimePolicy.Settings cfg = new SearchRuntimePolicy.Settings(
+                16, 3000, 200, 10_000, true, 30, 5, 1, 1, 5000);
+        SearchController controller = controller(security, es, cfg);
+
+        Map<String, Object> first = controller.query(Map.of(
+                "tenant", "t1", "cursorMode", true, "pageSize", 1), "Bearer t");
+        assertThatThrownBy(() -> controller.query(Map.of(
+                "tenant", "t1", "cursorMode", true, "pageSize", 1,
+                "cursor", first.get("cursor"), "page", 3), "Bearer t"))
+                .isInstanceOf(BizException.class)
+                .hasMessageContaining("目标页距离过远");
     }
 
     @Test
