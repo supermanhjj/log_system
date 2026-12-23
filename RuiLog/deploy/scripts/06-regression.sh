@@ -184,7 +184,7 @@ echo "== 6. 平台自监测：心跳日志 =="
 if [ -n "${ES_URL:-}" ]; then
   HB=$(curl -s -u "${ES_USER:-elastic}:${ES_PASS:-}" -H 'Content-Type: application/json' \
     "$ES_URL/logs-$TENANT-*/_count" \
-    -d '{"query":{"bool":{"filter":[{"term":{"event":"app.heartbeat"}},{"range":{"@timestamp":{"gte":"now-15m"}}}]}}}' || true)
+    -d '{"query":{"bool":{"filter":[{"match_phrase":{"message":"服务心跳"}},{"range":{"@timestamp":{"gte":"now-15m"}}}]}}}' || true)
   CNT=$(printf '%s' "$HB" | jget count)
   if [ -n "$CNT" ] && [ "$CNT" -gt 0 ] 2>/dev/null; then ok "近 15 分钟收到 ${CNT} 条服务心跳"; else bad "近 15 分钟无服务心跳，静默监测会误报" "$HB"; fi
 else
