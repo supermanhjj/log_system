@@ -20,7 +20,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 
 /**
  * HS256 JWT，payload 与 Python 版（python-jose）逐字段一致：
- * sub / account / name / role / tenant / iat / exp。
+ * sub / account / name / role / tenant / iat / exp，并增加 ver（users.token_version）。
  *
  * <p>刻意不用 jjwt 的强密钥校验：现场 JWT_SECRET 可能短于 32 字节，
  * python-jose 不做长度限制，这里直接用原始密钥字节做 HMAC，保证两边 Token 互通。
@@ -61,6 +61,22 @@ public class JwtService {
         return expireMinutes;
     }
 
+    /** 旧 Token 可能没有 ver claim，统一按 0 处理。 */
+    public static long tokenVersion(Map<String, Object> claims) {
+        Object raw = claims == null ? null : claims.get("ver");
+        if (raw instanceof Number n) {
+            return n.longValue();
+        }
+        if (raw != null) {
+            try {
+                return Long.parseLong(String.valueOf(raw).trim());
+            } catch (NumberFormatException ignored) {
+                return 0L;
+            }
+        }
+        return 0L;
+    }
+
     public Map<String, Object> createToken(Map<String, Object> user) {
         Instant now = Instant.now();
         Instant exp = now.plusSeconds(expireMinutes * 60);
@@ -71,6 +87,9 @@ public class JwtService {
         claims.put("name", user.get("name"));
         claims.put("role", user.get("role_key"));
         claims.put("tenant", user.get("tenant_code"));
+        Object rawVersion = user.get("token_version") == null ? user.get("ver") : user.get("token_version");
+        long version = rawVersion instanceof Number n ? n.longValue() : 0L;
+        claims.put("ver", version);
         claims.put("iat", now.getEpochSecond());
         claims.put("exp", exp.getEpochSecond());
 

@@ -129,6 +129,16 @@ export async function putExportConfig(items) {
   return data
 }
 
+export async function getLoginSecurityConfig() {
+  const { data } = await client.get('/login-security-config')
+  return data
+}
+
+export async function putLoginSecurityConfig(items) {
+  const { data } = await client.put('/login-security-config', { items })
+  return data
+}
+
 export async function listAudit(params) {
   const { data } = await client.get('/audit', { params: toQuery(params) })
   return data

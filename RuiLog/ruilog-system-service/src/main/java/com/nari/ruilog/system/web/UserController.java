@@ -24,6 +24,7 @@ import org.springframework.web.bind.annotation.RestController;
 import com.nari.ruilog.common.security.PasswordService;
 import com.nari.ruilog.common.util.TimeFmt;
 import com.nari.ruilog.common.web.BizException;
+import com.nari.ruilog.common.web.ClientIp;
 import com.nari.ruilog.system.audit.AuditService;
 import com.nari.ruilog.system.security.SystemSecurity;
 import com.nari.ruilog.system.security.SystemSecurity.CurrentUser;
@@ -291,6 +292,9 @@ public class UserController {
         if (req.enabled() != null) {
             sets.add("enabled=?");
             params.add(req.enabled());
+            if (!req.enabled()) {
+                sets.add("token_version=token_version+1");
+            }
         }
         if (sets.isEmpty()) {
             throw BizException.badRequest("没有需要更新的字段");
@@ -326,7 +330,12 @@ public class UserController {
         if (Boolean.TRUE.equals(target.get("isBuiltin")) && !req.enabled()) {
             throw BizException.badRequest("内置账号不可停用");
         }
-        jdbc.update("UPDATE users SET enabled=?, updated_at=now() WHERE id=?", req.enabled(), uid);
+        if (req.enabled()) {
+            jdbc.update("UPDATE users SET enabled=?, updated_at=now() WHERE id=?", req.enabled(), uid);
+        } else {
+            jdbc.update("UPDATE users SET enabled=?, token_version=token_version+1, updated_at=now() WHERE id=?",
+                    req.enabled(), uid);
+        }
         audit.write(user, req.enabled() ? "启用用户" : "停用用户",
                 target.get("name") + "（" + target.get("account") + "）",
                 "{\"enabled\":" + req.enabled() + "}", clientIp(request));
@@ -350,7 +359,7 @@ public class UserController {
             throw BizException.notFound("用户不存在");
         }
         String raw = tempPassword();
-        jdbc.update("UPDATE users SET password_hash=?, updated_at=now() WHERE id=?",
+        jdbc.update("UPDATE users SET password_hash=?, token_version=token_version+1, updated_at=now() WHERE id=?",
                 passwords.hash(raw), uid);
         audit.write(user, "重置密码", target.get("name") + "（" + target.get("account") + "）",
                 "{}", clientIp(request));
@@ -405,8 +414,9 @@ public class UserController {
             List<Object> args = new ArrayList<>();
             args.add(req.enabled());
             args.addAll(targetIds);
-            jdbc.update("UPDATE users SET enabled=?, updated_at=now() WHERE id IN ("
-                    + String.join(",", ids) + ")", args.toArray());
+            jdbc.update("UPDATE users SET enabled=?"
+                    + (req.enabled() ? "" : ", token_version=token_version+1")
+                    + ", updated_at=now() WHERE id IN (" + String.join(",", ids) + ")", args.toArray());
         }
         audit.write(user, req.enabled() ? "批量启用用户" : "批量停用用户",
                 targetIds.size() + " 个用户", "{}", clientIp(request));
@@ -445,7 +455,7 @@ public class UserController {
         List<Map<String, Object>> results = new ArrayList<>();
         for (Map<String, Object> r : rows) {
             String raw = tempPassword();
-            jdbc.update("UPDATE users SET password_hash=?, updated_at=now() WHERE id=?",
+            jdbc.update("UPDATE users SET password_hash=?, token_version=token_version+1, updated_at=now() WHERE id=?",
                     passwords.hash(raw), r.get("id"));
             Map<String, Object> item = new LinkedHashMap<>();
             item.put("id", r.get("id"));
@@ -563,11 +573,7 @@ public class UserController {
     }
 
     static String clientIp(HttpServletRequest request) {
-        String forwarded = request.getHeader("X-Forwarded-For");
-        if (forwarded != null && !forwarded.isBlank()) {
-            return forwarded.split(",")[0].trim();
-        }
-        return request.getRemoteAddr() == null ? "" : request.getRemoteAddr();
+        return ClientIp.resolve(request);
     }
 
     private static String csvCell(String value) {

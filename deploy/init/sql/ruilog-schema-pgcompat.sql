@@ -945,6 +945,7 @@ CREATE TABLE users (
     last_login_at timestamp with time zone,
     last_login_ip text DEFAULT ''::text NOT NULL,
     is_builtin boolean DEFAULT false NOT NULL,
+    token_version bigint DEFAULT 0 NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL
 );

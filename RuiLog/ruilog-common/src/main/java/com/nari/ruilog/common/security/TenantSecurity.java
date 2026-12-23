@@ -49,7 +49,10 @@ public class TenantSecurity {
         return v;
     }
 
-    private record CachedIdentity(Identity identity, long at) {
+    private record CachedIdentity(Identity identity, long tokenVersion, long at) {
+    }
+
+    private record LoadedIdentity(Identity identity, long tokenVersion) {
     }
 
     public Identity currentIdentity(String authorization) {
@@ -57,42 +60,54 @@ public class TenantSecurity {
             throw BizException.unauthorized("未登录，请先登录");
         }
         String token = authorization.substring(7).trim();
-        String sub;
+        Map<String, Object> claims;
+        long uid;
+        long tokenVersion;
         try {
-            sub = String.valueOf(jwt.parse(token).get("sub"));
+            claims = jwt.parse(token);
+            uid = Long.parseLong(String.valueOf(claims.get("sub")));
+            tokenVersion = JwtService.tokenVersion(claims);
         } catch (InvalidTokenException | IllegalArgumentException ex) {
             throw BizException.unauthorized("登录态无效或已过期，请重新登录");
         }
-        long uid = Long.parseLong(sub);
         long now = System.currentTimeMillis();
         CachedIdentity hit = identityCache.get(uid);
         if (hit != null && IDENTITY_TTL_MS > 0 && now - hit.at() < IDENTITY_TTL_MS) {
-            if (!hit.identity().enabled()) {
-                throw BizException.unauthorized("账号已被停用，请联系管理员");
+            if (tokenVersion == hit.tokenVersion()) {
+                if (!hit.identity().enabled()) {
+                    throw BizException.unauthorized("账号已被停用，请联系管理员");
+                }
+                return hit.identity();
             }
-            return hit.identity();
+            // 缓存中的版本落后于 Token：移除后现查库，由数据库版本做最终判定
+            identityCache.remove(uid);
         }
-        List<Identity> rows = jdbc.query("""
-                SELECT u.id, u.account, u.name, u.role_key, u.enabled,
+        List<LoadedIdentity> rows = jdbc.query("""
+                SELECT u.id, u.account, u.name, u.role_key, u.enabled, u.token_version,
                        t.code AS tenant_code, t.name AS tenant_name, r.name AS role_name
                   FROM users u
                   JOIN tenants t ON t.id = u.tenant_id
                   JOIN roles r ON r.key = u.role_key
                  WHERE u.id = ?
-                """, (rs, i) -> new Identity(
+                """, (rs, i) -> new LoadedIdentity(new Identity(
                 rs.getLong("id"), rs.getString("account"), rs.getString("name"),
                 rs.getString("role_key"), rs.getString("role_name"),
                 rs.getString("tenant_code"), rs.getString("tenant_name"),
-                rs.getBoolean("enabled")), Long.parseLong(sub));
+                rs.getBoolean("enabled")), rs.getLong("token_version")), uid);
         if (rows.isEmpty()) {
             throw BizException.unauthorized("账号已不存在，请重新登录");
         }
-        Identity identity = rows.get(0);
+        LoadedIdentity loaded = rows.get(0);
+        if (tokenVersion != loaded.tokenVersion()) {
+            identityCache.remove(uid);
+            throw BizException.unauthorized("登录态已失效，请重新登录");
+        }
+        Identity identity = loaded.identity();
         if (!identity.enabled()) {
             identityCache.remove(uid);
             throw BizException.unauthorized("账号已被停用，请联系管理员");
         }
-        identityCache.put(uid, new CachedIdentity(identity, now));
+        identityCache.put(uid, new CachedIdentity(identity, loaded.tokenVersion(), now));
         return identity;
     }
 

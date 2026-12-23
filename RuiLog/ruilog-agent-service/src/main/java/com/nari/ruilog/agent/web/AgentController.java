@@ -1,6 +1,7 @@
 package com.nari.ruilog.agent.web;
 
 import com.nari.ruilog.common.config.Config;
+import com.nari.ruilog.common.web.ClientIp;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -133,7 +134,6 @@ public class AgentController {
     @PostMapping("/heartbeat")
     public Map<String, Object> heartbeat(@RequestBody(required = false) Object rawBody,
                                          HttpServletRequest request,
-                                         @RequestHeader(value = "X-Forwarded-For", required = false) String xff,
                                          @RequestHeader(value = "X-Collector-Key", required = false) String collectorKey) {
         Map<String, Object> body = mapOf(rawBody);
         if (rawBody instanceof List<?> list) {
@@ -171,8 +171,8 @@ public class AgentController {
         }
 
         // 当前 dummy 心跳不带 IP：以服务端真实观测到的连接对端为准，不造数据。
-        // 经反向代理部署时采信 X-Forwarded-For 首跳；直连时用 TCP peer。
-        String peerIp = xff != null && !xff.isBlank() ? xff.split(",")[0].trim() : request.getRemoteAddr();
+        // 经反向代理部署时采信网关注入的 X-Real-IP；直连时用 TCP peer。
+        String peerIp = ClientIp.resolve(request);
         Map<String, Object> rec = heartbeats.write(tenant, hostname, body, serverTs, peerIp);
 
         try {

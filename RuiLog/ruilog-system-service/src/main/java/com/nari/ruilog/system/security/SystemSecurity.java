@@ -2,6 +2,7 @@ package com.nari.ruilog.system.security;
 
 import java.time.OffsetDateTime;
 import java.util.List;
+import java.util.Map;
 
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
@@ -26,7 +27,8 @@ public class SystemSecurity {
             String tenantName,
             boolean enabled,
             String passwordHash,
-            OffsetDateTime lastLoginAt) {
+            OffsetDateTime lastLoginAt,
+            long tokenVersion) {
     }
 
     private final JdbcTemplate jdbc;
@@ -40,14 +42,17 @@ public class SystemSecurity {
     public CurrentUser currentUser(String authorization) {
         String token = bearer(authorization);
         String sub;
+        long tokenVersion;
         try {
-            sub = String.valueOf(jwt.parse(token).get("sub"));
+            Map<String, Object> claims = jwt.parse(token);
+            sub = String.valueOf(claims.get("sub"));
+            tokenVersion = JwtService.tokenVersion(claims);
         } catch (InvalidTokenException | IllegalArgumentException ex) {
             throw BizException.unauthorized("登录态无效或已过期，请重新登录");
         }
         List<CurrentUser> rows = jdbc.query("""
                 SELECT u.id, u.account, u.name, u.role_key, u.enabled, u.password_hash,
-                       u.last_login_at,
+                       u.last_login_at, u.token_version,
                        t.code AS tenant_code, t.name AS tenant_name, r.name AS role_name
                   FROM users u
                   JOIN tenants t ON t.id = u.tenant_id
@@ -63,11 +68,15 @@ public class SystemSecurity {
                 rs.getString("tenant_name"),
                 rs.getBoolean("enabled"),
                 rs.getString("password_hash"),
-                rs.getObject("last_login_at", OffsetDateTime.class)), Long.parseLong(sub));
+                rs.getObject("last_login_at", OffsetDateTime.class),
+                rs.getLong("token_version")), Long.parseLong(sub));
         if (rows.isEmpty()) {
             throw BizException.unauthorized("账号已不存在，请重新登录");
         }
         CurrentUser user = rows.get(0);
+        if (tokenVersion != user.tokenVersion()) {
+            throw BizException.unauthorized("登录态已失效，请重新登录");
+        }
         if (!user.enabled()) {
             throw BizException.unauthorized("账号已被停用，请联系管理员");
         }

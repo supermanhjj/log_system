@@ -34,7 +34,8 @@ public class AuthRepository {
             String tenantCode,
             String tenantName,
             OffsetDateTime lastLoginAt,
-            String lastLoginIp) {
+            String lastLoginIp,
+            long tokenVersion) {
     }
 
     private static final RowMapper<UserRow> USER_MAPPER = (ResultSet rs, int i) -> new UserRow(
@@ -48,11 +49,12 @@ public class AuthRepository {
             rs.getString("tenant_code"),
             rs.getString("tenant_name"),
             rs.getObject("last_login_at", OffsetDateTime.class),
-            rs.getString("last_login_ip"));
+            rs.getString("last_login_ip"),
+            rs.getLong("token_version"));
 
     private static final String USER_SELECT = """
             SELECT u.id, u.account, u.name, u.role_key, u.password_hash, u.enabled,
-                   u.last_login_at, u.last_login_ip,
+                   u.last_login_at, u.last_login_ip, u.token_version,
                    t.code AS tenant_code, t.name AS tenant_name, r.name AS role_name
               FROM users u
               JOIN tenants t ON t.id = u.tenant_id
@@ -93,7 +95,21 @@ public class AuthRepository {
     }
 
     public void updatePassword(long userId, String hash) {
-        jdbc.update("UPDATE users SET password_hash=? WHERE id=?", hash, userId);
+        jdbc.update("UPDATE users SET password_hash=?, token_version=token_version+1, updated_at=now() WHERE id=?",
+                hash, userId);
+    }
+
+    /** 登出等场景只递增版本，不修改其他字段。 */
+    public void bumpTokenVersion(long userId) {
+        jdbc.update("UPDATE users SET token_version=token_version+1, updated_at=now() WHERE id=?", userId);
+    }
+
+    /** 登录安全参数读取；表不存在或查询失败由调用方回落默认值。 */
+    public List<Map<String, Object>> loginSecurityParams(String... keys) {
+        String placeholders = String.join(",", java.util.Collections.nCopies(keys.length, "?"));
+        return jdbc.queryForList(
+                "SELECT pkey, pvalue FROM system_params WHERE pkey IN (" + placeholders + ")",
+                (Object[]) keys);
     }
 
     /** 审计写入失败不阻断业务，由调用方兜住异常。 */

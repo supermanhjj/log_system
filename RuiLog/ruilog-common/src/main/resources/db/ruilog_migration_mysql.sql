@@ -45,3 +45,6 @@ CREATE TABLE IF NOT EXISTS `collector_apps` (
 
 -- 采集器凭证重签过渡期：NULL 表示正常有效，到期后失效
 ALTER TABLE `log_collectors` ADD COLUMN `retire_at` DATETIME(3) DEFAULT NULL;
+
+-- JWT 版本号：登出/改密/重置密码/停用时递增，使旧 Token 失效
+ALTER TABLE `users` ADD COLUMN `token_version` BIGINT NOT NULL DEFAULT 0;

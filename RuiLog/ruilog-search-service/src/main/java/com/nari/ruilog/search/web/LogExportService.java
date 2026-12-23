@@ -639,10 +639,22 @@ public class LogExportService {
             if (i > 0) {
                 sb.append(',');
             }
-            sb.append('"').append(String.valueOf(values[i] == null ? "" : values[i])
-                    .replace("\"", "\"\"")).append('"');
+            sb.append('"').append(csvCell(values[i])).append('"');
         }
         return sb.toString();
+    }
+
+    /** 防止 Excel 把日志字段当作公式执行；危险首字符前置单引号后再做 CSV 引号转义。 */
+    private static String csvCell(String raw) {
+        String value = raw == null ? "" : raw;
+        if (!value.isEmpty()) {
+            char first = value.charAt(0);
+            if (first == '=' || first == '+' || first == '-' || first == '@'
+                    || first == '\t' || first == '\r') {
+                value = "'" + value;
+            }
+        }
+        return value.replace("\"", "\"\"");
     }
 
     static String csvRow(Map<String, Object> source) {

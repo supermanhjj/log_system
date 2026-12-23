@@ -19,6 +19,7 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
+import com.nari.ruilog.common.web.ClientIp;
 import com.nari.ruilog.search.security.SearchSecurity;
 
 import jakarta.servlet.http.HttpServletRequest;
@@ -100,10 +101,6 @@ public class LogExportController {
     }
 
     private static String clientIp(HttpServletRequest request) {
-        String xff = request.getHeader("X-Forwarded-For");
-        if (xff != null && !xff.isBlank()) {
-            return xff.split(",")[0].trim();
-        }
-        return request.getRemoteAddr();
+        return ClientIp.resolve(request);
     }
 }

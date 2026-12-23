@@ -27,6 +27,7 @@ public class ParamController {
 
     private static final String INTERNAL_PREFIX = "migration.";
     private static final String EXPORT_PREFIX = "search_export_";
+    private static final String LOGIN_PREFIX = "login_";
 
     private final JdbcTemplate jdbc;
     private final SystemSecurity security;
@@ -139,7 +140,9 @@ public class ParamController {
         Map<String, Map<String, Object>> out = new LinkedHashMap<>();
         for (Map<String, Object> r : jdbc.queryForList("SELECT * FROM system_params ORDER BY pkey")) {
             String key = String.valueOf(r.get("pkey"));
-            if (!key.startsWith(INTERNAL_PREFIX) && !key.startsWith(EXPORT_PREFIX)) {
+            if (!key.startsWith(INTERNAL_PREFIX)
+                    && !key.startsWith(EXPORT_PREFIX)
+                    && !key.startsWith(LOGIN_PREFIX)) {
                 out.put(key, r);
             }
         }

@@ -13,6 +13,7 @@ import org.springframework.web.bind.annotation.RestController;
 import com.nari.ruilog.auth.service.AuthService;
 import com.nari.ruilog.auth.service.AuthService.ChangePwdRequest;
 import com.nari.ruilog.auth.service.AuthService.LoginRequest;
+import com.nari.ruilog.common.web.ClientIp;
 
 import jakarta.servlet.http.HttpServletRequest;
 
@@ -77,10 +78,6 @@ public class AuthController {
     }
 
     private String clientIp(HttpServletRequest request) {
-        String forwarded = request.getHeader("X-Forwarded-For");
-        if (forwarded != null && !forwarded.isBlank()) {
-            return forwarded.split(",")[0].trim();
-        }
-        return request.getRemoteAddr() == null ? "" : request.getRemoteAddr();
+        return ClientIp.resolve(request);
     }
 }

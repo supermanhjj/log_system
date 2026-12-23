@@ -6,9 +6,11 @@ import { Download, Refresh } from '@element-plus/icons-vue'
 import {
   exportAuditCsv,
   getExportConfig,
+  getLoginSecurityConfig,
   getParams,
   listAudit,
   putExportConfig,
+  putLoginSecurityConfig,
   putParams,
 } from '../api/system'
 import { useAppStore } from '../stores/app'
@@ -24,6 +26,7 @@ const me = computed(() => auth.user || {})
 const TABS = [
   { key: 'params', label: '系统参数', perm: ['param', 'view'] },
   { key: 'export', label: '日志导出', perm: ['param', 'view'] },
+  { key: 'login', label: '登录安全', perm: ['param', 'view'] },
   { key: 'audit', label: '审计日志', perm: ['audit', 'view'] },
 ]
 const visibleTabs = computed(() => TABS.filter((t) => auth.has(t.perm[0], t.perm[1])))
@@ -153,6 +156,59 @@ async function saveExportConfig() {
   }
 }
 
+// ---- 登录安全配置 ----
+const loginLoading = ref(false)
+const loginError = ref('')
+const loginSaving = ref(false)
+const loginItems = ref([])
+const loginForm = reactive({})
+const loginNote = ref('')
+
+async function loadLoginConfig() {
+  loginLoading.value = true
+  loginError.value = ''
+  try {
+    const res = await getLoginSecurityConfig()
+    loginItems.value = res.items || []
+    loginNote.value = res.note || ''
+    Object.keys(loginForm).forEach((k) => delete loginForm[k])
+    loginItems.value.forEach((p) => {
+      loginForm[p.key] = Number(p.value)
+    })
+  } catch (e) {
+    loginError.value = errText(e, '登录安全配置加载失败')
+  } finally {
+    loginLoading.value = false
+  }
+}
+
+async function saveLoginConfig() {
+  const items = {}
+  for (const p of loginItems.value) {
+    const raw = loginForm[p.key]
+    const n = Number(raw)
+    if (raw === '' || raw === null || raw === undefined || !Number.isInteger(n)) {
+      ElMessage.warning(`「${p.label}」必须是整数`)
+      return
+    }
+    if (n < p.min || n > p.max) {
+      ElMessage.warning(`「${p.label}」需在 ${p.min}–${p.max} 之间`)
+      return
+    }
+    items[p.key] = String(n)
+  }
+  loginSaving.value = true
+  try {
+    const res = await putLoginSecurityConfig(items)
+    ElMessage.success(res.message || '登录安全配置已保存')
+    loadLoginConfig()
+  } catch (e) {
+    ElMessage.error(errText(e, '保存失败'))
+  } finally {
+    loginSaving.value = false
+  }
+}
+
 // ---- 审计日志 ----
 const auditLoading = ref(false)
 const auditError = ref('')
@@ -203,12 +259,14 @@ const canExport = computed(() => activeTab.value === 'audit' && auth.has('audit'
 function reloadActive() {
   if (activeTab.value === 'params') loadParams()
   else if (activeTab.value === 'export') loadExportConfig()
+  else if (activeTab.value === 'login') loadLoginConfig()
   else loadAudit()
 }
 
 function onTabChange(key) {
   if (key === 'params' && !paramList.value.length) loadParams()
   if (key === 'export' && !exportItems.value.length) loadExportConfig()
+  if (key === 'login' && !loginItems.value.length) loadLoginConfig()
   if (key === 'audit' && !auditItems.value.length) loadAudit()
 }
 
@@ -234,7 +292,7 @@ onMounted(async () => {
       <div class="head-bar">
         <div>
           <h1 class="title">系统设置</h1>
-          <p class="desc">系统参数、日志导出与操作审计，变更实时生效</p>
+          <p class="desc">系统参数、日志导出、登录安全与操作审计，变更实时生效</p>
         </div>
         <div class="head-actions">
           <el-button :icon="Refresh" @click="reloadActive">刷新</el-button>
@@ -320,6 +378,36 @@ onMounted(async () => {
           </div>
         </div>
         <p v-if="exportNote" class="note">{{ exportNote }}</p>
+      </div>
+
+      <!-- ================= 登录安全 ================= -->
+      <div v-else-if="activeTab === 'login'">
+        <el-alert v-if="loginError" type="error" :closable="false" show-icon :title="loginError" class="block-alert" />
+        <div v-loading="loginLoading" class="param-body">
+          <div v-for="p in loginItems" :key="p.key" class="param-row">
+            <label class="param-label">{{ p.label }}</label>
+            <div class="param-control">
+              <el-input-number
+                v-model="loginForm[p.key]"
+                :min="p.min"
+                :max="p.max"
+                :step="1"
+                controls-position="right"
+                style="width: 170px"
+              />
+              <span v-if="p.unit" class="param-note">{{ p.unit }}</span>
+              <span class="param-note">{{ p.note }}</span>
+            </div>
+          </div>
+          <div class="param-row">
+            <span class="param-label"></span>
+            <div class="param-control">
+              <el-button type="primary" :loading="loginSaving" :disabled="!auth.has('param', 'update')" @click="saveLoginConfig">保存</el-button>
+              <el-button @click="loadLoginConfig">重置</el-button>
+            </div>
+          </div>
+        </div>
+        <p v-if="loginNote" class="note">{{ loginNote }}</p>
       </div>
 
       <!-- ================= 审计日志 ================= -->

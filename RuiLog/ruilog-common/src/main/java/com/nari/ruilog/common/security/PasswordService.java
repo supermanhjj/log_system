@@ -18,6 +18,8 @@ public class PasswordService {
     private static final int PWD_MAX_BYTES = 72;
 
     private final BCryptPasswordEncoder encoder = new BCryptPasswordEncoder(12);
+    /** 账号不存在时也走一次同强度 BCrypt，避免用响应耗时枚举账号。 */
+    private final String dummyHash = encoder.encode("RuilogDummyTimingOnly#2026");
 
     public String hash(String raw) {
         return encoder.encode(raw);
@@ -32,6 +34,15 @@ public class PasswordService {
             return encoder.matches(raw, hashed);
         } catch (IllegalArgumentException ex) {
             return false;
+        }
+    }
+
+    /** 账号不存在时调用，只做等耗时的 BCrypt 校验，结果恒为 false。 */
+    public void verifyDummy(String raw) {
+        try {
+            encoder.matches(raw == null ? "" : raw, dummyHash);
+        } catch (IllegalArgumentException ignored) {
+            // 与 matches 一致：异常输入也按校验失败处理
         }
     }
 

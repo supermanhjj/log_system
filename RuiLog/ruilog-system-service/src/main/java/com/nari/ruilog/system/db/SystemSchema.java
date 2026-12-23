@@ -76,10 +76,12 @@ public final class SystemSchema {
                 last_login_at TIMESTAMPTZ,
                 last_login_ip TEXT NOT NULL DEFAULT '',
                 is_builtin BOOLEAN NOT NULL DEFAULT FALSE,
+                token_version BIGINT NOT NULL DEFAULT 0,
                 created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
                 updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
             )
             """,
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS token_version BIGINT NOT NULL DEFAULT 0",
             "CREATE INDEX IF NOT EXISTS idx_users_tenant ON users(tenant_id)",
             """
             CREATE TABLE IF NOT EXISTS audit_log (
@@ -256,7 +258,16 @@ public final class SystemSchema {
             new ParamSeed("search_export_batch_size", "1000", "int", "每批读取条数",
                     "后台从 ES scroll 读取的批大小，读取完成后逐行写入 CSV", List.of()),
             new ParamSeed("search_export_dir", "/tmp/ruilog-exports", "string", "导出目录",
-                    "搜索服务容器内本地目录，仅影响之后发起的任务；多副本部署需使用共享存储", List.of())
+                    "搜索服务容器内本地目录，仅影响之后发起的任务；多副本部署需使用共享存储", List.of()),
+            // 系统设置 · 登录安全页签（login_ 前缀由 LoginSecurityConfigController 单独维护）
+            new ParamSeed("login_max_failures", "5", "int", "单账号失败上限",
+                    "同一账号连续登录失败达到该次数后锁定", List.of()),
+            new ParamSeed("login_lock_seconds", "900", "int", "账号锁定时长",
+                    "账号被锁定后禁止登录的时长，到期自动解除", List.of()),
+            new ParamSeed("login_ip_max_failures", "30", "int", "单 IP 失败上限",
+                    "统计窗口内同一来源 IP 的登录失败上限", List.of()),
+            new ParamSeed("login_ip_window_seconds", "60", "int", "IP 统计窗口",
+                    "超过窗口内失败上限后，该 IP 在窗口剩余时间禁止登录", List.of())
     );
 
     public static final List<String> RETIRED_PARAMS = List.of("log_retain_days");

@@ -33,11 +33,17 @@ public class AuthService {
     private final AuthRepository repo;
     private final PasswordService passwords;
     private final JwtService jwt;
+    private final LoginAttemptGuard loginGuard;
+    private static final long POLICY_CACHE_MS = 5_000L;
+    private volatile LoginSecurityPolicy loginPolicy = LoginSecurityPolicy.DEFAULT;
+    private volatile long loginPolicyLoadedAt;
 
-    public AuthService(AuthRepository repo, PasswordService passwords, JwtService jwt) {
+    public AuthService(AuthRepository repo, PasswordService passwords, JwtService jwt,
+                       LoginAttemptGuard loginGuard) {
         this.repo = repo;
         this.passwords = passwords;
         this.jwt = jwt;
+        this.loginGuard = loginGuard;
     }
 
     public record LoginRequest(String account, String password, String tenant, Boolean remember) {
@@ -65,33 +71,55 @@ public class AuthService {
             throw BizException.badRequest("请输入账号与密码");
         }
 
+        String clientIp = ip == null ? "" : ip;
+        LoginSecurityPolicy policy = loginPolicy();
+        long now = System.currentTimeMillis();
+        long retry = loginGuard.retryAfterSeconds(account, clientIp, policy, now);
+        if (retry > 0) {
+            throw BizException.throttled("登录失败次数过多，请在 " + retry + " 秒后重试", (int) retry);
+        }
+
         UserRow user = repo.findByAccount(account);
-        if (user == null || !passwords.matches(password, user.passwordHash())) {
+        boolean passwordOk;
+        if (user == null) {
+            passwords.verifyDummy(password);
+            passwordOk = false;
+        } else {
+            passwordOk = passwords.matches(password, user.passwordHash());
+        }
+        if (!passwordOk) {
             // 账号不存在与密码错误统一为同一句话，避免账号枚举
-            audit(null, "登录失败", "账号或密码错误", ip, "failed", account, account);
+            audit(null, "登录失败", "账号或密码错误", clientIp, "failed", account, account);
+            long locked = loginGuard.recordFailure(account, clientIp, policy, now);
+            if (locked > 0) {
+                throw BizException.throttled("连续登录失败次数过多，请在 " + locked + " 秒后再试",
+                        (int) locked);
+            }
             throw BizException.unauthorized("账号或密码错误，请重新输入");
         }
         if (!user.enabled()) {
-            audit(user, "登录失败", "账号已停用", ip, "failed", null, null);
+            audit(user, "登录失败", "账号已停用", clientIp, "failed", null, null);
             throw BizException.forbidden("该账号未开通平台权限，请联系管理员");
         }
 
         String wantTenant = req.tenant() == null ? "" : req.tenant().trim();
         if (!wantTenant.isEmpty() && !wantTenant.equals(user.tenantCode())) {
-            audit(user, "登录失败", "租户不匹配（选择 " + wantTenant + "）", ip, "failed", null, null);
+            audit(user, "登录失败", "租户不匹配（选择 " + wantTenant + "）", clientIp, "failed", null, null);
             throw BizException.forbidden(
                     "该账号不属于所选租户，请联系管理员（账号所属：" + user.tenantName() + "）");
         }
 
-        repo.touchLastLogin(user.id(), ip);
+        loginGuard.recordSuccess(account, clientIp);
+        repo.touchLastLogin(user.id(), clientIp);
         OffsetDateTime fresh = repo.selectLastLogin(user.id());
-        audit(user, "登录", "平台 Web 端", ip, "success", null, null);
+        audit(user, "登录", "平台 Web 端", clientIp, "success", null, null);
         Map<String, Object> token = jwt.createToken(Map.of(
                 "id", user.id(),
                 "account", user.account(),
                 "name", user.name(),
                 "role_key", user.roleKey(),
-                "tenant_code", user.tenantCode()));
+                "tenant_code", user.tenantCode(),
+                "token_version", user.tokenVersion()));
 
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("ok", true);
@@ -117,6 +145,7 @@ public class AuthService {
 
     public Map<String, Object> logout(String authorization, String ip) {
         UserRow user = currentUser(authorization);
+        repo.bumpTokenVersion(user.id());
         audit(user, "登出", "平台 Web 端", ip, "success", null, null);
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("ok", true);
@@ -142,27 +171,57 @@ public class AuthService {
         audit(user, "修改密码", "本人账号", ip, "success", null, null);
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("ok", true);
-        body.put("message", "密码已修改，下次登录请使用新密码");
+        body.put("message", "密码已修改，请重新登录");
         return body;
     }
 
-    /** 按 Token 里的 sub 现查库：账号被停用或删除时旧 Token 立即失效。 */
+    /** 按 Token 里的 sub 现查库：账号被停用、删除或 Token 版本过期时旧 Token 立即失效。 */
     public UserRow currentUser(String authorization) {
         String token = bearer(authorization);
-        String sub;
+        Map<String, Object> claims;
+        long uid;
+        long tokenVersion;
         try {
-            sub = String.valueOf(jwt.parse(token).get("sub"));
+            claims = jwt.parse(token);
+            uid = Long.parseLong(String.valueOf(claims.get("sub")));
+            tokenVersion = JwtService.tokenVersion(claims);
         } catch (InvalidTokenException | IllegalArgumentException ex) {
             throw BizException.unauthorized("登录态无效或已过期，请重新登录");
         }
-        UserRow user = repo.findById(Long.parseLong(sub));
+        UserRow user = repo.findById(uid);
         if (user == null) {
             throw BizException.unauthorized("账号已不存在，请重新登录");
+        }
+        if (tokenVersion != user.tokenVersion()) {
+            throw BizException.unauthorized("登录态已失效，请重新登录");
         }
         if (!user.enabled()) {
             throw BizException.unauthorized("账号已被停用，请联系管理员");
         }
         return user;
+    }
+
+    /** 读取系统设置「登录安全」，5 秒缓存；失败时沿用上次配置或内置默认值。 */
+    private LoginSecurityPolicy loginPolicy() {
+        long now = System.currentTimeMillis();
+        if (loginPolicyLoadedAt > 0 && now - loginPolicyLoadedAt < POLICY_CACHE_MS) {
+            return loginPolicy;
+        }
+        try {
+            Map<String, Object> values = new LinkedHashMap<>();
+            for (Map<String, Object> row : repo.loginSecurityParams(LoginSecurityPolicy.KEYS)) {
+                String key = String.valueOf(row.get("pkey"));
+                Object value = row.get("pvalue");
+                if (value != null) {
+                    values.put(key, value);
+                }
+            }
+            loginPolicy = LoginSecurityPolicy.parse(values);
+        } catch (RuntimeException ex) {
+            log.debug("读取登录安全配置失败，沿用默认配置：{}: {}", ex.getClass().getSimpleName(), ex.getMessage());
+        }
+        loginPolicyLoadedAt = now;
+        return loginPolicy;
     }
 
     private String bearer(String authorization) {

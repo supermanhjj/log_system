@@ -30,7 +30,8 @@ public class IngestSecurity {
     public static final List<String> ALL_SCOPES = List.of("all", "*");
 
     public record Identity(long id, String account, String name, String roleKey,
-                           String roleName, String tenantCode, String tenantName, boolean enabled) {
+                           String roleName, String tenantCode, String tenantName, boolean enabled,
+                           long tokenVersion) {
     }
 
     private final IngestDb db;
@@ -54,14 +55,16 @@ public class IngestSecurity {
     public Identity currentIdentity(String authorization) {
         String token = bearer(authorization);
         String sub;
+        long tokenVersion;
         try {
             Map<String, Object> claims = jwt.parse(token);
             sub = String.valueOf(claims.get("sub"));
+            tokenVersion = JwtService.tokenVersion(claims);
         } catch (InvalidTokenException | IllegalArgumentException ex) {
             throw BizException.unauthorized("登录态无效或已过期，请重新登录");
         }
         List<Identity> rows = db.jdbc().query("""
-                SELECT u.id, u.account, u.name, u.role_key, u.enabled,
+                SELECT u.id, u.account, u.name, u.role_key, u.enabled, u.token_version,
                        t.code AS tenant_code, t.name AS tenant_name, r.name AS role_name
                   FROM users u
                   JOIN tenants t ON t.id = u.tenant_id
@@ -71,11 +74,14 @@ public class IngestSecurity {
                 rs.getLong("id"), rs.getString("account"), rs.getString("name"),
                 rs.getString("role_key"), rs.getString("role_name"),
                 rs.getString("tenant_code"), rs.getString("tenant_name"),
-                rs.getBoolean("enabled")), Long.parseLong(sub));
+                rs.getBoolean("enabled"), rs.getLong("token_version")), Long.parseLong(sub));
         if (rows.isEmpty()) {
             throw BizException.unauthorized("账号已不存在，请重新登录");
         }
         Identity identity = rows.get(0);
+        if (tokenVersion != identity.tokenVersion()) {
+            throw BizException.unauthorized("登录态已失效，请重新登录");
+        }
         if (!identity.enabled()) {
             throw BizException.unauthorized("账号已被停用，请联系管理员");
         }
