@@ -26,6 +26,15 @@ class LogExportCsvTest {
     }
 
     @Test
+    void csvFieldsNeutralizeFormulasAfterLeadingWhitespace() {
+        String line = LogExportService.csvLine(new String[] {
+                " =1+1", "  +cmd", "\t-2", "  @SUM(A1)", "  normal", " "
+        });
+        assertThat(line).isEqualTo(
+                "\"' =1+1\",\"'  +cmd\",\"'\t-2\",\"'  @SUM(A1)\",\"  normal\",\" \"");
+    }
+
+    @Test
     void csvRowKeepsExpectedColumns() {
         Map<String, Object> source = new LinkedHashMap<>();
         source.put("@timestamp", "2026-12-22T01:02:03Z");

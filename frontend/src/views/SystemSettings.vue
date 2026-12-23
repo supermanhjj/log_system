@@ -359,7 +359,7 @@ onMounted(async () => {
       <div class="head-bar">
         <div>
           <h1 class="title">系统设置</h1>
-          <p class="desc">系统参数、检索设置、日志导出、登录安全与操作审计，变更实时生效</p>
+          <p class="desc">系统参数、检索设置、日志导出、登录安全与操作审计，保存后自动生效，检索运行期参数约 5 秒内生效</p>
         </div>
         <div class="head-actions">
           <el-button :icon="Refresh" @click="reloadActive">刷新</el-button>

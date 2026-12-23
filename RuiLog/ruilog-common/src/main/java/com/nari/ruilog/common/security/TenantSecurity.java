@@ -14,9 +14,9 @@ import com.nari.ruilog.common.web.BizException;
  *
  * <p>租户归属一律取自登录态，请求体里的 tenant 只当"管理员巡检意图"：
  * 普通账号只能看本租户；平台管理员可巡检任意已启用租户，all 仅管理员可用；
- * Token 吊销按 {@code token_version} 校验；账号被停用/删除最长
- * {@code IDENTITY_CACHE_SECONDS}（默认 5 秒，启动时读取、修改需重启）后失效：
- * 身份查询走短缓存，避免检索/列表每个请求都查 users+tenants+roles。
+ * Token 吊销在 auth/system 服务即时查库校验；本基类承载的业务服务使用短缓存，
+ * 最长 {@code IDENTITY_CACHE_SECONDS}（默认 5 秒，启动时读取、修改需重启；0=每次查库）收敛；
+ * 账号被停用/删除同理。身份查询走短缓存，避免检索/列表每个请求都查 users+tenants+roles。
  *
  * <p>刻意不加 {@code @Component}：common 被所有服务扫描，加了会在没有 JdbcTemplate
  * 的服务里连带失败。各服务用自己的薄子类声明为 Bean。

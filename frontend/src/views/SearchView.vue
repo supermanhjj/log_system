@@ -96,6 +96,7 @@ const hasNext = ref(false)
 // 游标分页：page -> cursor 令牌；首次查询固定时间范围/过滤条件后，翻页只换游标。
 let cursorTokens = {}
 let latestCursor = ''
+let latestCursorTenant = ''
 let unmounted = false
 let activeQuery = null
 
@@ -304,6 +305,7 @@ async function runQuery(options = {}) {
     jumpPage.value = '1'
     cursorTokens = {}
     latestCursor = ''
+    latestCursorTenant = ''
     hasNext.value = false
   }
   const targetPage = fresh ? 1 : Number(options.page || page.value)
@@ -330,11 +332,12 @@ async function runQuery(options = {}) {
     if (q.cursor) {
       cursorTokens[page.value] = q.cursor
       latestCursor = q.cursor
+      latestCursorTenant = q.tenant || app.tenant
     }
     if (q.nextCursor) cursorTokens[page.value + 1] = q.nextCursor
     else delete cursorTokens[page.value + 1]
     if (unmounted) {
-      closeSearchCursor(q.cursor || q.nextCursor)
+      closeSearchCursor(q.cursor || q.nextCursor, q.tenant || app.tenant)
       return true
     }
     if (h) histogramBuckets.value = h.buckets
@@ -343,6 +346,7 @@ async function runQuery(options = {}) {
     if (e.response?.status === 410) {
       cursorTokens = {}
       latestCursor = ''
+      latestCursorTenant = ''
       hasNext.value = false
       ElMessage.warning(e.response?.data?.detail || '分页游标已过期，请重新点击查询')
     } else {
@@ -1169,8 +1173,9 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   unmounted = true
   if (latestCursor) {
-    closeSearchCursor(latestCursor)
+    closeSearchCursor(latestCursor, latestCursorTenant || app.tenant)
     latestCursor = ''
+    latestCursorTenant = ''
   }
   stopExportPolling()
   window.removeEventListener('resize', resizeChart)

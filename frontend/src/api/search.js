@@ -14,7 +14,7 @@ export async function searchQuery(payload) {
 }
 
 // 关闭游标对应的 PIT：页面卸载时用 keepalive，避免路由切换/关页后请求被中断。
-export function closeSearchCursor(cursor) {
+export function closeSearchCursor(cursor, tenant) {
   if (!cursor) return Promise.resolve()
   const token = localStorage.getItem(TOKEN_KEY) || ''
   return fetch('/api/search/cursor/close', {
@@ -23,7 +23,7 @@ export function closeSearchCursor(cursor) {
       'Content-Type': 'application/json',
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
     },
-    body: JSON.stringify({ cursor }),
+    body: JSON.stringify({ cursor, tenant: tenant || currentTenant() }),
     keepalive: true,
   }).catch(() => {})
 }

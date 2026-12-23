@@ -9,6 +9,7 @@ import java.util.Map;
 
 import org.junit.jupiter.api.Test;
 
+import com.nari.ruilog.common.security.JwtService;
 import com.nari.ruilog.common.web.BizException;
 
 class SearchCursorTest {
@@ -39,12 +40,14 @@ class SearchCursorTest {
         assertThat(a).isNotEqualTo(changed);
     }
 
+    private static final JwtService JWT = new JwtService("unit-test-secret-0123456789", "HS256", 1440, true);
+
     @Test
     void stateRoundTripsThroughToken() {
         SearchCursor.State state = new SearchCursor.State(
                 "t1", "fp", "pit-1", List.of(12345L, 7), 3, 13412L, "eq", true, false);
-        String token = SearchCursor.encode(state);
-        SearchCursor.State decoded = SearchCursor.decode(token);
+        String token = SearchCursor.encode(state, JWT);
+        SearchCursor.State decoded = SearchCursor.decode(token, JWT);
         assertThat(decoded.tenant()).isEqualTo("t1");
         assertThat(decoded.fingerprint()).isEqualTo("fp");
         assertThat(decoded.pitId()).isEqualTo("pit-1");
@@ -57,8 +60,23 @@ class SearchCursorTest {
         assertThat(String.valueOf(decoded.after().get(0))).isEqualTo("12345");
         assertThat(String.valueOf(decoded.after().get(1))).isEqualTo("7");
 
-        assertThatThrownBy(() -> SearchCursor.decode("not-a-valid-token"))
+        assertThatThrownBy(() -> SearchCursor.decode("not-a-valid-token", JWT))
                 .isInstanceOf(BizException.class)
                 .satisfies(ex -> assertThat(((BizException) ex).getStatus()).isEqualTo(400));
+
+        String payload = token.substring(0, token.indexOf('.'));
+        assertThatThrownBy(() -> SearchCursor.decode(payload, JWT))
+                .isInstanceOf(BizException.class)
+                .hasMessageContaining("分页游标无效");
+        String tampered = payload.substring(0, payload.length() - 1)
+                + (payload.endsWith("A") ? "B" : "A") + token.substring(token.indexOf('.'));
+        assertThatThrownBy(() -> SearchCursor.decode(tampered, JWT))
+                .isInstanceOf(BizException.class)
+                .hasMessageContaining("分页游标无效");
+        JwtService otherKey = new JwtService("another-secret-0123456789", "HS256", 1440, true);
+        String foreign = SearchCursor.encode(state, otherKey);
+        assertThatThrownBy(() -> SearchCursor.decode(foreign, JWT))
+                .isInstanceOf(BizException.class)
+                .hasMessageContaining("分页游标无效");
     }
 }

@@ -552,12 +552,17 @@ public class AgentController {
         }
         Object tid = rows.get(0).get("task_id");
         if (tid instanceof Number n) {
-            Long left = jdbc.queryForObject("SELECT COUNT(*) FROM agent_commands "
-                    + "WHERE task_id = ? AND status NOT IN ('acked','failed')", Long.class, n.longValue());
-            if (left != null && left == 0) {
-                jdbc.update("UPDATE agent_upgrade_tasks SET status = 'completed', finished_at = now() "
-                        + "WHERE id = ? AND status <> 'completed'", n.longValue());
-            }
+            // 单条条件更新保证原子性：全部回执已终态才完成任务，已完成任务不重复写 finished_at。
+            jdbc.update("""
+                    UPDATE agent_upgrade_tasks
+                       SET status = 'completed', finished_at = now()
+                     WHERE id = ?
+                       AND status <> 'completed'
+                       AND NOT EXISTS (
+                           SELECT 1 FROM agent_commands
+                            WHERE task_id = ? AND status NOT IN ('acked','failed')
+                       )
+                    """, n.longValue(), n.longValue());
         }
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("ok", true);

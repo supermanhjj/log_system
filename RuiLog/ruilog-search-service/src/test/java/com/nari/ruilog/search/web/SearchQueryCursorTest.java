@@ -2,8 +2,10 @@ package com.nari.ruilog.search.web;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyMap;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -19,11 +21,14 @@ import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.springframework.jdbc.core.JdbcTemplate;
 
+import com.nari.ruilog.common.security.JwtService;
 import com.nari.ruilog.common.web.BizException;
 import com.nari.ruilog.search.es.EsClient;
 import com.nari.ruilog.search.security.SearchSecurity;
 
 class SearchQueryCursorTest {
+
+    private static final JwtService JWT = new JwtService("unit-test-secret-0123456789", "HS256", 1440, true);
 
     private static SearchController controller(SearchSecurity security, EsClient es) {
         return controller(security, es, SearchRuntimePolicy.DEFAULTS);
@@ -32,7 +37,7 @@ class SearchQueryCursorTest {
     private static SearchController controller(SearchSecurity security, EsClient es,
                                                SearchRuntimePolicy.Settings cfg) {
         return new SearchController(security, es, mock(JdbcTemplate.class),
-                SearchRuntimePolicy.fixed(cfg));
+                SearchRuntimePolicy.fixed(cfg), JWT);
     }
 
     private static SearchSecurity security() {
@@ -136,6 +141,31 @@ class SearchQueryCursorTest {
     }
 
     @Test
+    void closeCursorRejectsMismatchedTenantAndAcceptsExplicitSameTenant() {
+        SearchSecurity security = security();
+        EsClient es = mock(EsClient.class);
+        when(es.version()).thenReturn("8.5.3");
+        when(es.openPit(anyString(), anyString())).thenReturn("pit-tenant");
+        when(es.searchPit(anyMap())).thenReturn(resp(5, "eq", "pit-tenant", List.of(
+                hit(List.of(1000L, 3L), "one"))));
+        SearchController controller = controller(security, es);
+        Map<String, Object> out = controller.query(Map.of(
+                "tenant", "t1", "cursorMode", true, "pageSize", 1), "Bearer t");
+
+        when(security.resolveTenant(any(), eq("t2"))).thenReturn("t2");
+        assertThatThrownBy(() -> controller.closeCursor(
+                Map.of("cursor", out.get("cursor"), "tenant", "t2"), "Bearer t"))
+                .isInstanceOf(BizException.class)
+                .hasMessageContaining("租户不一致");
+        verify(es, never()).closePitQuietly("pit-tenant");
+
+        Map<String, Object> closed = controller.closeCursor(
+                Map.of("cursor", out.get("cursor"), "tenant", "t1"), "Bearer t");
+        assertThat(closed.get("ok")).isEqualTo(true);
+        verify(es).closePitQuietly("pit-tenant");
+    }
+
+    @Test
     void seekUsesRuntimeBatchLimit() {
         SearchSecurity security = security();
         EsClient es = mock(EsClient.class);
@@ -205,7 +235,7 @@ class SearchQueryCursorTest {
         SearchController controller = controller(security, es);
 
         String badToken = SearchCursor.encode(new SearchCursor.State(
-                "t1", "wrong-fingerprint", "pit-1", List.of(), 2, 10, "eq", false, false));
+                "t1", "wrong-fingerprint", "pit-1", List.of(), 2, 10, "eq", false, false), JWT);
         assertThatThrownBy(() -> controller.query(Map.of(
                 "tenant", "t1", "cursorMode", true, "pageSize", 20, "cursor", badToken), "Bearer t"))
                 .isInstanceOf(BizException.class)
@@ -239,7 +269,7 @@ class SearchQueryCursorTest {
         assertThat(out.get("total")).isEqualTo(2L);
         assertThat(out.get("hasNext")).isEqualTo(true);
         String nextCursor = String.valueOf(out.get("nextCursor"));
-        SearchCursor.State state = SearchCursor.decode(nextCursor);
+        SearchCursor.State state = SearchCursor.decode(nextCursor, JWT);
         assertThat(state.fulltext()).isTrue();
 
         @SuppressWarnings("unchecked")

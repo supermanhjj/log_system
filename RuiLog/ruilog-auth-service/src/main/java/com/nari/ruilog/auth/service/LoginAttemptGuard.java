@@ -118,8 +118,8 @@ public class LoginAttemptGuard {
     }
 
     public synchronized void recordSuccess(String account, String ip) {
+        // 只清账号维度；IP 失败计数必须保留到窗口结束，避免有效账号帮同一 IP 重置暴力破解预算。
         accounts.remove(account);
-        ips.remove(ip);
     }
 
     private void prune(long now, LoginSecurityPolicy policy) {

@@ -663,13 +663,23 @@ public class LogExportService {
         return sb.toString();
     }
 
-    /** 防止 Excel 把日志字段当作公式执行；危险首字符前置单引号后再做 CSV 引号转义。 */
+    /** 防止 Excel 把日志字段当作公式执行；检查首个非空白字符，危险时前置单引号且不改写原文。 */
     private static String csvCell(String raw) {
         String value = raw == null ? "" : raw;
         if (!value.isEmpty()) {
             char first = value.charAt(0);
-            if (first == '=' || first == '+' || first == '-' || first == '@'
-                    || first == '\t' || first == '\r') {
+            boolean dangerous = first == '\t' || first == '\r';
+            if (!dangerous) {
+                for (int i = 0; i < value.length(); i++) {
+                    char c = value.charAt(i);
+                    if (Character.isWhitespace(c)) {
+                        continue;
+                    }
+                    dangerous = c == '=' || c == '+' || c == '-' || c == '@';
+                    break;
+                }
+            }
+            if (dangerous) {
                 value = "'" + value;
             }
         }

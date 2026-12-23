@@ -119,14 +119,18 @@ public class LoginSecurityConfigController {
             values.put(f.key, String.valueOf(n));
         }
 
+        List<String> saved = new ArrayList<>();
         for (String key : req.items().keySet()) {
-            jdbc.update("UPDATE system_params SET pvalue=?, updated_at=now() WHERE pkey=?",
-                    values.get(key), key);
+            jdbc.update("INSERT INTO system_params (pkey, pvalue, updated_at) VALUES (?, ?, now()) "
+                            + "ON CONFLICT (pkey) DO UPDATE SET pvalue=EXCLUDED.pvalue, updated_at=now()",
+                    key, values.get(key));
+            saved.add(key);
         }
-        audit.write(user, "修改登录安全配置", String.join(",", req.items().keySet()), "{}",
+        audit.write(user, "修改登录安全配置", String.join(",", saved), "{}",
                 UserController.clientIp(request));
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("ok", true);
+        body.put("saved", saved);
         body.put("message", "登录安全配置已保存");
         return body;
     }

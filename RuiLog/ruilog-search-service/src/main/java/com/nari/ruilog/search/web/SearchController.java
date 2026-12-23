@@ -29,6 +29,8 @@ import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
+import com.nari.ruilog.common.security.JwtService;
+
 import com.nari.ruilog.common.web.BizException;
 import com.nari.ruilog.search.es.EsClient;
 import com.nari.ruilog.search.ppl.PplEs;
@@ -80,6 +82,7 @@ public class SearchController {
     private final EsClient es;
     private final JdbcTemplate jdbc;
     private final SearchRuntimePolicy runtimePolicy;
+    private final JwtService jwt;
     private final String metricsPrefix = env("SEARCH_METRICS_INDEX_PREFIX", "ruilog-metrics-search");
     private final boolean metricsEnabled = !Set.of("0", "false", "no", "off")
             .contains(env("SEARCH_METRICS_ENABLED", "1").toLowerCase());
@@ -145,11 +148,12 @@ public class SearchController {
     }
 
     public SearchController(SearchSecurity security, EsClient es, JdbcTemplate jdbc,
-                            SearchRuntimePolicy runtimePolicy) {
+                            SearchRuntimePolicy runtimePolicy, JwtService jwt) {
         this.security = security;
         this.es = es;
         this.jdbc = jdbc;
         this.runtimePolicy = runtimePolicy;
+        this.jwt = jwt;
     }
 
     private static String env(String name, String fallback) {
@@ -297,7 +301,7 @@ public class SearchController {
         String fingerprint = SearchCursor.fingerprint(tenant, timeRange, filters, sortReq, pageSize);
         SearchCursor.State incoming = null;
         if (!cursorToken.isEmpty()) {
-            incoming = SearchCursor.decode(cursorToken);
+            incoming = SearchCursor.decode(cursorToken, jwt);
             if (!tenant.equals(incoming.tenant()) || !fingerprint.equals(incoming.fingerprint())) {
                 throw BizException.badRequest("分页游标与当前检索条件不一致，请重新查询");
             }
@@ -451,12 +455,12 @@ public class SearchController {
         String enginePit = usePit ? pitId : "";
         String selfCursor = SearchCursor.encode(new SearchCursor.State(
                 tenant, fingerprint, enginePit, after == null ? List.of() : after,
-                targetPage, total, totalRelation, fulltext, !usePit));
+                targetPage, total, totalRelation, fulltext, !usePit), jwt);
         String nextCursor = null;
         if (hasNext) {
             nextCursor = SearchCursor.encode(new SearchCursor.State(
                     tenant, fingerprint, enginePit, lastSort,
-                    targetPage + 1, total, totalRelation, fulltext, !usePit));
+                    targetPage + 1, total, totalRelation, fulltext, !usePit), jwt);
         }
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("total", total);
@@ -565,7 +569,7 @@ public class SearchController {
         if (token.isEmpty()) {
             throw BizException.badRequest("分页游标不能为空");
         }
-        SearchCursor.State state = SearchCursor.decode(token);
+        SearchCursor.State state = SearchCursor.decode(token, jwt);
         if (!tenant.equals(state.tenant())) {
             throw BizException.badRequest("分页游标与当前租户不一致");
         }
@@ -579,7 +583,7 @@ public class SearchController {
 
     private void closeCursorQuietly(String token, String tenant) {
         try {
-            SearchCursor.State state = SearchCursor.decode(token);
+            SearchCursor.State state = SearchCursor.decode(token, jwt);
             if (state.tenant().equals(tenant) && !state.pitId().isEmpty()) {
                 es.closePitQuietly(state.pitId());
             }

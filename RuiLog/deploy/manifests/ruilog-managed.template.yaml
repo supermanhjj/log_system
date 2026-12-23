@@ -119,7 +119,7 @@ data:
   SEARCH_METRICS_QUEUE: "5000"
   # PPL 分组聚合最多返回的分组数，超出标记 truncated
   PPL_STATS_MAX_GROUPS: "10000"
-  # 登录身份缓存秒数（需重启生效；0=每次查库；Token 吊销按 token_version 即时校验，停用/删除账号最长该秒数生效）
+  # 登录身份缓存秒数（需重启生效；0=每次查库；auth/system 即时校验 Token 吊销，其余服务最长该秒数收敛）
   IDENTITY_CACHE_SECONDS: "5"
   # 单批最多条数
   INGEST_MAX_BATCH: "500"

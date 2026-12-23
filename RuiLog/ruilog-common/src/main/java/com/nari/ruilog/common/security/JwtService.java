@@ -127,6 +127,28 @@ public class JwtService {
         }
     }
 
+    /** 对 UTF-8 文本生成 HMAC-SHA256 的 Base64URL 签名，用于游标等短生命周期令牌。 */
+    public String signB64(String payload) {
+        if (payload == null) {
+            throw new IllegalArgumentException("待签名内容不能为空");
+        }
+        return B64.encodeToString(hmac(payload.getBytes(StandardCharsets.UTF_8)));
+    }
+
+    /** 校验 Base64URL 签名，使用常量时间比较，签名格式异常按不通过处理。 */
+    public boolean verifyB64(String payload, String signature) {
+        if (payload == null || signature == null || signature.isBlank()) {
+            return false;
+        }
+        try {
+            byte[] expected = hmac(payload.getBytes(StandardCharsets.UTF_8));
+            byte[] actual = B64D.decode(signature.trim());
+            return MessageDigest.isEqual(expected, actual);
+        } catch (RuntimeException ex) {
+            return false;
+        }
+    }
+
     private String sign(Map<String, Object> claims) {
         try {
             String headerJson = "{\"alg\":\"HS256\",\"typ\":\"JWT\"}";

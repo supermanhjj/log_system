@@ -11,13 +11,14 @@ import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import com.nari.ruilog.common.security.JwtService;
 import com.nari.ruilog.common.web.BizException;
 
 /**
  * 在线游标翻页（search_after + PIT）的无状态游标令牌和能力判断。
  *
  * <p>游标只携带分页位置、PIT id 与查询指纹，不保存服务端会话；令牌绑定租户和当前查询条件，
- * 防止跨租户复用或换了条件仍沿用旧游标。ES 版本差异只在能力判断与 tiebreaker 上体现：
+ * 并用 JWT 密钥做 HMAC 签名，防止跨租户复用、篡改或换了条件仍沿用旧游标。ES 版本差异只在能力判断与 tiebreaker 上体现：
  * <ul>
  *   <li>ES ≥ 7.12（含 8.x）：PIT + {@code _shard_doc} 作为稳定 tiebreaker；</li>
  *   <li>ES 7.10 / 7.11：PIT + {@code _id}（7.x 仍允许，8.x 才禁用）；</li>
@@ -86,7 +87,7 @@ final class SearchCursor {
         }
     }
 
-    static String encode(State state) {
+    static String encode(State state, JwtService jwt) {
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("v", VERSION);
         m.put("tenant", state.tenant());
@@ -99,30 +100,41 @@ final class SearchCursor {
         m.put("fulltext", state.fulltext());
         m.put("legacy", state.legacy());
         String json = SearchController.JsonBridge.write(m);
-        return Base64.getUrlEncoder().withoutPadding()
+        String payload = Base64.getUrlEncoder().withoutPadding()
                 .encodeToString(json.getBytes(StandardCharsets.UTF_8));
+        return payload + "." + jwt.signB64(payload);
     }
 
-    static State decode(String token) {
+    static State decode(String token, JwtService jwt) {
         if (token == null || token.isBlank()) {
             throw BizException.badRequest("分页游标不能为空");
         }
-        if (token.length() > MAX_TOKEN_LENGTH) {
-            throw BizException.badRequest("分页游标无效，请重新查询");
+        String trimmed = token.trim();
+        if (trimmed.length() > MAX_TOKEN_LENGTH) {
+            throw invalid();
+        }
+        int dot = trimmed.indexOf('.');
+        if (dot <= 0 || dot != trimmed.lastIndexOf('.') || dot == trimmed.length() - 1) {
+            throw invalid();
+        }
+        String payload = trimmed.substring(0, dot);
+        String signature = trimmed.substring(dot + 1);
+        if (!jwt.verifyB64(payload, signature)) {
+            throw invalid();
         }
         Map<String, Object> m;
         try {
-            byte[] raw = Base64.getUrlDecoder().decode(token.trim());
+            byte[] raw = Base64.getUrlDecoder().decode(payload);
             m = SearchController.JsonBridge.readMap(new String(raw, StandardCharsets.UTF_8));
         } catch (RuntimeException ex) {
-            throw BizException.badRequest("分页游标无效，请重新查询");
+            throw invalid();
         }
         int version = intField(m.get("v"), -1);
         String tenant = text(m.get("tenant"));
         String fp = text(m.get("fp"));
         int page = intField(m.get("page"), -1);
         if (version != VERSION || tenant.isEmpty() || fp.isEmpty() || page < 1) {
-            throw BizException.badRequest("分页游标无效，请重新查询");
+            throw invalid();
         }
         List<Object> after = new ArrayList<>();
         Object rawAfter = m.get("after");
@@ -137,6 +149,10 @@ final class SearchCursor {
         boolean fulltext = Boolean.TRUE.equals(m.get("fulltext")) || "true".equalsIgnoreCase(text(m.get("fulltext")));
         boolean legacy = Boolean.TRUE.equals(m.get("legacy")) || "true".equalsIgnoreCase(text(m.get("legacy")));
         return new State(tenant, fp, text(m.get("pit")), after, page, total, rel, fulltext, legacy);
+    }
+
+    private static BizException invalid() {
+        return BizException.badRequest("分页游标无效，请重新查询");
     }
 
     private static void canonical(Object value, StringBuilder sb) {
