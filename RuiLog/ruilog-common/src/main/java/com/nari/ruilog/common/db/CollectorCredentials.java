@@ -22,6 +22,8 @@ public final class CollectorCredentials {
 
     /** 重签凭证后旧凭证的默认过渡时间。 */
     public static final Duration ROTATION_GRACE = Duration.ofHours(24);
+    /** 无时区时间统一按现场时区解析，避免容器默认 UTC 造成 8 小时偏差。 */
+    private static final ZoneId CST = ZoneId.of("Asia/Shanghai");
 
     private CollectorCredentials() {
     }
@@ -82,7 +84,7 @@ public final class CollectorCredentials {
             return zdt.toInstant();
         }
         if (value instanceof LocalDateTime ldt) {
-            return ldt.atZone(ZoneId.systemDefault()).toInstant();
+            return ldt.atZone(CST).toInstant();
         }
         if (value instanceof Date d) {
             return d.toInstant();
@@ -102,7 +104,8 @@ public final class CollectorCredentials {
             // 继续尝试其他格式
         }
         try {
-            return LocalDateTime.parse(s).atZone(ZoneId.systemDefault()).toInstant();
+            // 兼容 SQL/JSON 常见的「yyyy-MM-dd HH:mm:ss」与 ISO 的 T 分隔两种写法。
+            return LocalDateTime.parse(s.replace(' ', 'T')).atZone(CST).toInstant();
         } catch (RuntimeException ignored) {
             return null;
         }

@@ -528,16 +528,35 @@ public class AgentController {
             throw BizException.forbidden("采集器凭证无权确认该指令");
         }
         Map<String, Object> body = payload == null ? Map.of() : payload;
-        String status = "acked".equals(str(body.get("status"))) ? "acked" : "failed";
-        jdbc.update("UPDATE agent_commands SET status = ?, detail = ?, acked_at = now() WHERE id = ?",
-                status, body.get("detail"), commandId);
+        String existingStatus = str(rows.get(0).get("status"));
+        String status;
+        if ("acked".equals(existingStatus) || "failed".equals(existingStatus)) {
+            // 采集器可能因网络重试重复回执；已终态必须保持不变，避免成功后被迟到失败覆盖。
+            status = existingStatus;
+        } else {
+            status = "acked".equals(str(body.get("status"))) ? "acked" : "failed";
+            int updated = jdbc.update("UPDATE agent_commands SET status = ?, detail = ?, acked_at = now() "
+                    + "WHERE id = ? AND status NOT IN ('acked','failed')",
+                    status, body.get("detail"), commandId);
+            if (updated == 0) {
+                // 与并发的首次 ack 抢更新时，以先落库的终态为准。
+                List<Map<String, Object>> latest = jdbc.queryForList(
+                        "SELECT status FROM agent_commands WHERE id = ?", commandId);
+                if (!latest.isEmpty()) {
+                    String latestStatus = str(latest.get(0).get("status"));
+                    if ("acked".equals(latestStatus) || "failed".equals(latestStatus)) {
+                        status = latestStatus;
+                    }
+                }
+            }
+        }
         Object tid = rows.get(0).get("task_id");
         if (tid instanceof Number n) {
             Long left = jdbc.queryForObject("SELECT COUNT(*) FROM agent_commands "
                     + "WHERE task_id = ? AND status NOT IN ('acked','failed')", Long.class, n.longValue());
             if (left != null && left == 0) {
                 jdbc.update("UPDATE agent_upgrade_tasks SET status = 'completed', finished_at = now() "
-                        + "WHERE id = ?", n.longValue());
+                        + "WHERE id = ? AND status <> 'completed'", n.longValue());
             }
         }
         Map<String, Object> out = new LinkedHashMap<>();

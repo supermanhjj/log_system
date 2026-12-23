@@ -180,6 +180,8 @@ common:
   # ---- 认证 ----
   JWT_SECRET: "<jwt-secret>"
   JWT_ALGORITHM: "HS256"
+  # 登录身份缓存秒数（需重启生效；0=每次查库；Token 吊销按 token_version 即时校验，停用/删除账号最长该秒数生效）
+  IDENTITY_CACHE_SECONDS: "5"
   ACCESS_TOKEN_EXPIRE_MINUTES: "1440"
   AUTH_SEED_ADMIN_PASSWORD: "<admin-password>"
 

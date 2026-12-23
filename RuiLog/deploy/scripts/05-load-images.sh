@@ -13,7 +13,7 @@ set -eu
 ARCH="${1:-x86_64}"
 TARGET="${2:-}"
 BASE=$(cd "$(dirname "$0")/.." && pwd)
-TAR="$BASE/images/$ARCH/ruilog-java-images-$ARCH.tar.gz"
+TAR="$BASE/images/$ARCH/ruilog-images-$ARCH.tar.gz"
 
 case "$ARCH" in
   x86_64) IMG_ARCH=amd64 ;;
@@ -32,12 +32,12 @@ echo "[load] 导入 $TAR"
 gzip -dc "$TAR" | docker load
 
 echo "[load] 已导入："
-docker images | grep -E 'ruilog-java/(backend|frontend)|ruilog-fluent-bit' | head
+docker images | grep -E 'ruilog-(backend|web|fluent-bit)' | head
 
 if [ -n "$TARGET" ]; then
-  for repo in ruilog-java/backend ruilog-java/frontend ruilog-fluent-bit; do
-    src="$repo:0.2.0-$IMG_ARCH"
-    dst="$TARGET/$repo:0.2.0"
+  for repo in ruilog-backend ruilog-web ruilog-fluent-bit; do
+    src="$repo:0.2.3-$IMG_ARCH"
+    dst="$TARGET/$repo:0.2.3"
     echo "[tag] $src -> $dst"
     docker tag "$src" "$dst"
     if [ "${PUSH:-0}" = "1" ]; then

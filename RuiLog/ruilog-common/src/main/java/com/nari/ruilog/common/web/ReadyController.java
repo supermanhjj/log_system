@@ -27,7 +27,8 @@ import org.springframework.web.bind.annotation.RestController;
  *
  * <p>与 /health 分工：/health 是给人看的详细快照（永远 200），/health/ready 只回答
  * "现在能不能接业务流量"。检查项：数据库连通性、数据库初始化是否完成（建表失败必须摘流）、
- * Elasticsearch 集群状态（red 才算不可用，单节点 yellow 是正常状态）。结果缓存 5 秒，避免探针 10 秒一次把压力打到依赖上。
+ * Elasticsearch 集群状态（red 才算不可用，单节点 yellow 是正常状态）。结果缓存 5 秒，
+ * 并用 single-flight 合并并发探针，避免一次冷启动/依赖抖动同时打多次检查。
  */
 @RestController
 public class ReadyController {
@@ -40,6 +41,7 @@ public class ReadyController {
     private final HttpClient http = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(2)).build();
 
+    private final Object probeLock = new Object();
     private volatile long checkedAt;
     private volatile Map<String, Object> lastResult = Map.of("status", "unknown");
 
@@ -52,15 +54,29 @@ public class ReadyController {
     @GetMapping("/health/ready")
     public ResponseEntity<Map<String, Object>> ready() {
         long now = System.currentTimeMillis();
-        Map<String, Object> cached = lastResult;
-        if (now - checkedAt <= CACHE_MS && cached.get("status") != null
-                && !"unknown".equals(cached.get("status"))) {
-            return respond(cached);
+        long stamp = checkedAt;
+        if (stamp > 0 && now - stamp <= CACHE_MS) {
+            Map<String, Object> cached = lastResult;
+            if (cached.get("status") != null && !"unknown".equals(cached.get("status"))) {
+                return respond(cached);
+            }
         }
-        Map<String, Object> result = check();
-        lastResult = result;
-        checkedAt = now;
-        return respond(result);
+        synchronized (probeLock) {
+            // 双重检查：并发探针只让第一个真正执行 check()，其余等待后直接读缓存。
+            now = System.currentTimeMillis();
+            stamp = checkedAt;
+            if (stamp > 0 && now - stamp <= CACHE_MS) {
+                Map<String, Object> cached = lastResult;
+                if (cached.get("status") != null && !"unknown".equals(cached.get("status"))) {
+                    return respond(cached);
+                }
+            }
+            Map<String, Object> result = check();
+            lastResult = result;
+            // 检查耗时较长时必须用完成时刻作为缓存起点，否则结果可能刚写入就已过期。
+            checkedAt = System.currentTimeMillis();
+            return respond(result);
+        }
     }
 
     private static ResponseEntity<Map<String, Object>> respond(Map<String, Object> body) {
@@ -68,7 +84,7 @@ public class ReadyController {
         return ResponseEntity.status(ok ? HttpStatus.OK : HttpStatus.SERVICE_UNAVAILABLE).body(body);
     }
 
-    private Map<String, Object> check() {
+    Map<String, Object> check() {
         Map<String, Object> deps = new LinkedHashMap<>();
         boolean ready = true;
 

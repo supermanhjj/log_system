@@ -24,7 +24,7 @@ from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_LINE_SPACING
 from docx.oxml.ns import qn
 from docx.shared import Cm, Pt, RGBColor
 
-VERSION = "0.2.2"
+VERSION = "0.2.3"
 DOC_VERSION = "V1.0"
 DATE = "2026-12-14"
 
@@ -359,7 +359,7 @@ def deploy_doc(p: dict, out: Path) -> None:
            ["Elasticsearch 地址", "检索与聚合", "https://<es-host>:9200"],
            ["Redis 地址", "计数与心跳", "<redis-host>:6379"],
            ["消息队列地址", "写入缓冲", "见 3.5 节"],
-           ["镜像仓库", "拉镜像用", "<仓库>/ruilog-java"],
+           ["镜像仓库", "拉镜像用", "<仓库>"],
            ["JWT_SECRET", "令牌签名口令，8 个服务必须一致", "32 位以上随机串"],
            ["admin 初始口令", "首次启动播种的账号口令", "现场口令策略要求的值"]],
           [5.4, 7.4, 6.4])
@@ -432,7 +432,7 @@ def deploy_doc(p: dict, out: Path) -> None:
     note(doc, "队列语义是「写成功才 ack」：消费端把一批写进 ES 之后才确认，进程挂了不丢数据，代价是可能重复，检索侧按 event_id 去重。")
 
     h2(doc, f"3.6 镜像仓库（{p['registry']}）")
-    para(doc, "创建命名空间 ruilog-java，用于存放 backend 与 frontend 两个镜像。"
+    para(doc, "创建镜像仓库命名空间（例如 ruilog），用于存放 ruilog-backend 与 ruilog-web 两个镜像。"
               "私有仓库需要给命名空间配置拉取凭证（第 5.6 节）。")
 
     if p["mode"] == "nacos":
@@ -454,24 +454,24 @@ def deploy_doc(p: dict, out: Path) -> None:
     h1(doc, "4 镜像准备与导入")
     h2(doc, "4.1 选择架构")
     table(doc, ["节点架构", "用哪个包", "典型场景"],
-          [["x86_64 / amd64", "images/x86_64/ruilog-java-images-x86_64.tar.gz", "通用云主机"],
-           ["aarch64 / arm64", "images/aarch64/ruilog-java-images-aarch64.tar.gz", "鲲鹏、倚天 710"]],
+          [["x86_64 / amd64", "images/x86_64/ruilog-images-x86_64.tar.gz", "通用云主机"],
+           ["aarch64 / arm64", "images/aarch64/ruilog-images-aarch64.tar.gz", "鲲鹏、倚天 710"]],
           [4.6, 9.0, 6.0])
     para(doc, "查看节点架构：kubectl get nodes -o wide，看 ARCHITECTURE 列（amd64 / arm64）。")
 
     h2(doc, "4.2 推送到云仓库")
     para(doc, "在能执行 docker 的跳板机上：")
-    code(doc, "docker load -i ruilog-java-images-x86_64.tar.gz\n"
+    code(doc, "docker load -i ruilog-images-x86_64.tar.gz\n"
               "docker tag ruilog-backend:" + VERSION + "-amd64 <仓库>/ruilog-backend:" + VERSION + "\n"
               "docker tag ruilog-web:" + VERSION + "-amd64 <仓库>/ruilog-web:" + VERSION + "\n"
               "docker push <仓库>/ruilog-backend:" + VERSION + "\n"
               "docker push <仓库>/ruilog-web:" + VERSION)
-    para(doc, "清单里 IMAGE_PREFIX 填 <仓库>/ruilog-java，TAG 填 " + VERSION + "。")
+    para(doc, "清单里 IMAGE_PREFIX 填 <仓库>，TAG 填 " + VERSION + "；镜像名为 ruilog-backend / ruilog-web。")
 
     h2(doc, "4.3 离线导入（只有私网仓库时）")
     para(doc, "包里 scripts/05-load-images.sh 做了「导入 → 重打标签 → 可选推送」三件事：")
-    code(doc, "sh scripts/05-load-images.sh x86_64 <仓库>/ruilog-java\n"
-              "PUSH=1 sh scripts/05-load-images.sh x86_64 <仓库>/ruilog-java   # 顺带推送")
+    code(doc, "sh scripts/05-load-images.sh x86_64 <仓库>\n"
+              "PUSH=1 sh scripts/05-load-images.sh x86_64 <仓库>   # 顺带推送")
 
     h1(doc, "5 平台部署")
     h2(doc, "5.1 部署顺序与检查点")
@@ -502,7 +502,7 @@ def deploy_doc(p: dict, out: Path) -> None:
         h2(doc, "5.3 填写启动 YAML")
         para(doc, "打开 manifests/" + p["manifest"] + "，全局替换以下占位：")
         table(doc, ["占位", "填什么"],
-              [["<IMAGE_PREFIX>", "<仓库>/ruilog-java"],
+              [["<IMAGE_PREFIX>", "<仓库>"],
                ["<TAG>", VERSION],
                ["<NACOS_SERVER_ADDR>", "Nacos 地址，可写 host:8848，自动补 http:// 与 /nacos"],
                ["<NACOS_NAMESPACE>", "命名空间 ID（UUID）"],
@@ -526,7 +526,7 @@ def deploy_doc(p: dict, out: Path) -> None:
 
         h2(doc, "5.3 填写 deploy.env")
         table(doc, ["参数", "含义", "本形态取值"],
-              [["IMAGE_PREFIX / TAG", "镜像前缀与标签", "<仓库>/ruilog-java / " + VERSION],
+              [["IMAGE_PREFIX / TAG", "镜像前缀与标签", "<仓库> / " + VERSION],
                ["CONFIG_SOURCE", "配置来源", "env（PaaS 不依赖 Nacos）"],
                ["DB_FLAVOR", "数据库类型", p["db_flavor"]],
                ["DB_HOST / PORT / USER / PASSWORD / DB", "数据库连接", "见 3.2"],
@@ -647,6 +647,7 @@ def deploy_doc(p: dict, out: Path) -> None:
     h2(doc, "8.1 容量与保留期")
     bullet(doc, "单后端副本常驻内存 0.6~0.9 GB，8 个服务合计约 5 GB；ingest 与 search 是 CPU 峰值。")
     bullet(doc, "索引按租户一个 logs-<租户>，日增 50 GB 以内建议保留 30 天，超过就按 7/15 天分级。")
+    bullet(doc, "search-service 保持单副本：日志导出任务队列在进程内，结果文件保存在本机导出目录（默认 /var/lib/ruilog-exports），需挂载持久卷；不要通过增加副本提升导出吞吐。")
     h2(doc, "8.2 MQ 积压与消费")
     bullet(doc, "积压看 broker 侧队列深度；消费端单副本顺序消费，扩容 ingest 会按队列分区提升吞吐。")
     bullet(doc, "消费失败不会丢消息：写 ES 失败就不 ack，重连后重投，检索侧按 event_id 去重。")

@@ -173,6 +173,28 @@ public class LogExportService {
         }
     }
 
+    /** 解析任务创建时固化的参数；在线配置只用于旧任务缺失字段的兜底，不覆盖已有快照。 */
+    static ExportSettings settingsFromSnapshot(Map<String, Object> snapshot, ExportSettings current) {
+        Map<String, Object> snap = snapshot == null ? Map.of() : snapshot;
+        int maxRows = snapshotInt(snap.get("maxRows"), current.maxRows(), 1, 1_000_000);
+        int ttlHours = snapshotInt(snap.get("ttlHours"), current.ttlHours(), 1, 720);
+        int batchSize = snapshotInt(snap.get("batchSize"), current.batchSize(), 100, 5000);
+        String exportDir = pathFromSnapshot(snap.get("exportDir"), current.exportDirPath()).toString();
+        // 并发上限控制“此刻还能不能新建任务”，不属于已建任务的执行快照。
+        return new ExportSettings(maxRows, ttlHours, current.maxActivePerUser(),
+                current.maxActivePerTenant(), batchSize, exportDir);
+    }
+
+    private static int snapshotInt(Object raw, int fallback, int min, int max) {
+        if (raw == null) {
+            return clampInt(String.valueOf(fallback), fallback, min, max);
+        }
+        if (raw instanceof Number n) {
+            return Math.max(min, Math.min(max, (int) n.longValue()));
+        }
+        return clampInt(str(raw), fallback, min, max);
+    }
+
     private static String normalizeDir(String raw) {
         try {
             String candidate = raw == null || raw.isBlank() ? DEFAULT_EXPORT_DIR : raw.trim();
@@ -362,14 +384,11 @@ public class LogExportService {
         BufferedWriter writer = null;
         try {
             Map<String, Object> snapshot = SearchController.JsonBridge.readMap(val(row, "request_payload"));
-            ExportSettings current = settings();
-            int maxRows = clampInt(str(snapshot.getOrDefault("maxRows", current.maxRows())),
-                    current.maxRows(), 1, 1_000_000);
-            int ttlHours = clampInt(str(snapshot.getOrDefault("ttlHours", current.ttlHours())),
-                    current.ttlHours(), 1, 720);
-            int batchSize = clampInt(str(snapshot.getOrDefault("batchSize", current.batchSize())),
-                    current.batchSize(), 100, 5000);
-            Path exportDir = pathFromSnapshot(snapshot.get("exportDir"), current.exportDirPath());
+            ExportSettings task = settingsFromSnapshot(snapshot, settings());
+            int maxRows = task.maxRows();
+            int ttlHours = task.ttlHours();
+            int batchSize = task.batchSize();
+            Path exportDir = Paths.get(task.exportDir());
             tempPath = exportDir.resolve(taskId + ".csv.part");
             finalPath = exportDir.resolve(taskId + ".csv");
 
